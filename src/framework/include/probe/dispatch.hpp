@@ -57,8 +57,11 @@ struct EngineStatus {
     // 结构化字段（需求基线 §9.1、§8.3）：
     bool created_by_program = false;  // 本端是否由本次进程 ensure 创建
     bool peer_up_seen = false;        // 本端建立后是否曾观测到 carrier=1（到本端消失/重建为止）
-    std::uint32_t effective_mtu = 0;  // 实际生效 MTU
+    std::uint32_t effective_mtu = 0;  // 实际生效 MTU（本端）
     std::uint64_t mtu_errors = 0;     // 累计 EMSGSIZE 次数
+    // 最近一次 ensure 动作（create_veth_pair/set_mtu/set_up）的结果；
+    // kPermissionDenied/kNameConflict/kUnsupported 在 API 上可直接区分。
+    VethOpStatus veth_status = VethOpStatus::kOk;
 
     bool available() const noexcept { return state == EngineState::kAvailable; }
 };

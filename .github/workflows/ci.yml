@@ -68,8 +68,11 @@ jobs:
       - name: Probe veth support
         run: |
           set -euo pipefail
-          local_if=probe-e2e-out
-          peer_if=probe-e2e-in
+          # IFNAMSIZ=16（含 NUL），名字必须 <= 15 字符；使用本次 run 唯一短前缀，
+          # 禁止使用固定产品名 ndpi-out/suricata-put/zeek-out 及对端名。
+          suffix="${GITHUB_RUN_ID: -6}"
+          local_if="ci${suffix}o"
+          peer_if="ci${suffix}i"
           cleanup() {
             sudo ip link del "${local_if}" 2>/dev/null || true
           }
@@ -80,7 +83,7 @@ jobs:
           ip -br link show "${local_if}"
           ip -br link show "${peer_if}"
           test "$(cat "/sys/class/net/${local_if}/carrier")" = "1"
-          echo "runner supports veth: YES"
+          echo "runner supports veth: YES (${local_if}<->${peer_if})"
 
   build-test:
     name: build-test
