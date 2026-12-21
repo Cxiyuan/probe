@@ -65,7 +65,7 @@ jobs:
     # 完整 veth + 替身收包程序的集成测试由 QA链 在 tests/integration 落地后再接。
     continue-on-error: true
     steps:
-      - name: Probe veth support
+      - name: Probe veth carrier/operstate in three states
         run: |
           set -euo pipefail
           # IFNAMSIZ=16（含 NUL），名字必须 <= 15 字符；使用本次 run 唯一短前缀，
@@ -78,11 +78,32 @@ jobs:
           }
           trap cleanup EXIT
           sudo ip link add "${local_if}" type veth peer name "${peer_if}"
+
+          report_state() {
+            local label="$1"
+            local lc pc lo po
+            lc="$(cat "/sys/class/net/${local_if}/carrier" 2>/dev/null || echo unreadable)"
+            pc="$(cat "/sys/class/net/${peer_if}/carrier" 2>/dev/null || echo unreadable)"
+            lo="$(cat "/sys/class/net/${local_if}/operstate" 2>/dev/null || echo unreadable)"
+            po="$(cat "/sys/class/net/${peer_if}/operstate" 2>/dev/null || echo unreadable)"
+            echo "state=${label} local(carrier=${lc},operstate=${lo}) peer(carrier=${pc},operstate=${po})"
+          }
+
           sudo ip link set dev "${local_if}" up
           sudo ip link set dev "${peer_if}" up
+          sleep 1
           ip -br link show "${local_if}"
           ip -br link show "${peer_if}"
           test "$(cat "/sys/class/net/${local_if}/carrier")" = "1"
+          report_state "both_up"
+
+          sudo ip link set dev "${peer_if}" down
+          sleep 1
+          report_state "peer_down"
+
+          sudo ip link set dev "${local_if}" down
+          sleep 1
+          report_state "both_down"
           echo "runner supports veth: YES (${local_if}<->${peer_if})"
 
   build-test:
