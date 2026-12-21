@@ -929,6 +929,51 @@ void test_peer_mtu_hint_goes_to_detail_only() {
     CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(0));
 }
 
+// A48：kSendFailing 必须有恢复路径（重开 send socket + 清零连续计数）。
+void test_send_failing_recovers() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    config.send_error_degrade_threshold = 2;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    CHECK_TRUE(dispatch->start().ok());
+    harness.network.set_carrier("ndpi-out", true);
+    dispatch->check_once();
+
+    FakeSocket* first = harness.network.socket(0);
+    if (first == nullptr) {
+        dispatch->stop();
+        return;
+    }
+    const std::vector<std::uint8_t> frame = make_frame(96);
+    first->scripted.push_back(probe::SendStatus::kLinkError);
+    first->scripted.push_back(probe::SendStatus::kLinkError);
+    dispatch->submit(view_of(frame));
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([first] { return first->sent_sizes.size() == 2; }));
+
+    // 第一轮：如实报告 kSendFailing（运维可见），此时尚未尝试重开。
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
+    CHECK_FALSE(dispatch->status(probe::Engine::kDpi).available());
+    const std::size_t opened_before = harness.network.opened_sockets();
+
+    // 第二轮：重开 socket、清零连续计数 → 回到 kAvailable，且确实换了一个新 socket。
+    dispatch->check_once();
+    const probe::EngineStatus recovered = dispatch->status(probe::Engine::kDpi);
+    CHECK_TRUE(recovered.state == probe::EngineState::kAvailable);
+    CHECK_TRUE(recovered.available());
+    CHECK_TRUE(harness.network.opened_sockets() > opened_before);
+
+    // 恢复后能继续发送。
+    FakeSocket* latest = harness.network.socket(harness.network.opened_sockets() - 1);
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([latest] { return latest != nullptr && latest->sent_sizes.size() >= 1; }));
+    dispatch->stop();
+}
+
 }  // namespace
 
 int main() {
@@ -954,6 +999,7 @@ int main() {
     test_socket_reopened_when_ifindex_changes();
     test_peer_never_receives_mtu_or_up();
     test_peer_mtu_hint_goes_to_detail_only();
+    test_send_failing_recovers();
 
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);

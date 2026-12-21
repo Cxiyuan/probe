@@ -58,28 +58,36 @@ FrameFields parse_frame(FrameView frame) noexcept {
         l3_offset = kEthernetHeaderLength + kVlanTagLength;
     }
     if (ether_type != kEtherTypeIpv4) {
+        // 以太头完整、EtherType 明确非 IPv4（IPv6/ARP/QinQ 等）→ 全通配规则可命中。
+        fields.kind = L3Kind::kNonIpv4;
         return fields;
     }
+    // 下面任何一条不成立都说明"以太头说是 IPv4，但 IP 首部残缺/非法"——这是畸形 IPv4，
+    // 不得退化成"读不懂就放行"，否则残帧可以绕过四元组过滤（产品负责 A19 裁定）。
     if (size < l3_offset + kIpv4MinHeaderLength) {
+        fields.kind = L3Kind::kMalformedIpv4;
         return fields;
     }
     const std::uint8_t version_ihl = data[l3_offset];
     if ((version_ihl >> 4) != 4) {
+        fields.kind = L3Kind::kMalformedIpv4;
         return fields;
     }
     const std::size_t header_length = static_cast<std::size_t>(version_ihl & 0x0F) * 4;
     if (header_length < kIpv4MinHeaderLength || size < l3_offset + header_length) {
+        fields.kind = L3Kind::kMalformedIpv4;
         return fields;
     }
     const std::uint16_t total_length = wire::be16(data + l3_offset + 2);
     if (total_length < header_length) {
+        fields.kind = L3Kind::kMalformedIpv4;
         return fields;
     }
     const std::size_t ip_end = std::min(size, l3_offset + static_cast<std::size_t>(total_length));
     const std::uint16_t fragment_offset = static_cast<std::uint16_t>(wire::be16(data + l3_offset + 6) &
                                                                    0x1FFFu);
 
-    fields.has_ipv4 = true;
+    fields.kind = L3Kind::kIpv4;
     fields.proto = data[l3_offset + 9];
     fields.src = wire::be32(data + l3_offset + 12);
     fields.dst = wire::be32(data + l3_offset + 16);
@@ -121,8 +129,13 @@ bool Snapshot::matches(FrameView frame) const noexcept {
         return false;
     }
     const FrameFields fields = parse_frame(frame);
-    if (!fields.has_ipv4) {
+    if (fields.kind == L3Kind::kNonIpv4) {
+        // 只有"以太头完整且 EtherType 明确非 IPv4"的帧才允许被全通配规则放行。
         return all_any_present_;
+    }
+    if (fields.kind == L3Kind::kMalformedIpv4) {
+        // 畸形/截断 IPv4 不命中任何规则（含全通配）。
+        return false;
     }
     for (const CompiledRule& rule : rules_) {
         if (rule_matches(rule, fields)) {

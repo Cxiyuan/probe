@@ -62,6 +62,8 @@ struct EngineSlot {
     // 连续错误计数与累计计数（worker 线程写，health 线程读）。
     std::atomic<int> consecutive_send_errors{0};
     std::atomic<int> consecutive_mtu_errors{0};
+    // kSendFailing 恢复只尝试一次之后才报告可用，保证该态至少暴露一个健康检查周期。
+    std::atomic<bool> send_recovery_attempted{false};
     std::atomic<bool> available{false};
 
     std::chrono::steady_clock::time_point last_mtu_resample{};
@@ -285,8 +287,27 @@ private:
                     detail.clear();
                 }
             } else if (slot.consecutive_send_errors.load() >= threshold) {
-                state = EngineState::kSendFailing;
-                detail = "consecutive send failures reached threshold";
+                // 恢复路径（产品负责 A48 裁定）：进入 kSendFailing 后 available=false，
+                // worker 不再发送，连续计数就永远清不了，只能靠本端消失兜底。
+                // 因此：第一轮先如实报 kSendFailing（让运维看得见），下一轮重开 socket
+                // 并清零连续计数，再按 §9.2 第 4 步重新判定。
+                if (!slot.send_recovery_attempted.load()) {
+                    slot.send_recovery_attempted.store(true);
+                    state = EngineState::kSendFailing;
+                    detail = "consecutive send failures reached threshold; will retry send socket "
+                             "on next health check";
+                } else if (recover_send_side(slot)) {
+                    slot.send_recovery_attempted.store(false);
+                    state = EngineState::kAvailable;
+                    detail.clear();
+                    logger_.log(LogLevel::kInfo,
+                                "dispatch: send side recovered on " + slot.local +
+                                    " (socket reopened, consecutive error counter cleared)");
+                } else {
+                    state = EngineState::kSendFailing;
+                    detail = "consecutive send failures reached threshold; socket reopen failed: " +
+                             slot.socket_error;
+                }
             }
         }
 
@@ -348,6 +369,7 @@ private:
         slot.effective_mtu = 0;
         slot.consecutive_send_errors.store(0);
         slot.consecutive_mtu_errors.store(0);
+        slot.send_recovery_attempted.store(false);
         slot.last_mtu_resample = std::chrono::steady_clock::time_point{};
         logger_.log(LogLevel::kInfo, "dispatch: local veth " + slot.local +
                                          " disappeared; state and send socket reset");
@@ -431,6 +453,20 @@ private:
         }
         set_veth_status(slot, VethOpStatus::kOk);
         return true;
+    }
+
+    // kSendFailing 的恢复：重开本端 send socket 并清零连续失败计数。
+    // 返回 true 表示 socket 已就绪，可由调用方回到可用态（下一帧发送失败会重新累计）。
+    bool recover_send_side(EngineSlot& slot) {
+        {
+            std::lock_guard<std::mutex> guard(slot.socket_mutex);
+            slot.socket.reset();
+            slot.bound_ifindex = 0;
+        }
+        slot.consecutive_send_errors.store(0);
+        open_socket(slot);
+        std::lock_guard<std::mutex> guard(slot.socket_mutex);
+        return slot.socket != nullptr;
     }
 
     void open_socket(EngineSlot& slot) {
@@ -556,6 +592,7 @@ private:
                 stats_.on_sent(engine, frame.size());
                 slot.consecutive_send_errors.store(0);
                 slot.consecutive_mtu_errors.store(0);
+                slot.send_recovery_attempted.store(false);
                 break;
             case SendStatus::kWouldBlock:
                 // 该路本帧丢弃，不降级（契约 §4.3）。

@@ -23,9 +23,16 @@ struct CompiledRule {
     std::uint8_t proto = kAnyProto;
 };
 
-// 帧解析结果。has_ipv4 为 false 表示非 IPv4 或畸形的 IPv4 首部（视为无任何可匹配字段）。
+// 三层类型判定。
+enum class L3Kind : std::uint8_t {
+    kNonIpv4 = 0,     // 以太头完整且 EtherType 明确不是 IPv4（IPv6/ARP/QinQ 等）
+    kIpv4,            // 以太头 + IPv4 首部完整可解析
+    kMalformedIpv4,   // EtherType 是 0x0800，但 IPv4 首部截断/非法
+};
+
+// 帧解析结果。kMalformedIpv4 的帧不命中任何规则（含全通配），防残帧绕过四元组过滤。
 struct FrameFields {
-    bool has_ipv4 = false;
+    L3Kind kind = L3Kind::kNonIpv4;
     std::uint32_t src = 0;
     std::uint32_t dst = 0;
     std::uint8_t proto = kAnyProto;
