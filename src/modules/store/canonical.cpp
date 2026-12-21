@@ -109,7 +109,8 @@ std::string utc_now_iso8601_ms() {
     std::tm utc{};
     gmtime_r(&seconds, &utc);
     const int remainder = static_cast<int>(millis % 1000);
-    char buffer[32];
+    // 缓冲区按 GCC -Wformat-truncation 的最坏情况（各字段取 int 全域）留足：78 + 1。
+    char buffer[80];
     std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
                   utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min,
                   utc.tm_sec, remainder);
