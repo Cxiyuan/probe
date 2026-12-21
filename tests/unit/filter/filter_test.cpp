@@ -413,6 +413,61 @@ void test_default_allow_configuration() {
     CHECK_FALSE(filter->current()->matches(view_of(frame)));
 }
 
+// A19：畸形/截断 IPv4 不命中任何规则（含全通配），防残帧绕过四元组过滤。
+void test_malformed_ipv4_never_matches(probe::IFilter& filter) {
+    std::vector<probe::Rule> rules;
+    rules.push_back(make_rule("any", "any", probe::kAnyPort, probe::kAnyProto));
+    std::shared_ptr<const probe::FilterSnapshot> wildcard = build_snapshot(filter, rules);
+
+    FrameSpec spec;
+    spec.src = 0x0A010203u;
+    spec.dst = 0x08080808u;
+    spec.proto = probe::kTcpProto;
+    spec.dport = 443;
+    const std::vector<std::uint8_t> good = build_frame(spec);
+
+    // 1) EtherType=0x0800，但抓到的数据不足 20 字节 IP 首部
+    std::vector<std::uint8_t> truncated = good;
+    truncated.resize(14 + 12);
+    CHECK_FALSE(wildcard->matches(view_of(truncated)));
+
+    // 2) EtherType=0x0800，version 字段是 6（畸形）
+    std::vector<std::uint8_t> bad_version = good;
+    bad_version[14] = 0x65;
+    CHECK_FALSE(wildcard->matches(view_of(bad_version)));
+
+    // 3) IHL < 5（首部长度 16 字节）
+    std::vector<std::uint8_t> bad_ihl = good;
+    bad_ihl[14] = 0x44;
+    CHECK_FALSE(wildcard->matches(view_of(bad_ihl)));
+
+    // 4) total_length 小于首部长度（畸形）
+    std::vector<std::uint8_t> bad_total = good;
+    bad_total[16] = 0x00;
+    bad_total[17] = 0x0A;  // total_length = 10 < 20
+    CHECK_FALSE(wildcard->matches(view_of(bad_total)));
+
+    // 5) 单层 VLAN 内层的 IPv4 首部残缺：同样不得命中
+    FrameSpec vlan_spec = spec;
+    vlan_spec.vlan = true;
+    std::vector<std::uint8_t> vlan_truncated = build_frame(vlan_spec);
+    vlan_truncated.resize(18 + 12);
+    CHECK_FALSE(wildcard->matches(view_of(vlan_truncated)));
+
+    // 6) 对照：以太头完整且 EtherType 明确非 IPv4 的帧，仍由全通配放行
+    FrameSpec ipv6_spec;
+    ipv6_spec.ether_type = 0x86DD;
+    ipv6_spec.payload_only = 40;
+    CHECK_TRUE(wildcard->matches(view_of(build_frame(ipv6_spec))));
+    FrameSpec arp_spec;
+    arp_spec.ether_type = 0x0806;
+    arp_spec.payload_only = 28;
+    CHECK_TRUE(wildcard->matches(view_of(build_frame(arp_spec))));
+
+    // 7) 正常 IPv4 帧仍命中全通配
+    CHECK_TRUE(wildcard->matches(view_of(good)));
+}
+
 }  // namespace
 
 int main() {
@@ -426,6 +481,7 @@ int main() {
     test_snapshot_lifecycle(*filter);
     test_snapshot_limits();
     test_matches(*filter);
+    test_malformed_ipv4_never_matches(*filter);
     test_match_without_port_parsing(*filter);
     test_default_allow_configuration();
 
