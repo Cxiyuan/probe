@@ -57,6 +57,7 @@ public:
 };
 
 struct FakeLink {
+    std::uint32_t index = 0;
     bool exists = false;
     bool admin_up = false;
     bool carrier = false;
@@ -108,15 +109,14 @@ public:
     probe::VethOpStatus set_mtu_status = probe::VethOpStatus::kOk;
     probe::VethOpStatus set_up_status = probe::VethOpStatus::kOk;
 
+    std::uint32_t next_index = 100;
+
     std::uint32_t interface_index(const std::string& ifname) override {
-        std::uint32_t index = 1;
-        for (const auto& entry : links) {
-            if (entry.first == ifname) {
-                return entry.second.exists ? index : 0;
-            }
-            ++index;
+        const auto iterator = links.find(ifname);
+        if (iterator == links.end() || !iterator->second.exists) {
+            return 0;
         }
-        return 0;
+        return iterator->second.index;
     }
 
     probe::InterfaceLink query_link(const std::string& ifname) override {
@@ -164,10 +164,12 @@ public:
         local_link.exists = true;
         local_link.peer_resolved = true;
         local_link.peer_name = peer;
+        local_link.index = next_index++;
         FakeLink peer_link;
         peer_link.exists = true;
         peer_link.peer_resolved = true;
         peer_link.peer_name = local;
+        peer_link.index = next_index++;
         links[local] = local_link;
         links[peer] = peer_link;
         return probe::VethOpResult::success();
@@ -197,6 +199,14 @@ public:
         return probe::VethOpResult::success();
     }
 
+    void remove_link(const std::string& ifname) {
+        links.erase(ifname);
+    }
+
+    std::size_t opened_sockets() const {
+        return sockets.size();
+    }
+
     void set_carrier(const std::string& ifname, bool carrier) {
         const auto iterator = links.find(ifname);
         if (iterator != links.end()) {
@@ -206,12 +216,14 @@ public:
 
     void preinstall_pair(const std::string& local, const std::string& peer, std::uint32_t mtu) {
         FakeLink local_link;
+        local_link.index = next_index++;
         local_link.exists = true;
         local_link.admin_up = true;
         local_link.peer_resolved = true;
         local_link.peer_name = peer;
         local_link.mtu = mtu;
         FakeLink peer_link;
+        peer_link.index = next_index++;
         peer_link.exists = true;
         peer_link.admin_up = true;
         peer_link.peer_resolved = true;
@@ -387,6 +399,7 @@ void test_create_disabled_reports_local_missing() {
 void test_peer_name_taken_blocks_creation() {
     Harness harness;
     FakeLink occupied;
+    occupied.index = 40;
     occupied.exists = true;
     occupied.admin_up = true;
     harness.network.links["ndpi-in"] = occupied;
@@ -747,6 +760,7 @@ void test_single_end_present_is_not_rebuilt() {
     Harness harness;
     // 只装本端，对端不存在且 iflink 不可解析。
     FakeLink only_local;
+    only_local.index = 30;
     only_local.exists = true;
     only_local.admin_up = true;
     only_local.carrier = false;
@@ -779,6 +793,81 @@ void test_single_end_present_is_not_rebuilt() {
     CHECK_FALSE(status.created_by_program);
 }
 
+// §9.2 第 2 步：peer 不可解析（跨 netns）且 carrier=0 → kPeerMissing。
+void test_unresolvable_peer_down_is_peer_missing() {
+    Harness harness;
+    FakeLink local_link;
+    local_link.exists = true;
+    local_link.admin_up = true;
+    local_link.carrier = false;
+    local_link.peer_resolved = false;
+    local_link.index = 10;
+    local_link.mtu = 1500;
+    harness.network.links["ndpi-out"] = local_link;
+
+    probe::DispatchConfig config = base_config();
+    config.create_veth = false;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kPeerMissing);
+
+    // carrier 起来后不再是 peer_missing（peer 跨 netns 属正常部署）。
+    harness.network.set_carrier("ndpi-out", true);
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+}
+
+// §9.1：本端消失后 peer_up_seen / created_by_program 复位，socket 关闭。
+void test_peer_up_seen_resets_when_local_disappears() {
+    Harness harness;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(base_config());
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    harness.network.set_carrier("ndpi-out", true);
+    dispatch->check_once();
+    probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    CHECK_TRUE(status.peer_up_seen);
+    CHECK_TRUE(status.created_by_program);
+
+    harness.network.remove_link("ndpi-out");
+    dispatch->check_once();
+    status = dispatch->status(probe::Engine::kDpi);
+    CHECK_TRUE(status.state == probe::EngineState::kLocalMissing);
+    CHECK_FALSE(status.peer_up_seen);
+    CHECK_FALSE(status.created_by_program);
+}
+
+// 本端删除后以新 ifindex 重建：旧 socket 必须重开，不能继续发旧 ifindex。
+void test_socket_reopened_when_ifindex_changes() {
+    Harness harness;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(base_config());
+    if (!dispatch) {
+        return;
+    }
+    CHECK_TRUE(dispatch->start().ok());
+    harness.network.set_carrier("ndpi-out", true);
+    dispatch->check_once();
+    const std::size_t before = harness.network.opened_sockets();
+    CHECK_TRUE(before >= 1);
+
+    // 模拟"本端被删后重建"：ifindex 变化，socket 必须重新打开。
+    harness.network.links["ndpi-out"].index = 777;
+    dispatch->check_once();
+    CHECK_TRUE(harness.network.opened_sockets() > before);
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+
+    FakeSocket* dpi = harness.network.socket(harness.network.opened_sockets() - 1);
+    const std::vector<std::uint8_t> frame = make_frame(64);
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([dpi] { return dpi != nullptr && dpi->sent_sizes.size() == 1; }));
+    dispatch->stop();
+}
+
 }  // namespace
 
 int main() {
@@ -799,6 +888,9 @@ int main() {
     test_invalid_config_rejected();
     test_veth_status_is_structured();
     test_single_end_present_is_not_rebuilt();
+    test_unresolvable_peer_down_is_peer_missing();
+    test_peer_up_seen_resets_when_local_disappears();
+    test_socket_reopened_when_ifindex_changes();
 
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);

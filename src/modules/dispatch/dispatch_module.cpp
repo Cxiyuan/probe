@@ -46,6 +46,7 @@ struct EngineSlot {
     EngineStatus status;
     bool created_by_program = false;
     bool peer_up_seen = false;
+    bool local_existed = false;
     bool pair_configured = false;
     std::uint32_t effective_mtu = 0;
     VethOpStatus veth_status = VethOpStatus::kOk;  // 最近一次 ensure 动作结果
@@ -54,12 +55,12 @@ struct EngineSlot {
     // 发送 socket 只在 health 线程打开、worker 线程使用。
     std::mutex socket_mutex;
     std::unique_ptr<IPacketSocket> socket;
+    std::uint32_t bound_ifindex = 0;
     std::string socket_error;
 
     // 连续错误计数与累计计数（worker 线程写，health 线程读）。
     std::atomic<int> consecutive_send_errors{0};
     std::atomic<int> consecutive_mtu_errors{0};
-    std::atomic<std::uint64_t> mtu_errors_total{0};
     std::atomic<bool> available{false};
 
     std::chrono::steady_clock::time_point last_mtu_resample{};
@@ -177,7 +178,7 @@ public:
         const EngineSlot& slot = slots_[index];
         std::lock_guard<std::mutex> guard(slot.status_mutex);
         EngineStatus copy = slot.status;
-        copy.mtu_errors = slot.mtu_errors_total.load();
+        copy.mtu_errors = static_cast<std::uint64_t>(slot.consecutive_mtu_errors.load());
         return copy;
     }
 
@@ -204,12 +205,21 @@ private:
         EngineSlot& slot = slots_[index];
         InterfaceLink link = network_.query_link(slot.local);
         if (!link.exists) {
+            if (slot.local_existed) {
+                // 本端消失（被外部删除）：peer_up_seen / created_by_program 复位，
+                // 旧发送 socket 失效必须关闭（ifindex 可能被系统复用）。
+                reset_slot_state_after_disappearance(slot);
+            }
+            slot.local_existed = false;
             ensure_local(slot);
             link = network_.query_link(slot.local);
         } else if (slot.created_by_program && !slot.pair_configured) {
             // 上次建链成功但两端配置未完成：重试两端配置（owner 最终裁定：两端都配 MTU/up）。
             configure_pair(slot);
             link = network_.query_link(slot.local);
+        }
+        if (link.exists) {
+            slot.local_existed = true;
         }
 
         EngineState state = EngineState::kAvailable;
@@ -219,14 +229,16 @@ private:
             state = EngineState::kLocalMissing;
             detail = slot.pending_detail.empty() ? "local veth does not exist" : slot.pending_detail;
         } else {
-            const bool peer_name_taken =
-                !link.peer_resolved && network_.interface_index(slot.peer) != 0;
-            if (link.peer_resolved && link.peer_name != slot.peer) {
+            const bool peer_name_mismatch =
+                link.peer_resolved && link.peer_name != slot.peer;
+            const bool peer_unresolved_and_down = !link.peer_resolved && !link.carrier;
+            if (peer_name_mismatch || peer_unresolved_and_down) {
+                // §9.2 第 2 步：名字不符，或 peer 不可解析（跨 netns）且 carrier=0。
                 state = EngineState::kPeerMissing;
-                detail = "iflink points to " + link.peer_name + ", configured peer is " + slot.peer;
-            } else if (peer_name_taken) {
-                state = EngineState::kPeerMissing;
-                detail = "peer name " + slot.peer + " is taken by another device";
+                detail = peer_name_mismatch
+                             ? "iflink points to " + link.peer_name + ", configured peer is " +
+                                   slot.peer
+                             : "peer is not resolvable in this netns and carrier is down";
             } else if (!link.admin_up) {
                 state = EngineState::kPeerDown;
                 detail = "local interface is administratively down";
@@ -243,11 +255,25 @@ private:
         }
 
         if (state == EngineState::kAvailable) {
-            if (!slot.socket) {
+            const std::uint32_t ifindex = network_.interface_index(slot.local);
+            bool socket_ready = false;
+            {
+                std::lock_guard<std::mutex> guard(slot.socket_mutex);
+                if (slot.socket && slot.bound_ifindex == ifindex && ifindex != 0) {
+                    socket_ready = true;
+                } else {
+                    // 本端被删除后重建导致 ifindex 变化：旧 socket 绑的是失效 ifindex。
+                    slot.socket.reset();
+                    slot.bound_ifindex = 0;
+                }
+            }
+            if (!socket_ready && ifindex != 0) {
                 open_socket(slot);
+                std::lock_guard<std::mutex> guard(slot.socket_mutex);
+                socket_ready = slot.socket != nullptr;
             }
             const int threshold = std::max(1, static_cast<int>(config_.send_error_degrade_threshold));
-            if (!slot.socket) {
+            if (!socket_ready) {
                 state = EngineState::kSendFailing;
                 detail = "cannot open send socket: " + slot.socket_error;
             } else if (slot.consecutive_mtu_errors.load() >= threshold) {
@@ -275,10 +301,30 @@ private:
                 slot.effective_mtu = link.mtu;
             }
             slot.status.effective_mtu = slot.effective_mtu;
-            slot.status.mtu_errors = slot.mtu_errors_total.load();
+            // 契约 v1.2：EngineStatus.mtu_errors 是"连续 EMSGSIZE 计数"（stats 侧才是累计）。
+            slot.status.mtu_errors = static_cast<std::uint64_t>(slot.consecutive_mtu_errors.load());
             slot.status.veth_status = slot.veth_status;
         }
         slot.available.store(state == EngineState::kAvailable);
+    }
+
+    // 本端消失后的复位（契约 §9.1：peer_up_seen 保持到本端消失/重建）。
+    void reset_slot_state_after_disappearance(EngineSlot& slot) {
+        {
+            std::lock_guard<std::mutex> guard(slot.socket_mutex);
+            slot.socket.reset();
+            slot.bound_ifindex = 0;
+        }
+        std::lock_guard<std::mutex> guard(slot.status_mutex);
+        slot.peer_up_seen = false;
+        slot.created_by_program = false;
+        slot.pair_configured = false;
+        slot.effective_mtu = 0;
+        slot.consecutive_send_errors.store(0);
+        slot.consecutive_mtu_errors.store(0);
+        slot.last_mtu_resample = std::chrono::steady_clock::time_point{};
+        logger_.log(LogLevel::kInfo, "dispatch: local veth " + slot.local +
+                                         " disappeared; state and send socket reset");
     }
 
     void set_veth_status(EngineSlot& slot, VethOpStatus status) {
@@ -382,11 +428,12 @@ private:
         {
             std::lock_guard<std::mutex> guard(slot.socket_mutex);
             slot.socket = std::move(socket);
+            slot.bound_ifindex = ifindex;
             slot.socket_error.clear();
         }
     }
 
-    // 契约 §4.4：仅 kMtuMismatch + 继承模式 + 本程序建链时，限频重采样并只升本端。
+    // 契约 §4.4：仅 kMtuMismatch + 继承模式 + 本程序建链时，限频重采样并对两端一起升。
     bool recover_mtu(EngineSlot& slot) {
         if (config_.veth_mtu != 0 || !config_.inherit_mtu_provider) {
             return false;
@@ -422,7 +469,6 @@ private:
         }
         std::lock_guard<std::mutex> guard(slot.status_mutex);
         slot.effective_mtu = candidate;
-        slot.mtu_errors_total.store(0);
         slot.consecutive_mtu_errors.store(0);
         logger_.log(LogLevel::kInfo, "dispatch: mtu recovered on " + slot.local + " <-> " +
                                          slot.peer + " to " + std::to_string(candidate));
@@ -494,7 +540,6 @@ private:
                 // EMSGSIZE 单列，不计入 send_errors（需求基线 §8.3.4）。
                 stats_.on_mtu_error(engine, frame.size());
                 slot.consecutive_mtu_errors.fetch_add(1);
-                slot.mtu_errors_total.fetch_add(1);
                 break;
             case SendStatus::kLinkError:
                 stats_.on_send_error(engine, frame.size());
