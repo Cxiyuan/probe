@@ -116,7 +116,16 @@ public:
         if (iterator == links.end() || !iterator->second.exists) {
             return 0;
         }
-        return iterator->second.index;
+        if (iterator->second.index != 0) {
+            return iterator->second.index;
+        }
+        // 未显式指定 ifindex 的设备给一个稳定非零值（FNV-1a），避免用例里漏填导致误判。
+        std::uint32_t hash = 2166136261u;
+        for (char ch : ifname) {
+            hash ^= static_cast<unsigned char>(ch);
+            hash *= 16777619u;
+        }
+        return (hash % 60000u) + 1u;
     }
 
     probe::InterfaceLink query_link(const std::string& ifname) override {
