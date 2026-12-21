@@ -766,8 +766,13 @@ void test_single_end_present_is_not_rebuilt() {
     for (const std::string& call : harness.network.create_calls) {
         CHECK_TRUE(call.find("ndpi") == std::string::npos);
     }
-    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(0));
-    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(0));
+    // 另两路会被正常创建配置，因此只断言 ndpi 这一路没有被碰过。
+    for (const std::string& call : harness.network.set_mtu_calls) {
+        CHECK_TRUE(call.find("ndpi") == std::string::npos);
+    }
+    for (const std::string& call : harness.network.set_up_calls) {
+        CHECK_TRUE(call.find("ndpi") == std::string::npos);
+    }
     CHECK_TRUE(harness.network.links.find("ndpi-in") == harness.network.links.end());
     const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
     CHECK_FALSE(status.available());
