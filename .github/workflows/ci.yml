@@ -1,0 +1,95 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflow-lint:
+    name: workflow-lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: actionlint
+        run: |
+          set -euo pipefail
+          version=1.7.12
+          curl -fsSL -o "${RUNNER_TEMP}/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_linux_amd64.tar.gz"
+          tar -xzf "${RUNNER_TEMP}/actionlint.tar.gz" -C "${RUNNER_TEMP}" actionlint
+          "${RUNNER_TEMP}/actionlint" -color
+      - name: yamllint
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --break-system-packages --quiet yamllint==1.38.0
+          python3 -m yamllint -c .yamllint.yaml .github/workflows
+
+  secret-scan:
+    name: secret-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks
+        run: |
+          set -euo pipefail
+          version=8.30.1
+          curl -fsSL -o "${RUNNER_TEMP}/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_x64.tar.gz"
+          tar -xzf "${RUNNER_TEMP}/gitleaks.tar.gz" -C "${RUNNER_TEMP}" gitleaks
+          "${RUNNER_TEMP}/gitleaks" git --config .gitleaks.toml --redact --verbose .
+
+  build-test:
+    name: build-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Repo hygiene
+        run: |
+          set -euo pipefail
+          forbidden="$(git ls-files | grep -E '^(docs/|qa/|README($|\.))' || true)"
+          if [ -n "${forbidden}" ]; then
+            echo "development docs must not be tracked:" >&2
+            echo "${forbidden}" >&2
+            exit 1
+          fi
+          markdown="$(git ls-files '*.md' | grep -vE '^src/' || true)"
+          if [ -n "${markdown}" ]; then
+            echo "markdown files outside src/ must not be tracked:" >&2
+            echo "${markdown}" >&2
+            exit 1
+          fi
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev cppcheck
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPROBE_WERROR=ON
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+      - name: Static analysis
+        run: |
+          cppcheck --enable=warning,performance,portability --std=c++17 \
+            --error-exitcode=1 --inline-suppr --suppress=missingIncludeSystem \
+            --suppress='*:*third_party*' \
+            -I src/framework/include -I src/framework/third_party \
+            src/framework/src
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure

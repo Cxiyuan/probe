@@ -1,0 +1,4 @@
+add_executable(probe_framework_tests test_framework.cpp)
+target_include_directories(probe_framework_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(probe_framework_tests PRIVATE probe_framework probe_warnings)
+add_test(NAME framework_unit COMMAND probe_framework_tests)

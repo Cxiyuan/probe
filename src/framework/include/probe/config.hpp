@@ -1,0 +1,50 @@
+#pragma once
+
+// 配置加载（contract-v1）：默认值 -> 可选 JSON 文件 -> 命令行覆盖。
+
+#include <cstdint>
+#include <string>
+
+#include "probe/api.hpp"
+#include "probe/capture.hpp"
+#include "probe/dispatch.hpp"
+#include "probe/filter.hpp"
+#include "probe/store.hpp"
+#include "probe/types.hpp"
+
+namespace probe {
+
+struct AppConfig {
+    CaptureConfig capture;
+    FilterConfig filter;
+    StoreConfig store;
+    DispatchConfig dispatch;
+    ApiConfig api;
+    LogLevel log_level = LogLevel::kInfo;
+};
+
+struct CliOptions {
+    std::string config_path;
+    bool help = false;
+    bool version = false;
+    bool print_config = false;
+    std::string iface;
+    std::string db_path;
+    std::string api_host;
+    std::uint16_t api_port = 0;  // 0 = 未指定
+    std::string log_level;
+};
+
+// 解析命令行。失败返回 false 并写入 error（含具体选项）。
+bool parse_cli(int argc, char** argv, CliOptions& options, std::string& error);
+
+// 组装并校验最终配置（默认值 -> 文件 -> CLI）。失败返回 false。
+bool load_config(const CliOptions& options, AppConfig& config, std::string& error);
+
+// 用法文本，以换行结尾。
+std::string usage_text();
+
+// 将最终配置序列化为 JSON（用于 --print-config）。失败返回 false。
+bool config_to_json(const AppConfig& config, std::string& out, std::string& error);
+
+}  // namespace probe

@@ -1,0 +1,558 @@
+#include "probe/config.hpp"
+
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <fstream>
+#include <initializer_list>
+#include <string>
+#include <system_error>
+
+#include <nlohmann/json.hpp>
+
+#include "logger.hpp"
+
+namespace probe {
+namespace {
+
+using nlohmann::json;
+
+bool parse_u64(const std::string& text, std::uint64_t& out) {
+    if (text.empty()) {
+        return false;
+    }
+    std::uint64_t value = 0;
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto result = std::from_chars(begin, end, value);
+    if (result.ec != std::errc() || result.ptr != end) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool only_keys(const json& object, std::initializer_list<const char*> allowed,
+               const std::string& context, std::string& error) {
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        bool found = false;
+        for (const char* key : allowed) {
+            if (it.key() == key) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            error = context + ": unknown key \"" + it.key() + "\"";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool get_string(const json& object, const char* key, std::string& out,
+                const std::string& context, std::string& error) {
+    if (!object.contains(key)) {
+        return true;
+    }
+    const auto& value = object.at(key);
+    if (!value.is_string()) {
+        error = context + "." + key + " must be a string";
+        return false;
+    }
+    out = value.get<std::string>();
+    return true;
+}
+
+bool get_bool(const json& object, const char* key, bool& out, const std::string& context,
+              std::string& error) {
+    if (!object.contains(key)) {
+        return true;
+    }
+    const auto& value = object.at(key);
+    if (!value.is_boolean()) {
+        error = context + "." + key + " must be a boolean";
+        return false;
+    }
+    out = value.get<bool>();
+    return true;
+}
+
+bool get_uint(const json& object, const char* key, std::uint64_t min_value,
+              std::uint64_t max_value, std::uint64_t& out, const std::string& context,
+              std::string& error) {
+    if (!object.contains(key)) {
+        return true;
+    }
+    const auto& value = object.at(key);
+    std::uint64_t parsed = 0;
+    if (value.is_number_unsigned()) {
+        parsed = value.get<std::uint64_t>();
+    } else if (value.is_number_integer()) {
+        const auto signed_value = value.get<std::int64_t>();
+        if (signed_value < 0) {
+            error = context + "." + key + " must be a non-negative integer";
+            return false;
+        }
+        parsed = static_cast<std::uint64_t>(signed_value);
+    } else {
+        error = context + "." + key + " must be an integer";
+        return false;
+    }
+    if (parsed < min_value || parsed > max_value) {
+        error = context + "." + key + " is out of range [" + std::to_string(min_value) + ", " +
+                std::to_string(max_value) + "]";
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+bool apply_engine_endpoints(const json& engines, DispatchConfig& dispatch, std::string& error) {
+    if (!engines.is_object()) {
+        error = "config.dispatch.engines must be an object";
+        return false;
+    }
+    if (!only_keys(engines, {"dpi", "suricata", "zeek"}, "config.dispatch.engines", error)) {
+        return false;
+    }
+    for (auto it = engines.begin(); it != engines.end(); ++it) {
+        Engine engine = Engine::kDpi;
+        if (!engine_from_name(it.key(), engine)) {
+            error = "config.dispatch.engines: unknown engine \"" + it.key() + "\"";
+            return false;
+        }
+        if (!it.value().is_object()) {
+            error = "config.dispatch.engines." + it.key() + " must be an object";
+            return false;
+        }
+        const std::string context = "config.dispatch.engines." + it.key();
+        if (!only_keys(it.value(), {"veth", "peer"}, context, error)) {
+            return false;
+        }
+        auto& endpoint = dispatch.endpoints[engine_index(engine)];
+        if (!get_string(it.value(), "veth", endpoint.veth, context, error)) {
+            return false;
+        }
+        if (!get_string(it.value(), "peer", endpoint.peer, context, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool apply_json(const json& root, AppConfig& config, std::string& error) {
+    if (!root.is_object()) {
+        error = "config root must be a JSON object";
+        return false;
+    }
+    if (!only_keys(root, {"capture", "filter", "store", "dispatch", "api", "log"}, "config",
+                   error)) {
+        return false;
+    }
+
+    if (root.contains("capture")) {
+        const auto& section = root.at("capture");
+        if (!section.is_object()) {
+            error = "config.capture must be an object";
+            return false;
+        }
+        if (!only_keys(section, {"interface", "snaplen", "promiscuous"}, "config.capture",
+                       error)) {
+            return false;
+        }
+        if (!get_string(section, "interface", config.capture.interface_name, "config.capture",
+                        error)) {
+            return false;
+        }
+        std::uint64_t snaplen = config.capture.snaplen;
+        if (!get_uint(section, "snaplen", 64, 262144, snaplen, "config.capture", error)) {
+            return false;
+        }
+        config.capture.snaplen = static_cast<std::uint32_t>(snaplen);
+        if (!get_bool(section, "promiscuous", config.capture.promiscuous, "config.capture",
+                      error)) {
+            return false;
+        }
+    }
+
+    if (root.contains("filter")) {
+        const auto& section = root.at("filter");
+        if (!section.is_object()) {
+            error = "config.filter must be an object";
+            return false;
+        }
+        if (!only_keys(section, {"default_allow_when_empty", "max_rules"}, "config.filter",
+                       error)) {
+            return false;
+        }
+        if (!get_bool(section, "default_allow_when_empty",
+                      config.filter.default_allow_when_empty, "config.filter", error)) {
+            return false;
+        }
+        std::uint64_t max_rules = config.filter.max_rules;
+        if (!get_uint(section, "max_rules", 1, 1000000, max_rules, "config.filter", error)) {
+            return false;
+        }
+        config.filter.max_rules = static_cast<std::size_t>(max_rules);
+    }
+
+    if (root.contains("store")) {
+        const auto& section = root.at("store");
+        if (!section.is_object()) {
+            error = "config.store must be an object";
+            return false;
+        }
+        if (!only_keys(section, {"path"}, "config.store", error)) {
+            return false;
+        }
+        if (!get_string(section, "path", config.store.path, "config.store", error)) {
+            return false;
+        }
+    }
+
+    if (root.contains("dispatch")) {
+        const auto& section = root.at("dispatch");
+        if (!section.is_object()) {
+            error = "config.dispatch must be an object";
+            return false;
+        }
+        if (!only_keys(section,
+                       {"engines", "queue_capacity", "health_interval_ms",
+                        "send_error_degrade_threshold"},
+                       "config.dispatch", error)) {
+            return false;
+        }
+        if (section.contains("engines")) {
+            if (!apply_engine_endpoints(section.at("engines"), config.dispatch, error)) {
+                return false;
+            }
+        }
+        std::uint64_t queue_capacity = config.dispatch.queue_capacity;
+        if (!get_uint(section, "queue_capacity", 1, 1000000, queue_capacity, "config.dispatch",
+                      error)) {
+            return false;
+        }
+        config.dispatch.queue_capacity = static_cast<std::size_t>(queue_capacity);
+        std::uint64_t health_interval = static_cast<std::uint64_t>(config.dispatch.health_interval_ms);
+        if (!get_uint(section, "health_interval_ms", 100, 60000, health_interval,
+                      "config.dispatch", error)) {
+            return false;
+        }
+        config.dispatch.health_interval_ms = static_cast<std::int32_t>(health_interval);
+        std::uint64_t degrade_threshold =
+            static_cast<std::uint64_t>(config.dispatch.send_error_degrade_threshold);
+        if (!get_uint(section, "send_error_degrade_threshold", 1, 1000, degrade_threshold,
+                      "config.dispatch", error)) {
+            return false;
+        }
+        config.dispatch.send_error_degrade_threshold = static_cast<std::int32_t>(degrade_threshold);
+    }
+
+    if (root.contains("api")) {
+        const auto& section = root.at("api");
+        if (!section.is_object()) {
+            error = "config.api must be an object";
+            return false;
+        }
+        if (!only_keys(section, {"host", "port", "max_body_bytes"}, "config.api", error)) {
+            return false;
+        }
+        if (!get_string(section, "host", config.api.host, "config.api", error)) {
+            return false;
+        }
+        std::uint64_t port = config.api.port;
+        if (!get_uint(section, "port", 1, 65535, port, "config.api", error)) {
+            return false;
+        }
+        config.api.port = static_cast<std::uint16_t>(port);
+        std::uint64_t max_body = config.api.max_body_bytes;
+        if (!get_uint(section, "max_body_bytes", 1024, 16 * 1024 * 1024, max_body,
+                      "config.api", error)) {
+            return false;
+        }
+        config.api.max_body_bytes = static_cast<std::size_t>(max_body);
+    }
+
+    if (root.contains("log")) {
+        const auto& section = root.at("log");
+        if (!section.is_object()) {
+            error = "config.log must be an object";
+            return false;
+        }
+        if (!only_keys(section, {"level"}, "config.log", error)) {
+            return false;
+        }
+        std::string level;
+        if (section.contains("level")) {
+            if (!get_string(section, "level", level, "config.log", error)) {
+                return false;
+            }
+            LogLevel parsed = LogLevel::kInfo;
+            if (!parse_log_level(level, parsed)) {
+                error = "config.log.level: unknown level \"" + level + "\"";
+                return false;
+            }
+            config.log_level = parsed;
+        }
+    }
+
+    return true;
+}
+
+bool validate_config(const AppConfig& config, std::string& error) {
+    if (config.capture.interface_name.empty()) {
+        error =
+            "capture interface is required: use --iface <name|any> or set capture.interface in "
+            "the config file";
+        return false;
+    }
+    if (config.capture.snaplen < 64 || config.capture.snaplen > 262144) {
+        error = "capture.snaplen is out of range [64, 262144]";
+        return false;
+    }
+    if (config.filter.max_rules == 0 || config.filter.max_rules > 1000000) {
+        error = "filter.max_rules is out of range [1, 1000000]";
+        return false;
+    }
+    if (config.store.path.empty()) {
+        error = "store.path must not be empty";
+        return false;
+    }
+    if (config.dispatch.queue_capacity == 0 || config.dispatch.queue_capacity > 1000000) {
+        error = "dispatch.queue_capacity is out of range [1, 1000000]";
+        return false;
+    }
+    if (config.dispatch.health_interval_ms < 100 || config.dispatch.health_interval_ms > 60000) {
+        error = "dispatch.health_interval_ms is out of range [100, 60000]";
+        return false;
+    }
+    if (config.dispatch.send_error_degrade_threshold < 1 ||
+        config.dispatch.send_error_degrade_threshold > 1000) {
+        error = "dispatch.send_error_degrade_threshold is out of range [1, 1000]";
+        return false;
+    }
+    for (std::size_t i = 0; i < kEngineCount; ++i) {
+        const auto& endpoint = config.dispatch.endpoints[i];
+        if (endpoint.veth.empty()) {
+            error = std::string("dispatch engine ") + engine_name(static_cast<Engine>(i)) +
+                    ": veth name must not be empty";
+            return false;
+        }
+        if (endpoint.peer.empty()) {
+            error = std::string("dispatch engine ") + engine_name(static_cast<Engine>(i)) +
+                    ": peer name must not be empty";
+            return false;
+        }
+    }
+    if (config.api.host != "127.0.0.1") {
+        error = "api.host must be 127.0.0.1: v1 API only listens on loopback";
+        return false;
+    }
+    if (config.api.port == 0) {
+        error = "api.port must be in range [1, 65535]";
+        return false;
+    }
+    if (config.api.max_body_bytes < 1024 || config.api.max_body_bytes > 16 * 1024 * 1024) {
+        error = "api.max_body_bytes is out of range [1024, 16777216]";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool parse_cli(int argc, char** argv, CliOptions& options, std::string& error) {
+    for (int i = 1; i < argc; ++i) {
+        std::string option = argv[i];
+        std::string inline_value;
+        bool has_inline_value = false;
+        if (option.rfind("--", 0) == 0) {
+            const auto equals = option.find('=');
+            if (equals != std::string::npos) {
+                inline_value = option.substr(equals + 1);
+                option.resize(equals);
+                has_inline_value = true;
+            }
+        }
+
+        auto take_value = [&](std::string& out) -> bool {
+            if (has_inline_value) {
+                out = inline_value;
+            } else {
+                if (i + 1 >= argc) {
+                    error = "option " + option + " requires a value";
+                    return false;
+                }
+                out = argv[++i];
+            }
+            if (out.empty()) {
+                error = "option " + option + " requires a non-empty value";
+                return false;
+            }
+            return true;
+        };
+
+        auto reject_value = [&]() -> bool {
+            if (has_inline_value) {
+                error = "option " + option + " does not take a value";
+                return false;
+            }
+            return true;
+        };
+
+        if (option == "--help" || option == "-h") {
+            if (!reject_value()) {
+                return false;
+            }
+            options.help = true;
+        } else if (option == "--version") {
+            if (!reject_value()) {
+                return false;
+            }
+            options.version = true;
+        } else if (option == "--print-config") {
+            if (!reject_value()) {
+                return false;
+            }
+            options.print_config = true;
+        } else if (option == "--config") {
+            if (!take_value(options.config_path)) {
+                return false;
+            }
+        } else if (option == "--iface" || option == "--interface") {
+            if (!take_value(options.iface)) {
+                return false;
+            }
+        } else if (option == "--db") {
+            if (!take_value(options.db_path)) {
+                return false;
+            }
+        } else if (option == "--api") {
+            std::string endpoint;
+            if (!take_value(endpoint)) {
+                return false;
+            }
+            const auto colon = endpoint.rfind(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= endpoint.size()) {
+                error = "--api expects <host>:<port>, e.g. 127.0.0.1:8787";
+                return false;
+            }
+            std::uint64_t port = 0;
+            if (!parse_u64(endpoint.substr(colon + 1), port) || port < 1 || port > 65535) {
+                error = "--api port must be in range [1, 65535]";
+                return false;
+            }
+            options.api_host = endpoint.substr(0, colon);
+            options.api_port = static_cast<std::uint16_t>(port);
+        } else if (option == "--log-level") {
+            if (!take_value(options.log_level)) {
+                return false;
+            }
+            LogLevel level = LogLevel::kInfo;
+            if (!parse_log_level(options.log_level, level)) {
+                error = "--log-level: unknown level \"" + options.log_level + "\"";
+                return false;
+            }
+        } else {
+            error = "unknown option: " + option;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool load_config(const CliOptions& options, AppConfig& config, std::string& error) {
+    config = AppConfig{};
+
+    if (!options.config_path.empty()) {
+        std::ifstream input(options.config_path);
+        if (!input) {
+            error = "cannot open config file: " + options.config_path;
+            return false;
+        }
+        json root;
+        try {
+            input >> root;
+        } catch (const std::exception& ex) {
+            error = "config parse error: " + std::string(ex.what());
+            return false;
+        }
+        if (!apply_json(root, config, error)) {
+            return false;
+        }
+    }
+
+    if (!options.iface.empty()) {
+        config.capture.interface_name = options.iface;
+    }
+    if (!options.db_path.empty()) {
+        config.store.path = options.db_path;
+    }
+    if (!options.api_host.empty()) {
+        config.api.host = options.api_host;
+    }
+    if (options.api_port != 0) {
+        config.api.port = options.api_port;
+    }
+    if (!options.log_level.empty()) {
+        LogLevel level = LogLevel::kInfo;
+        if (!parse_log_level(options.log_level, level)) {
+            error = "invalid log level: " + options.log_level;
+            return false;
+        }
+        config.log_level = level;
+    }
+
+    return validate_config(config, error);
+}
+
+std::string usage_text() {
+    return
+        "Usage: probe-interface [options]\n"
+        "\n"
+        "Options:\n"
+        "  --config <path>        JSON config file (optional)\n"
+        "  --iface <name|any>     Capture interface; 'any' = all interfaces (required unless set in config)\n"
+        "  --db <path>            SQLite path (default: data/filters.db)\n"
+        "  --api <host:port>      API endpoint (default: 127.0.0.1:8787; host must be 127.0.0.1)\n"
+        "  --log-level <level>    trace|debug|info|warn|error (default: info)\n"
+        "  --print-config         Print effective configuration as JSON and exit\n"
+        "  --version              Print version and exit\n"
+        "  -h, --help             Show this help and exit\n";
+}
+
+bool config_to_json(const AppConfig& config, std::string& out, std::string& error) {
+    try {
+        json root;
+        root["capture"]["interface"] = config.capture.interface_name;
+        root["capture"]["snaplen"] = config.capture.snaplen;
+        root["capture"]["promiscuous"] = config.capture.promiscuous;
+        root["filter"]["default_allow_when_empty"] = config.filter.default_allow_when_empty;
+        root["filter"]["max_rules"] = config.filter.max_rules;
+        root["store"]["path"] = config.store.path;
+        for (std::size_t i = 0; i < kEngineCount; ++i) {
+            const auto engine = static_cast<Engine>(i);
+            const auto& endpoint = config.dispatch.endpoints[i];
+            root["dispatch"]["engines"][engine_name(engine)]["veth"] = endpoint.veth;
+            root["dispatch"]["engines"][engine_name(engine)]["peer"] = endpoint.peer;
+        }
+        root["dispatch"]["queue_capacity"] = config.dispatch.queue_capacity;
+        root["dispatch"]["health_interval_ms"] = config.dispatch.health_interval_ms;
+        root["dispatch"]["send_error_degrade_threshold"] =
+            config.dispatch.send_error_degrade_threshold;
+        root["api"]["host"] = config.api.host;
+        root["api"]["port"] = config.api.port;
+        root["api"]["max_body_bytes"] = config.api.max_body_bytes;
+        root["log"]["level"] = log_level_name(config.log_level);
+        out = root.dump(2);
+        out.push_back('\n');
+        return true;
+    } catch (const std::exception& ex) {
+        error = std::string("failed to serialize config: ") + ex.what();
+        return false;
+    }
+}
+
+}  // namespace probe
