@@ -657,6 +657,83 @@ void test_invalid_config_rejected() {
     CHECK_FALSE(error.empty());
 }
 
+// ---------- 结构化 veth 状态（EngineStatus.veth_status） ----------
+
+void test_veth_status_is_structured() {
+    // 建链无权限
+    {
+        Harness harness;
+        harness.network.create_status = probe::VethOpStatus::kPermissionDenied;
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make(base_config());
+        if (!dispatch) {
+            return;
+        }
+        dispatch->check_once();
+        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).veth_status ==
+                   probe::VethOpStatus::kPermissionDenied);
+    }
+    // 设 MTU 失败：记录 io_error，且因提前返回而没有执行 set_up
+    {
+        Harness harness;
+        harness.network.set_mtu_status = probe::VethOpStatus::kIoError;
+        probe::DispatchConfig config = base_config();
+        config.resolved_veth_mtu = 9000;
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+        if (!dispatch) {
+            return;
+        }
+        dispatch->check_once();
+        const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+        CHECK_TRUE(status.created_by_program);
+        CHECK_TRUE(status.veth_status == probe::VethOpStatus::kIoError);
+        CHECK_FALSE(harness.network.links["ndpi-out"].admin_up);
+    }
+    // 置 up 失败
+    {
+        Harness harness;
+        harness.network.set_up_status = probe::VethOpStatus::kUnsupported;
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make(base_config());
+        if (!dispatch) {
+            return;
+        }
+        dispatch->check_once();
+        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).veth_status ==
+                   probe::VethOpStatus::kUnsupported);
+    }
+    // 对端名字被占用
+    {
+        Harness harness;
+        FakeLink occupied;
+        occupied.exists = true;
+        occupied.admin_up = true;
+        harness.network.links["ndpi-in"] = occupied;
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make(base_config());
+        if (!dispatch) {
+            return;
+        }
+        dispatch->check_once();
+        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).veth_status ==
+                   probe::VethOpStatus::kNameConflict);
+    }
+    // 失败后成功 → 复位 kOk
+    {
+        Harness harness;
+        harness.network.create_status = probe::VethOpStatus::kIoError;
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make(base_config());
+        if (!dispatch) {
+            return;
+        }
+        dispatch->check_once();
+        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).veth_status ==
+                   probe::VethOpStatus::kIoError);
+        harness.network.create_status = probe::VethOpStatus::kOk;
+        dispatch->check_once();
+        const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+        CHECK_TRUE(status.created_by_program);
+        CHECK_TRUE(status.veth_status == probe::VethOpStatus::kOk);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -675,6 +752,7 @@ int main() {
     test_mtu_recovery_only_grows_local();
     test_explicit_mtu_disables_recovery();
     test_invalid_config_rejected();
+    test_veth_status_is_structured();
 
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);

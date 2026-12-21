@@ -48,6 +48,7 @@ struct EngineSlot {
     bool peer_up_seen = false;
     bool local_configured = false;
     std::uint32_t effective_mtu = 0;
+    VethOpStatus veth_status = VethOpStatus::kOk;  // 最近一次 ensure 动作结果
     std::string pending_detail;
 
     // 发送 socket 只在 health 线程打开、worker 线程使用。
@@ -275,8 +276,14 @@ private:
             }
             slot.status.effective_mtu = slot.effective_mtu;
             slot.status.mtu_errors = slot.mtu_errors_total.load();
+            slot.status.veth_status = slot.veth_status;
         }
         slot.available.store(state == EngineState::kAvailable);
+    }
+
+    void set_veth_status(EngineSlot& slot, VethOpStatus status) {
+        std::lock_guard<std::mutex> guard(slot.status_mutex);
+        slot.veth_status = status;
     }
 
     void ensure_local(EngineSlot& slot) {
@@ -287,15 +294,18 @@ private:
         }
         if (network_.interface_index(slot.peer) != 0) {
             slot.pending_detail = "peer name " + slot.peer + " is taken by another device";
+            set_veth_status(slot, VethOpStatus::kNameConflict);
             return;
         }
         const VethOpResult created = network_.create_veth_pair(slot.local, slot.peer);
         if (!created.ok()) {
             slot.pending_detail = std::string("create veth pair failed (") +
                                   veth_op_status_name(created.status) + "): " + created.message;
+            set_veth_status(slot, created.status);
             logger_.log(LogLevel::kWarn, "dispatch: " + slot.pending_detail);
             return;
         }
+        set_veth_status(slot, VethOpStatus::kOk);
         logger_.log(LogLevel::kInfo,
                     "dispatch: created veth pair " + slot.local + " <-> " + slot.peer);
         {
@@ -311,19 +321,23 @@ private:
         if (config_.resolved_veth_mtu != 0) {
             const VethOpResult mtu_result = network_.set_mtu(slot.local, config_.resolved_veth_mtu);
             if (!mtu_result.ok()) {
+                set_veth_status(slot, mtu_result.status);
                 logger_.log(LogLevel::kWarn, "dispatch: set mtu on " + slot.local + " failed (" +
                                                  veth_op_status_name(mtu_result.status) + "): " +
                                                  mtu_result.message);
                 return;
             }
+            set_veth_status(slot, VethOpStatus::kOk);
         }
         const VethOpResult up_result = network_.set_up(slot.local);
         if (!up_result.ok()) {
+            set_veth_status(slot, up_result.status);
             logger_.log(LogLevel::kWarn, "dispatch: set up " + slot.local + " failed (" +
                                              veth_op_status_name(up_result.status) + "): " +
                                              up_result.message);
             return;
         }
+        set_veth_status(slot, VethOpStatus::kOk);
         std::lock_guard<std::mutex> guard(slot.status_mutex);
         slot.local_configured = true;
         if (config_.resolved_veth_mtu != 0) {
@@ -386,10 +400,12 @@ private:
         }
         const VethOpResult mtu_result = network_.set_mtu(slot.local, candidate);
         if (!mtu_result.ok()) {
+            set_veth_status(slot, mtu_result.status);
             logger_.log(LogLevel::kWarn, "dispatch: mtu recovery on " + slot.local + " failed (" +
                                              veth_op_status_name(mtu_result.status) + ")");
             return false;
         }
+        set_veth_status(slot, VethOpStatus::kOk);
         std::lock_guard<std::mutex> guard(slot.status_mutex);
         slot.effective_mtu = candidate;
         slot.mtu_errors_total.store(0);
