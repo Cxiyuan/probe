@@ -1,0 +1,202 @@
+// stats 模块单元测试（验收点见 docs/interfaces/04-module-split.md 4.3）。
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "probe/stats.hpp"
+#include "probe/types.hpp"
+
+namespace {
+
+int g_failures = 0;
+
+void report_failure(const char* file, int line, const std::string& message) {
+    std::printf("FAIL %s:%d: %s\n", file, line, message.c_str());
+    ++g_failures;
+}
+
+#define CHECK_TRUE(expr)                                                        \
+    do {                                                                        \
+        if (!(expr)) {                                                          \
+            report_failure(__FILE__, __LINE__, "expected true: " #expr);        \
+        }                                                                       \
+    } while (false)
+
+#define CHECK_EQ(actual, expected)                                              \
+    do {                                                                        \
+        const auto actual_value = (actual);                                     \
+        const auto expected_value = (expected);                                 \
+        if (!(actual_value == expected_value)) {                                \
+            report_failure(__FILE__, __LINE__,                                  \
+                           std::string("expected ") + #actual + " == " + #expected); \
+        }                                                                       \
+    } while (false)
+
+class NullLogger final : public probe::ILogger {
+public:
+    void log(probe::LogLevel, const std::string&) override {}
+};
+
+std::unique_ptr<probe::IStats> make_stats(NullLogger& logger) {
+    std::string error;
+    std::unique_ptr<probe::IStats> stats = probe::create_stats(logger, error);
+    if (!stats) {
+        report_failure(__FILE__, __LINE__, "create_stats returned null");
+    }
+    return stats;
+}
+
+void test_counters() {
+    NullLogger logger;
+    std::unique_ptr<probe::IStats> stats = make_stats(logger);
+    if (!stats) {
+        return;
+    }
+    stats->on_captured(100);
+    stats->on_captured(60);
+    stats->on_matched(120);
+    stats->on_filtered_out(40);
+    stats->on_accepted(100);
+    stats->on_queue_drop(20);
+    stats->on_all_down_drop(0);
+
+    const probe::StatsSnapshot snapshot = stats->snapshot();
+    CHECK_EQ(snapshot.captured.packets, static_cast<std::uint64_t>(2));
+    CHECK_EQ(snapshot.captured.bytes, static_cast<std::uint64_t>(160));
+    CHECK_EQ(snapshot.matched.packets, static_cast<std::uint64_t>(1));
+    CHECK_EQ(snapshot.matched.bytes, static_cast<std::uint64_t>(120));
+    CHECK_EQ(snapshot.filtered_out.bytes, static_cast<std::uint64_t>(40));
+    CHECK_EQ(snapshot.accepted.bytes, static_cast<std::uint64_t>(100));
+    CHECK_EQ(snapshot.queue_drops.bytes, static_cast<std::uint64_t>(20));
+    CHECK_EQ(snapshot.all_down_drops.packets, static_cast<std::uint64_t>(1));
+
+    // 关系式（02-module-contracts 6）：captured = matched + filtered_out。
+    CHECK_EQ(snapshot.captured.bytes,
+             snapshot.matched.bytes + snapshot.filtered_out.bytes);
+}
+
+void test_engine_counters_are_separate() {
+    NullLogger logger;
+    std::unique_ptr<probe::IStats> stats = make_stats(logger);
+    if (!stats) {
+        return;
+    }
+    stats->on_sent(probe::Engine::kSuricata, 500);
+    stats->on_send_error(probe::Engine::kSuricata, 60);
+    stats->on_mtu_error(probe::Engine::kSuricata, 9000);
+    stats->on_unavailable_drop(probe::Engine::kZeek, 30);
+    stats->on_sent(probe::Engine::kDpi, 100);
+
+    const probe::StatsSnapshot snapshot = stats->snapshot();
+    const std::size_t suricata = probe::engine_index(probe::Engine::kSuricata);
+    const std::size_t zeek = probe::engine_index(probe::Engine::kZeek);
+    const std::size_t dpi = probe::engine_index(probe::Engine::kDpi);
+
+    CHECK_EQ(snapshot.engines[suricata].sent.bytes, static_cast<std::uint64_t>(500));
+    CHECK_EQ(snapshot.engines[suricata].send_errors.bytes, static_cast<std::uint64_t>(60));
+    // EMSGSIZE 单列，不得计入 send_errors（需求基线 8.3.4）。
+    CHECK_EQ(snapshot.engines[suricata].mtu_errors.bytes, static_cast<std::uint64_t>(9000));
+    CHECK_EQ(snapshot.engines[zeek].unavailable_drops.bytes, static_cast<std::uint64_t>(30));
+    CHECK_EQ(snapshot.engines[zeek].sent.packets, static_cast<std::uint64_t>(0));
+    CHECK_EQ(snapshot.engines[dpi].sent.bytes, static_cast<std::uint64_t>(100));
+}
+
+void test_uptime() {
+    NullLogger logger;
+    std::unique_ptr<probe::IStats> stats = make_stats(logger);
+    if (!stats) {
+        return;
+    }
+    const std::uint64_t first = stats->snapshot().uptime_ms;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const std::uint64_t second = stats->snapshot().uptime_ms;
+    CHECK_TRUE(second >= first);
+    CHECK_TRUE(second >= 5);
+}
+
+void test_sampling_rates() {
+    NullLogger logger;
+    std::unique_ptr<probe::IStats> stats = make_stats(logger);
+    if (!stats) {
+        return;
+    }
+    CHECK_TRUE(stats->start_sampling().ok());
+    CHECK_TRUE(stats->start_sampling().ok());  // 幂等
+
+    stats->on_captured(1500);
+    stats->on_sent(probe::Engine::kDpi, 1500);
+    // 第一个采样点只做基线（增量记 0），第二个采样点记录本秒增量。
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    stats->on_captured(1500);
+    stats->on_sent(probe::Engine::kDpi, 1500);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+
+    const probe::StatsSnapshot snapshot = stats->snapshot();
+    CHECK_EQ(snapshot.captured_rates.last_1s.bytes, static_cast<std::uint64_t>(1500));
+    CHECK_EQ(snapshot.captured_rates.last_1s.packets, static_cast<std::uint64_t>(1));
+    CHECK_EQ(snapshot.engines[probe::engine_index(probe::Engine::kDpi)].sent_rates.last_1s.bytes,
+             static_cast<std::uint64_t>(1500));
+    // 5s/60s 窗口不足时按已有完整桶平均：两个完整桶 = (0 + 1500) / 2。
+    CHECK_EQ(snapshot.captured_rates.last_5s.bytes, static_cast<std::uint64_t>(750));
+    CHECK_EQ(snapshot.captured_rates.last_60s.bytes, static_cast<std::uint64_t>(750));
+
+    stats->stop_sampling();
+    stats->stop_sampling();  // 幂等
+}
+
+void test_concurrent_snapshot() {
+    NullLogger logger;
+    std::unique_ptr<probe::IStats> stats = make_stats(logger);
+    if (!stats) {
+        return;
+    }
+    CHECK_TRUE(stats->start_sampling().ok());
+
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 500;
+    std::vector<std::thread> workers;
+    for (int index = 0; index < kThreads; ++index) {
+        workers.emplace_back([&stats] {
+            for (int iteration = 0; iteration < kPerThread; ++iteration) {
+                stats->on_captured(64);
+                stats->on_matched(64);
+                stats->on_sent(probe::Engine::kZeek, 64);
+                const probe::StatsSnapshot snapshot = stats->snapshot();
+                if (snapshot.captured.packets > 100000000) {
+                    report_failure(__FILE__, __LINE__, "implausible counter value");
+                }
+            }
+        });
+    }
+    for (std::thread& worker : workers) {
+        worker.join();
+    }
+    const probe::StatsSnapshot snapshot = stats->snapshot();
+    CHECK_EQ(snapshot.captured.packets, static_cast<std::uint64_t>(kThreads * kPerThread));
+    CHECK_EQ(snapshot.captured.bytes, static_cast<std::uint64_t>(kThreads * kPerThread * 64));
+    CHECK_EQ(snapshot.engines[probe::engine_index(probe::Engine::kZeek)].sent.packets,
+             static_cast<std::uint64_t>(kThreads * kPerThread));
+    stats->stop_sampling();
+}
+
+}  // namespace
+
+int main() {
+    test_counters();
+    test_engine_counters_are_separate();
+    test_uptime();
+    test_sampling_rates();
+    test_concurrent_snapshot();
+
+    if (g_failures != 0) {
+        std::printf("%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::printf("stats: all checks passed\n");
+    return 0;
+}
