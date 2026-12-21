@@ -220,9 +220,7 @@ CommandOutcome run_command(const std::vector<std::string>& arguments, int timeou
 
     for (int attempt = 0; attempt < 100 && !pipe_eof; ++attempt) {
         drain_output();
-        if (!pipe_eof) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     ::close(pipe_fds[0]);
     return outcome;
