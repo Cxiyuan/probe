@@ -89,13 +89,13 @@ struct DispatchConfig {
     std::uint32_t veth_mtu = 0;
 
     // 是否由本程序执行 ensure 建链（默认 true）。false 时只检测、不创建。
-    // 创建动作经 INetworkSystem::create_veth_pair 注入；该动作会由内核同时生成对端名
-    // （veth 的物理限制），但本程序**只配置本端**（MTU/up），对端一律不碰（需求基线 §8）。
+    // 创建动作经 INetworkSystem::create_veth_pair 注入；成功后**两端都配置** MTU/up；
+    // 对端除 up/MTU 外不碰（不迁 netns、不绑 socket、不改其它属性、不删除）。
     // 需要 CAP_NET_ADMIN；缺失时 create_veth_pair 返回 kPermissionDenied，该路降级。
     bool create_veth = true;
 
     // ---- 以下由框架在 create_dispatch/start 之前填充，配置文件不解析 ----
-    std::uint32_t resolved_veth_mtu = 0;  // 实际用于建链的 MTU（仅本端）
+    std::uint32_t resolved_veth_mtu = 0;  // 实际用于建链的 MTU（创建时两端一致）
     // 仅继承模式（veth_mtu==0）非空：运行期 kMtuMismatch 恢复时重采样候选接口 MTU；
     // 返回 0 表示取不到。实现须线程安全。
     std::function<std::uint32_t()> inherit_mtu_provider;
