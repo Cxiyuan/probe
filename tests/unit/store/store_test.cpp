@@ -297,6 +297,8 @@ void test_corrupted_row_rejected() {
         sqlite3_close(raw);
     }
 
+    // 重新打开（close 后 list 会返回 kInternal，这里要测的是库损坏）。
+    CHECK_TRUE(store->open().ok());
     std::vector<probe::Rule> rules;
     const probe::OpResult listed = store->list_rules(rules);
     CHECK_FALSE(listed.ok());
