@@ -1,0 +1,512 @@
+// dispatch 模块：三路 veth 的 ensure/检测、发送与计数。
+// 契约 probe/dispatch.hpp；行为见 docs/interfaces/02-module-contracts.md 第 4 节与需求基线 §8/§9。
+//
+// 线程模型：health 线程（ensure + 状态判定 + MTU 恢复）、worker 线程（出队按路发送）、
+// capture 线程调用 submit()。check_once() 可在任意线程调用，与 health 线程用 check_mutex_ 串行化。
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "probe/dispatch.hpp"
+#include "probe/network.hpp"
+#include "probe/stats.hpp"
+#include "probe/types.hpp"
+
+namespace probe {
+namespace {
+
+// ETH_P_ALL（host byte order）：发送 socket 绑定到具体接口后按接口发送。
+constexpr std::uint16_t kEtherTypeAll = 0x0003;
+constexpr std::chrono::seconds kMtuResampleInterval{5};
+
+std::int64_t epoch_millis() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+struct EngineSlot {
+    std::string local;
+    std::string peer;
+
+    // 状态与结构化字段（由 status_mutex 保护）。
+    mutable std::mutex status_mutex;
+    EngineStatus status;
+    bool created_by_program = false;
+    bool peer_up_seen = false;
+    bool local_configured = false;
+    std::uint32_t effective_mtu = 0;
+    std::string pending_detail;
+
+    // 发送 socket 只在 health 线程打开、worker 线程使用。
+    std::mutex socket_mutex;
+    std::unique_ptr<IPacketSocket> socket;
+    std::string socket_error;
+
+    // 连续错误计数与累计计数（worker 线程写，health 线程读）。
+    std::atomic<int> consecutive_send_errors{0};
+    std::atomic<int> consecutive_mtu_errors{0};
+    std::atomic<std::uint64_t> mtu_errors_total{0};
+    std::atomic<bool> available{false};
+
+    std::chrono::steady_clock::time_point last_mtu_resample{};
+};
+
+class Dispatch final : public IDispatch {
+public:
+    Dispatch(DispatchConfig config, INetworkSystem& network, IStats& stats, ILogger& logger)
+        : config_(std::move(config)), network_(network), stats_(stats), logger_(logger) {
+        for (std::size_t index = 0; index < kEngineCount; ++index) {
+            EngineSlot& slot = slots_[index];
+            slot.local = config_.endpoints[index].veth;
+            slot.peer = config_.endpoints[index].peer;
+            slot.status.engine = static_cast<Engine>(index);
+            slot.status.local_veth = slot.local;
+            slot.status.peer_veth = slot.peer;
+            slot.status.state = EngineState::kLocalMissing;
+        }
+    }
+
+    ~Dispatch() override {
+        stop();
+    }
+
+    OpResult start() override {
+        std::lock_guard<std::mutex> guard(lifecycle_mutex_);
+        if (running_) {
+            return OpResult::success();  // 幂等
+        }
+        stopped_.store(false);
+        worker_stop_.store(false);
+        health_stop_.store(false);
+        // 启动时立即执行一轮 ensure + 状态判定（契约 §4.1/§4.2）。
+        check_once_locked();
+        try {
+            worker_thread_ = std::thread(&Dispatch::worker_loop, this);
+            health_thread_ = std::thread(&Dispatch::health_loop, this);
+        } catch (const std::exception& error) {
+            worker_stop_.store(true);
+            health_stop_.store(true);
+            queue_cv_.notify_all();
+            health_cv_.notify_all();
+            if (worker_thread_.joinable()) {
+                worker_thread_.join();
+            }
+            if (health_thread_.joinable()) {
+                health_thread_.join();
+            }
+            return OpResult::failure(OpStatus::kInternal,
+                                     std::string("cannot start dispatch threads: ") + error.what());
+        }
+        running_ = true;
+        return OpResult::success();
+    }
+
+    void stop() override {
+        {
+            std::lock_guard<std::mutex> guard(lifecycle_mutex_);
+            if (!running_) {
+                return;  // 幂等
+            }
+            running_ = false;
+            stopped_.store(true);
+        }
+        worker_stop_.store(true);
+        queue_cv_.notify_all();
+        if (worker_thread_.joinable()) {
+            worker_thread_.join();
+        }
+        health_stop_.store(true);
+        health_cv_.notify_all();
+        if (health_thread_.joinable()) {
+            health_thread_.join();
+        }
+        std::lock_guard<std::mutex> guard(check_mutex_);
+        for (EngineSlot& slot : slots_) {
+            std::lock_guard<std::mutex> socket_guard(slot.socket_mutex);
+            slot.socket.reset();
+            slot.available.store(false);
+        }
+        any_available_.store(false);
+    }
+
+    void submit(FrameView frame) override {
+        if (frame_empty(frame)) {
+            return;  // 空帧不是真实流量，不计数
+        }
+        const std::size_t bytes = frame.size;
+        if (stopped_.load()) {
+            // 停机后仍被调用：不再入队，按队列丢弃计数（不冒充"三路全断"）。
+            stats_.on_queue_drop(bytes);
+            return;
+        }
+        if (!any_available_.load()) {
+            stats_.on_all_down_drop(bytes);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> guard(queue_mutex_);
+            if (queue_.size() >= config_.queue_capacity) {
+                stats_.on_queue_drop(bytes);
+                return;
+            }
+            queue_.emplace_back(frame.data, frame.data + bytes);
+        }
+        stats_.on_accepted(bytes);
+        queue_cv_.notify_one();
+    }
+
+    EngineStatus status(Engine engine) const override {
+        const std::size_t index = engine_index(engine);
+        if (index >= kEngineCount) {
+            return EngineStatus{};
+        }
+        const EngineSlot& slot = slots_[index];
+        std::lock_guard<std::mutex> guard(slot.status_mutex);
+        EngineStatus copy = slot.status;
+        copy.mtu_errors = slot.mtu_errors_total.load();
+        return copy;
+    }
+
+    void check_once() override {
+        check_once_locked();
+    }
+
+    bool any_available() const noexcept override {
+        return any_available_.load();
+    }
+
+private:
+    void check_once_locked() {
+        std::lock_guard<std::mutex> guard(check_mutex_);
+        bool any = false;
+        for (std::size_t index = 0; index < kEngineCount; ++index) {
+            evaluate(index);
+            any = any || slots_[index].available.load();
+        }
+        any_available_.store(any);
+    }
+
+    void evaluate(std::size_t index) {
+        EngineSlot& slot = slots_[index];
+        InterfaceLink link = network_.query_link(slot.local);
+        if (!link.exists) {
+            ensure_local(slot);
+            link = network_.query_link(slot.local);
+        } else if (slot.created_by_program && !slot.local_configured) {
+            // 上次建链成功但本端配置失败：只重试本端，不碰对端。
+            configure_local(slot);
+            link = network_.query_link(slot.local);
+        }
+
+        EngineState state = EngineState::kAvailable;
+        std::string detail;
+
+        if (!link.exists) {
+            state = EngineState::kLocalMissing;
+            detail = slot.pending_detail.empty() ? "local veth does not exist" : slot.pending_detail;
+        } else {
+            const bool peer_name_taken =
+                !link.peer_resolved && network_.interface_index(slot.peer) != 0;
+            if (link.peer_resolved && link.peer_name != slot.peer) {
+                state = EngineState::kPeerMissing;
+                detail = "iflink points to " + link.peer_name + ", configured peer is " + slot.peer;
+            } else if (peer_name_taken) {
+                state = EngineState::kPeerMissing;
+                detail = "peer name " + slot.peer + " is taken by another device";
+            } else if (!link.admin_up) {
+                state = EngineState::kPeerDown;
+                detail = "local interface is administratively down";
+            } else if (link.carrier) {
+                std::lock_guard<std::mutex> guard(slot.status_mutex);
+                slot.peer_up_seen = true;
+            } else if (slot.created_by_program && !slot.peer_up_seen) {
+                state = EngineState::kPeerWaitUp;
+                detail = "local veth created by program, waiting for peer";
+            } else {
+                state = EngineState::kPeerDown;
+                detail = "carrier is down";
+            }
+        }
+
+        if (state == EngineState::kAvailable) {
+            if (!slot.socket) {
+                open_socket(slot);
+            }
+            const int threshold = std::max(1, static_cast<int>(config_.send_error_degrade_threshold));
+            if (!slot.socket) {
+                state = EngineState::kSendFailing;
+                detail = "cannot open send socket: " + slot.socket_error;
+            } else if (slot.consecutive_mtu_errors.load() >= threshold) {
+                state = EngineState::kMtuMismatch;
+                detail = "consecutive EMSGSIZE reached threshold; veth MTU is too small";
+                if (recover_mtu(slot)) {
+                    state = EngineState::kAvailable;
+                    detail.clear();
+                }
+            } else if (slot.consecutive_send_errors.load() >= threshold) {
+                state = EngineState::kSendFailing;
+                detail = "consecutive send failures reached threshold";
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> guard(slot.status_mutex);
+            slot.status.state = state;
+            slot.status.detail = detail;
+            slot.status.checked_at_ms = epoch_millis();
+            slot.status.created_by_program = slot.created_by_program;
+            slot.status.peer_up_seen = slot.peer_up_seen;
+            // 复用链路（非本程序创建）以本端实际 MTU 为生效值（契约 §4.1 第 1 条）。
+            if (!slot.created_by_program) {
+                slot.effective_mtu = link.mtu;
+            }
+            slot.status.effective_mtu = slot.effective_mtu;
+            slot.status.mtu_errors = slot.mtu_errors_total.load();
+        }
+        slot.available.store(state == EngineState::kAvailable);
+    }
+
+    void ensure_local(EngineSlot& slot) {
+        slot.pending_detail.clear();
+        if (!config_.create_veth) {
+            slot.pending_detail = "create_veth disabled and local veth is missing";
+            return;
+        }
+        if (network_.interface_index(slot.peer) != 0) {
+            slot.pending_detail = "peer name " + slot.peer + " is taken by another device";
+            return;
+        }
+        const VethOpResult created = network_.create_veth_pair(slot.local, slot.peer);
+        if (!created.ok()) {
+            slot.pending_detail = std::string("create veth pair failed (") +
+                                  veth_op_status_name(created.status) + "): " + created.message;
+            logger_.log(LogLevel::kWarn, "dispatch: " + slot.pending_detail);
+            return;
+        }
+        logger_.log(LogLevel::kInfo,
+                    "dispatch: created veth pair " + slot.local + " <-> " + slot.peer);
+        {
+            std::lock_guard<std::mutex> guard(slot.status_mutex);
+            slot.created_by_program = true;
+            slot.local_configured = false;
+        }
+        configure_local(slot);
+    }
+
+    // 只配置本端：MTU 与 up，绝不触碰对端（需求基线 §8）。
+    void configure_local(EngineSlot& slot) {
+        if (config_.resolved_veth_mtu != 0) {
+            const VethOpResult mtu_result = network_.set_mtu(slot.local, config_.resolved_veth_mtu);
+            if (!mtu_result.ok()) {
+                logger_.log(LogLevel::kWarn, "dispatch: set mtu on " + slot.local + " failed (" +
+                                                 veth_op_status_name(mtu_result.status) + "): " +
+                                                 mtu_result.message);
+                return;
+            }
+        }
+        const VethOpResult up_result = network_.set_up(slot.local);
+        if (!up_result.ok()) {
+            logger_.log(LogLevel::kWarn, "dispatch: set up " + slot.local + " failed (" +
+                                             veth_op_status_name(up_result.status) + "): " +
+                                             up_result.message);
+            return;
+        }
+        std::lock_guard<std::mutex> guard(slot.status_mutex);
+        slot.local_configured = true;
+        if (config_.resolved_veth_mtu != 0) {
+            slot.effective_mtu = config_.resolved_veth_mtu;
+        }
+    }
+
+    void open_socket(EngineSlot& slot) {
+        std::string error;
+        std::unique_ptr<IPacketSocket> socket = network_.open_packet_socket(error);
+        if (!socket) {
+            slot.socket_error = error.empty() ? "open_packet_socket failed" : error;
+            return;
+        }
+        const std::uint32_t ifindex = network_.interface_index(slot.local);
+        if (ifindex == 0) {
+            slot.socket_error = "cannot resolve ifindex of " + slot.local;
+            return;
+        }
+        const OpResult bound = socket->bind(ifindex, kEtherTypeAll, false);
+        if (!bound.ok()) {
+            slot.socket_error = bound.message;
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> guard(slot.socket_mutex);
+            slot.socket = std::move(socket);
+            slot.socket_error.clear();
+        }
+    }
+
+    // 契约 §4.4：仅 kMtuMismatch + 继承模式 + 本程序建链时，限频重采样并只升本端。
+    bool recover_mtu(EngineSlot& slot) {
+        if (config_.veth_mtu != 0 || !config_.inherit_mtu_provider) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> guard(slot.status_mutex);
+            if (!slot.created_by_program) {
+                return false;
+            }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (slot.last_mtu_resample != std::chrono::steady_clock::time_point{} &&
+            now - slot.last_mtu_resample < kMtuResampleInterval) {
+            return false;
+        }
+        slot.last_mtu_resample = now;
+        const std::uint32_t candidate = config_.inherit_mtu_provider();
+        if (candidate == 0) {
+            return false;
+        }
+        std::uint32_t current = 0;
+        {
+            std::lock_guard<std::mutex> guard(slot.status_mutex);
+            current = slot.effective_mtu;
+        }
+        if (candidate <= current) {
+            return false;
+        }
+        const VethOpResult mtu_result = network_.set_mtu(slot.local, candidate);
+        if (!mtu_result.ok()) {
+            logger_.log(LogLevel::kWarn, "dispatch: mtu recovery on " + slot.local + " failed (" +
+                                             veth_op_status_name(mtu_result.status) + ")");
+            return false;
+        }
+        std::lock_guard<std::mutex> guard(slot.status_mutex);
+        slot.effective_mtu = candidate;
+        slot.mtu_errors_total.store(0);
+        slot.consecutive_mtu_errors.store(0);
+        logger_.log(LogLevel::kInfo, "dispatch: mtu recovered on " + slot.local + " to " +
+                                         std::to_string(candidate));
+        return true;
+    }
+
+    void health_loop() {
+        const int interval_ms = std::max(1, static_cast<int>(config_.health_interval_ms));
+        while (true) {
+            std::unique_lock<std::mutex> lock(health_mutex_);
+            const bool stopping = health_cv_.wait_for(
+                lock, std::chrono::milliseconds(interval_ms), [this] { return health_stop_.load(); });
+            lock.unlock();
+            if (stopping) {
+                return;
+            }
+            check_once_locked();
+        }
+    }
+
+    void worker_loop() {
+        while (true) {
+            std::vector<std::uint8_t> frame;
+            {
+                std::unique_lock<std::mutex> lock(queue_mutex_);
+                queue_cv_.wait(lock, [this] { return !queue_.empty() || worker_stop_.load(); });
+                if (queue_.empty()) {
+                    if (worker_stop_.load()) {
+                        return;
+                    }
+                    continue;
+                }
+                frame = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            for (std::size_t index = 0; index < kEngineCount; ++index) {
+                send_to_engine(index, frame);
+            }
+        }
+    }
+
+    void send_to_engine(std::size_t index, const std::vector<std::uint8_t>& frame) {
+        EngineSlot& slot = slots_[index];
+        const Engine engine = static_cast<Engine>(index);
+        if (!slot.available.load()) {
+            stats_.on_unavailable_drop(engine, frame.size());
+            return;
+        }
+        SendOutcome outcome;
+        {
+            std::lock_guard<std::mutex> guard(slot.socket_mutex);
+            if (!slot.socket) {
+                stats_.on_unavailable_drop(engine, frame.size());
+                return;
+            }
+            outcome = slot.socket->send(frame.data(), frame.size());
+        }
+        switch (outcome.status) {
+            case SendStatus::kOk:
+                stats_.on_sent(engine, frame.size());
+                slot.consecutive_send_errors.store(0);
+                slot.consecutive_mtu_errors.store(0);
+                break;
+            case SendStatus::kWouldBlock:
+                // 该路本帧丢弃，不降级（契约 §4.3）。
+                stats_.on_send_error(engine, frame.size());
+                break;
+            case SendStatus::kPayloadTooLarge:
+                // EMSGSIZE 单列，不计入 send_errors（需求基线 §8.3.4）。
+                stats_.on_mtu_error(engine, frame.size());
+                slot.consecutive_mtu_errors.fetch_add(1);
+                slot.mtu_errors_total.fetch_add(1);
+                break;
+            case SendStatus::kLinkError:
+                stats_.on_send_error(engine, frame.size());
+                slot.consecutive_send_errors.fetch_add(1);
+                break;
+        }
+    }
+
+    DispatchConfig config_;
+    INetworkSystem& network_;
+    IStats& stats_;
+    ILogger& logger_;
+
+    std::array<EngineSlot, kEngineCount> slots_{};
+    std::atomic<bool> any_available_{false};
+
+    std::mutex lifecycle_mutex_;
+    std::mutex check_mutex_;
+    bool running_ = false;
+    std::atomic<bool> stopped_{false};
+
+    std::mutex queue_mutex_;
+    std::condition_variable queue_cv_;
+    std::deque<std::vector<std::uint8_t>> queue_;
+    std::atomic<bool> worker_stop_{false};
+    std::thread worker_thread_;
+
+    std::mutex health_mutex_;
+    std::condition_variable health_cv_;
+    std::atomic<bool> health_stop_{false};
+    std::thread health_thread_;
+};
+
+}  // namespace
+
+std::unique_ptr<IDispatch> create_dispatch(const DispatchConfig& config, INetworkSystem& network,
+                                           IStats& stats, ILogger& logger, std::string& error) {
+    if (config.queue_capacity == 0) {
+        error = "dispatch: queue_capacity must be greater than 0";
+        return nullptr;
+    }
+    return std::make_unique<Dispatch>(config, network, stats, logger);
+}
+
+}  // namespace probe

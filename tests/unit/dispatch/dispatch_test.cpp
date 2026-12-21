@@ -1,0 +1,684 @@
+// dispatch 模块单元测试（验收点见 docs/interfaces/04-module-split.md 4.4）。
+// 全部状态用伪造 INetworkSystem/IPacketSocket + check_once() 确定性触发，不用 sleep 轮询状态；
+// 只有"帧是否真的被发出去"这类跨线程断言才做有上限的短暂轮询。
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "probe/dispatch.hpp"
+#include "probe/network.hpp"
+#include "probe/stats.hpp"
+#include "probe/types.hpp"
+
+namespace {
+
+int g_failures = 0;
+
+void report_failure(const char* file, int line, const std::string& message) {
+    std::printf("FAIL %s:%d: %s\n", file, line, message.c_str());
+    ++g_failures;
+}
+
+#define CHECK_TRUE(expr)                                                        \
+    do {                                                                        \
+        if (!(expr)) {                                                          \
+            report_failure(__FILE__, __LINE__, "expected true: " #expr);        \
+        }                                                                       \
+    } while (false)
+
+#define CHECK_FALSE(expr)                                                       \
+    do {                                                                        \
+        if ((expr)) {                                                           \
+            report_failure(__FILE__, __LINE__, "expected false: " #expr);       \
+        }                                                                       \
+    } while (false)
+
+#define CHECK_EQ(actual, expected)                                              \
+    do {                                                                        \
+        const auto actual_value = (actual);                                     \
+        const auto expected_value = (expected);                                 \
+        if (!(actual_value == expected_value)) {                                \
+            report_failure(__FILE__, __LINE__,                                  \
+                           std::string("expected ") + #actual + " == " + #expected); \
+        }                                                                       \
+    } while (false)
+
+class NullLogger final : public probe::ILogger {
+public:
+    void log(probe::LogLevel, const std::string&) override {}
+};
+
+struct FakeLink {
+    bool exists = false;
+    bool admin_up = false;
+    bool carrier = false;
+    bool peer_resolved = false;
+    std::string peer_name;
+    std::uint32_t mtu = 1500;
+};
+
+class FakeSocket final : public probe::IPacketSocket {
+public:
+    probe::OpResult bind_result = probe::OpResult::success();
+    std::deque<probe::SendStatus> scripted;
+    std::vector<std::size_t> sent_sizes;
+    std::uint32_t bound_ifindex = 0;
+
+    probe::OpResult bind(std::uint32_t ifindex, std::uint16_t, bool) override {
+        bound_ifindex = ifindex;
+        return bind_result;
+    }
+
+    probe::RxStatus receive(std::uint8_t*, std::size_t, probe::RxInfo&, int) override {
+        return probe::RxStatus::kTimeout;
+    }
+
+    probe::SendOutcome send(const std::uint8_t* data, std::size_t length) override {
+        probe::SendOutcome outcome;
+        if (data != nullptr) {
+            sent_sizes.push_back(length);
+        }
+        if (!scripted.empty()) {
+            outcome.status = scripted.front();
+            scripted.pop_front();
+        }
+        return outcome;
+    }
+
+    void close() override {}
+};
+
+class FakeNetwork final : public probe::INetworkSystem {
+public:
+    std::map<std::string, FakeLink> links;
+    std::vector<std::string> create_calls;
+    std::vector<std::string> set_mtu_calls;
+    std::vector<std::string> set_up_calls;
+    std::vector<FakeSocket*> sockets;
+
+    probe::VethOpStatus create_status = probe::VethOpStatus::kOk;
+    probe::VethOpStatus set_mtu_status = probe::VethOpStatus::kOk;
+    probe::VethOpStatus set_up_status = probe::VethOpStatus::kOk;
+
+    std::uint32_t interface_index(const std::string& ifname) override {
+        std::uint32_t index = 1;
+        for (const auto& entry : links) {
+            if (entry.first == ifname) {
+                return entry.second.exists ? index : 0;
+            }
+            ++index;
+        }
+        return 0;
+    }
+
+    probe::InterfaceLink query_link(const std::string& ifname) override {
+        probe::InterfaceLink out;
+        const auto iterator = links.find(ifname);
+        if (iterator == links.end() || !iterator->second.exists) {
+            return out;
+        }
+        out.exists = true;
+        out.admin_up = iterator->second.admin_up;
+        out.carrier = iterator->second.carrier;
+        out.peer_resolved = iterator->second.peer_resolved;
+        out.peer_name = iterator->second.peer_name;
+        out.mtu = iterator->second.mtu;
+        return out;
+    }
+
+    std::uint32_t interface_mtu(const std::string& ifname) override {
+        const auto iterator = links.find(ifname);
+        return iterator == links.end() ? 0 : iterator->second.mtu;
+    }
+
+    std::vector<std::string> list_interfaces() override {
+        std::vector<std::string> names;
+        for (const auto& entry : links) {
+            names.push_back(entry.first);
+        }
+        return names;
+    }
+
+    std::unique_ptr<probe::IPacketSocket> open_packet_socket(std::string& error) override {
+        error.clear();
+        auto socket = std::make_unique<FakeSocket>();
+        sockets.push_back(socket.get());
+        return socket;
+    }
+
+    probe::VethOpResult create_veth_pair(const std::string& local,
+                                         const std::string& peer) override {
+        create_calls.push_back(local + "|" + peer);
+        if (create_status != probe::VethOpStatus::kOk) {
+            return probe::VethOpResult::failure(create_status, "scripted failure");
+        }
+        FakeLink local_link;
+        local_link.exists = true;
+        local_link.peer_resolved = true;
+        local_link.peer_name = peer;
+        FakeLink peer_link;
+        peer_link.exists = true;
+        peer_link.peer_resolved = true;
+        peer_link.peer_name = local;
+        links[local] = local_link;
+        links[peer] = peer_link;
+        return probe::VethOpResult::success();
+    }
+
+    probe::VethOpResult set_mtu(const std::string& ifname, std::uint32_t mtu) override {
+        set_mtu_calls.push_back(ifname + "=" + std::to_string(mtu));
+        if (set_mtu_status != probe::VethOpStatus::kOk) {
+            return probe::VethOpResult::failure(set_mtu_status, "scripted failure");
+        }
+        const auto iterator = links.find(ifname);
+        if (iterator != links.end()) {
+            iterator->second.mtu = mtu;
+        }
+        return probe::VethOpResult::success();
+    }
+
+    probe::VethOpResult set_up(const std::string& ifname) override {
+        set_up_calls.push_back(ifname);
+        if (set_up_status != probe::VethOpStatus::kOk) {
+            return probe::VethOpResult::failure(set_up_status, "scripted failure");
+        }
+        const auto iterator = links.find(ifname);
+        if (iterator != links.end()) {
+            iterator->second.admin_up = true;
+        }
+        return probe::VethOpResult::success();
+    }
+
+    void set_carrier(const std::string& ifname, bool carrier) {
+        const auto iterator = links.find(ifname);
+        if (iterator != links.end()) {
+            iterator->second.carrier = carrier;
+        }
+    }
+
+    void preinstall_pair(const std::string& local, const std::string& peer, std::uint32_t mtu) {
+        FakeLink local_link;
+        local_link.exists = true;
+        local_link.admin_up = true;
+        local_link.peer_resolved = true;
+        local_link.peer_name = peer;
+        local_link.mtu = mtu;
+        FakeLink peer_link;
+        peer_link.exists = true;
+        peer_link.admin_up = true;
+        peer_link.peer_resolved = true;
+        peer_link.peer_name = local;
+        peer_link.mtu = mtu;
+        links[local] = local_link;
+        links[peer] = peer_link;
+    }
+
+    FakeSocket* socket(std::size_t index) const {
+        return index < sockets.size() ? sockets[index] : nullptr;
+    }
+};
+
+struct Harness {
+    FakeNetwork network;
+    NullLogger logger;
+    std::unique_ptr<probe::IStats> stats;
+
+    Harness() {
+        std::string error;
+        stats = probe::create_stats(logger, error);
+    }
+
+    std::unique_ptr<probe::IDispatch> make(probe::DispatchConfig config) {
+        std::string error;
+        std::unique_ptr<probe::IDispatch> dispatch =
+            probe::create_dispatch(config, network, *stats, logger, error);
+        if (!dispatch) {
+            report_failure(__FILE__, __LINE__, "create_dispatch failed: " + error);
+        }
+        return dispatch;
+    }
+};
+
+probe::DispatchConfig base_config() {
+    probe::DispatchConfig config;
+    config.health_interval_ms = 3600000;  // 让 health 线程在用例期间不主动跑，避免与 check_once 竞争
+    config.queue_capacity = 64;
+    return config;
+}
+
+template <typename Predicate>
+bool wait_until(Predicate predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return predicate();
+}
+
+std::vector<std::uint8_t> make_frame(std::size_t size) {
+    std::vector<std::uint8_t> frame(size, 0xAB);
+    return frame;
+}
+
+probe::FrameView view_of(const std::vector<std::uint8_t>& frame) {
+    probe::FrameView view;
+    view.data = frame.data();
+    view.size = frame.size();
+    return view;
+}
+
+// ---------- ensure 与状态机 ----------
+
+void test_ensure_creates_pair_and_configures_local_only() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    config.resolved_veth_mtu = 9000;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(3));
+    CHECK_EQ(harness.network.create_calls[0], std::string("ndpi-out|ndpi-in"));
+    CHECK_EQ(harness.network.create_calls[1], std::string("suricata-put|suricata-in"));
+    CHECK_EQ(harness.network.create_calls[2], std::string("zeek-out|zeek-in"));
+    // 只配置本端：对端不出现于 set_mtu / set_up。
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(3));
+    CHECK_EQ(harness.network.set_mtu_calls[0], std::string("ndpi-out=9000"));
+    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(3));
+    CHECK_EQ(harness.network.set_up_calls[0], std::string("ndpi-out"));
+    CHECK_EQ(harness.network.links["ndpi-in"].mtu, static_cast<std::uint32_t>(1500));
+    CHECK_FALSE(harness.network.links["ndpi-in"].admin_up);
+
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    CHECK_TRUE(status.created_by_program);
+    CHECK_FALSE(status.peer_up_seen);
+    CHECK_EQ(status.effective_mtu, static_cast<std::uint32_t>(9000));
+    // 本端已 up 但 carrier=0 且本次建链 → kPeerWaitUp（不是 kPeerDown）。
+    CHECK_TRUE(status.state == probe::EngineState::kPeerWaitUp);
+    CHECK_FALSE(dispatch->any_available());
+}
+
+void test_carrier_up_becomes_available() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    harness.network.set_carrier("zeek-out", true);
+    dispatch->check_once();
+
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
+    CHECK_TRUE(status.state == probe::EngineState::kAvailable);
+    CHECK_TRUE(status.peer_up_seen);
+    CHECK_TRUE(dispatch->any_available());
+    CHECK_FALSE(dispatch->status(probe::Engine::kDpi).available());
+}
+
+void test_reused_pair_is_not_touched() {
+    Harness harness;
+    harness.network.preinstall_pair("ndpi-out", "ndpi-in", 1500);
+    probe::DispatchConfig config = base_config();
+    config.resolved_veth_mtu = 9000;
+    config.create_veth = false;  // 只验证"复用不改动"，其余两路不参与
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(0));
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(0));
+    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(0));
+
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    CHECK_FALSE(status.created_by_program);
+    CHECK_EQ(status.effective_mtu, static_cast<std::uint32_t>(1500));
+    // 复用链路永远不进 kPeerWaitUp。
+    CHECK_TRUE(status.state == probe::EngineState::kPeerDown);
+}
+
+void test_peer_conflict_detected() {
+    Harness harness;
+    harness.network.preinstall_pair("ndpi-out", "ndpi-in", 1500);
+    harness.network.links["ndpi-out"].peer_name = "someone-else0";
+    probe::DispatchConfig config = base_config();
+    config.create_veth = false;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kPeerMissing);
+}
+
+void test_create_disabled_reports_local_missing() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    config.create_veth = false;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(0));
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kLocalMissing);
+    CHECK_FALSE(dispatch->any_available());
+}
+
+void test_peer_name_taken_blocks_creation() {
+    Harness harness;
+    FakeLink occupied;
+    occupied.exists = true;
+    occupied.admin_up = true;
+    harness.network.links["ndpi-in"] = occupied;
+    probe::DispatchConfig config = base_config();
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    // ndpi 那一路名字被占 → 不创建；另两路照常创建（单路失败不影响其它路）。
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(2));
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kLocalMissing);
+}
+
+void test_admin_down_and_carrier_loss() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    harness.network.set_carrier("ndpi-out", true);
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+
+    // 见过 up 之后掉 carrier → kPeerDown，不是 kPeerWaitUp。
+    harness.network.set_carrier("ndpi-out", false);
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kPeerDown);
+
+    // 本端被管理性 down → kPeerDown。
+    harness.network.links["ndpi-out"].admin_up = false;
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kPeerDown);
+}
+
+void test_create_failure_degrades_only_that_engine() {
+    Harness harness;
+    harness.network.create_status = probe::VethOpStatus::kPermissionDenied;
+    probe::DispatchConfig config = base_config();
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    const probe::OpResult started = dispatch->start();
+    CHECK_TRUE(started.ok());  // 建链失败不是启动错误
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kLocalMissing);
+    CHECK_FALSE(dispatch->any_available());
+    dispatch->stop();
+}
+
+// ---------- 发送与计数 ----------
+
+void test_send_paths_and_counters() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    config.send_error_degrade_threshold = 2;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    CHECK_TRUE(dispatch->start().ok());
+    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("suricata-put", true);
+    harness.network.set_carrier("zeek-out", true);
+    dispatch->check_once();
+
+    FakeSocket* dpi = harness.network.socket(0);
+    CHECK_TRUE(dpi != nullptr);
+    if (dpi == nullptr) {
+        dispatch->stop();
+        return;
+    }
+
+    const std::vector<std::uint8_t> frame = make_frame(64);
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
+    probe::StatsSnapshot snapshot = harness.stats->snapshot();
+    CHECK_EQ(snapshot.engines[0].sent.packets, static_cast<std::uint64_t>(1));
+    CHECK_EQ(snapshot.engines[0].sent.bytes, static_cast<std::uint64_t>(64));
+    CHECK_EQ(snapshot.accepted.packets, static_cast<std::uint64_t>(1));
+
+    // kWouldBlock：计 send_error，但不降级。
+    dpi->scripted.push_back(probe::SendStatus::kWouldBlock);
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 2; }));
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+
+    // EMSGSIZE 单列 mtu_errors，不计入 send_errors；连续达阈值 → kMtuMismatch。
+    dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+    dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+    dispatch->submit(view_of(frame));
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 4; }));
+    dispatch->check_once();
+    snapshot = harness.stats->snapshot();
+    CHECK_EQ(snapshot.engines[0].mtu_errors.packets, static_cast<std::uint64_t>(2));
+    CHECK_EQ(snapshot.engines[0].send_errors.packets, static_cast<std::uint64_t>(1));
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kMtuMismatch);
+    CHECK_EQ(dispatch->status(probe::Engine::kDpi).mtu_errors, static_cast<std::uint64_t>(2));
+    dispatch->stop();
+}
+
+void test_link_errors_reach_send_failing() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    config.send_error_degrade_threshold = 2;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    CHECK_TRUE(dispatch->start().ok());
+    harness.network.set_carrier("ndpi-out", true);
+    dispatch->check_once();
+
+    FakeSocket* dpi = harness.network.socket(0);
+    if (dpi == nullptr) {
+        dispatch->stop();
+        return;
+    }
+    const std::vector<std::uint8_t> frame = make_frame(80);
+    dpi->scripted.push_back(probe::SendStatus::kLinkError);
+    dpi->scripted.push_back(probe::SendStatus::kLinkError);
+    dispatch->submit(view_of(frame));
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 2; }));
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
+    CHECK_FALSE(dispatch->status(probe::Engine::kDpi).available());
+    dispatch->stop();
+}
+
+void test_unavailable_engines_drop_per_engine() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    CHECK_TRUE(dispatch->start().ok());
+    harness.network.set_carrier("ndpi-out", true);  // 只有 dpi 可用
+    dispatch->check_once();
+
+    const std::vector<std::uint8_t> frame = make_frame(50);
+    dispatch->submit(view_of(frame));
+    FakeSocket* dpi = harness.network.socket(0);
+    CHECK_TRUE(wait_until([dpi] { return dpi != nullptr && dpi->sent_sizes.size() == 1; }));
+    const probe::StatsSnapshot snapshot = harness.stats->snapshot();
+    CHECK_EQ(snapshot.engines[0].sent.packets, static_cast<std::uint64_t>(1));
+    CHECK_EQ(snapshot.engines[1].unavailable_drops.packets, static_cast<std::uint64_t>(1));
+    CHECK_EQ(snapshot.engines[2].unavailable_drops.packets, static_cast<std::uint64_t>(1));
+    dispatch->stop();
+}
+
+void test_all_down_and_queue_limits() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    config.create_veth = false;  // 三路都不存在 → 全不可用
+    config.queue_capacity = 1;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    const std::vector<std::uint8_t> frame = make_frame(40);
+    dispatch->submit(view_of(frame));
+    probe::StatsSnapshot snapshot = harness.stats->snapshot();
+    CHECK_EQ(snapshot.all_down_drops.packets, static_cast<std::uint64_t>(1));
+    CHECK_EQ(snapshot.accepted.packets, static_cast<std::uint64_t>(0));
+
+    // 队列满：不启动 worker（不 start），只有 dpi 可用，容量 1 → 1 条入队，其余丢弃。
+    harness.network.set_carrier("ndpi-out", true);
+    harness.network.preinstall_pair("ndpi-out", "ndpi-in", 1500);
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->any_available());
+    dispatch->submit(view_of(frame));
+    dispatch->submit(view_of(frame));
+    dispatch->submit(view_of(frame));
+    snapshot = harness.stats->snapshot();
+    CHECK_EQ(snapshot.accepted.packets, static_cast<std::uint64_t>(1));
+    CHECK_EQ(snapshot.queue_drops.packets, static_cast<std::uint64_t>(2));
+
+    // 停机后 submit 仍被调用 → 计 queue_drops（不冒充 all_down）。
+    const probe::OpResult started = dispatch->start();
+    CHECK_TRUE(started.ok());
+    dispatch->stop();
+    const std::uint64_t before = harness.stats->snapshot().queue_drops.packets;
+    dispatch->submit(view_of(frame));
+    CHECK_EQ(harness.stats->snapshot().queue_drops.packets, before + 1);
+}
+
+void test_mtu_recovery_only_grows_local() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    config.send_error_degrade_threshold = 1;
+    config.veth_mtu = 0;  // 继承模式
+    config.resolved_veth_mtu = 1500;
+    config.inherit_mtu_provider = [] { return static_cast<std::uint32_t>(9000); };
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    CHECK_TRUE(dispatch->start().ok());
+    harness.network.set_carrier("ndpi-out", true);
+    dispatch->check_once();
+
+    FakeSocket* dpi = harness.network.socket(0);
+    if (dpi == nullptr) {
+        dispatch->stop();
+        return;
+    }
+    dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+    const std::vector<std::uint8_t> frame = make_frame(9000);
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
+
+    harness.network.set_mtu_calls.clear();
+    dispatch->check_once();
+    // 恢复：只对本端 set_mtu 到 9000，且状态回到可用、mtu_errors 清零。
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(harness.network.set_mtu_calls[0], std::string("ndpi-out=9000"));
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    CHECK_TRUE(status.state == probe::EngineState::kAvailable);
+    CHECK_EQ(status.effective_mtu, static_cast<std::uint32_t>(9000));
+    CHECK_EQ(status.mtu_errors, static_cast<std::uint64_t>(0));
+    dispatch->stop();
+}
+
+void test_explicit_mtu_disables_recovery() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    config.send_error_degrade_threshold = 1;
+    config.veth_mtu = 1500;  // 显式值：程序不推翻人的决定
+    config.resolved_veth_mtu = 1500;
+    config.inherit_mtu_provider = [] { return static_cast<std::uint32_t>(9000); };
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    CHECK_TRUE(dispatch->start().ok());
+    harness.network.set_carrier("ndpi-out", true);
+    dispatch->check_once();
+
+    FakeSocket* dpi = harness.network.socket(0);
+    if (dpi == nullptr) {
+        dispatch->stop();
+        return;
+    }
+    dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+    const std::vector<std::uint8_t> frame = make_frame(9000);
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
+
+    harness.network.set_mtu_calls.clear();
+    dispatch->check_once();
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(0));
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kMtuMismatch);
+    dispatch->stop();
+}
+
+void test_invalid_config_rejected() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    config.queue_capacity = 0;
+    std::string error;
+    std::unique_ptr<probe::IDispatch> dispatch =
+        probe::create_dispatch(config, harness.network, *harness.stats, harness.logger, error);
+    CHECK_TRUE(dispatch == nullptr);
+    CHECK_FALSE(error.empty());
+}
+
+}  // namespace
+
+int main() {
+    test_ensure_creates_pair_and_configures_local_only();
+    test_carrier_up_becomes_available();
+    test_reused_pair_is_not_touched();
+    test_peer_conflict_detected();
+    test_create_disabled_reports_local_missing();
+    test_peer_name_taken_blocks_creation();
+    test_admin_down_and_carrier_loss();
+    test_create_failure_degrades_only_that_engine();
+    test_send_paths_and_counters();
+    test_link_errors_reach_send_failing();
+    test_unavailable_engines_drop_per_engine();
+    test_all_down_and_queue_limits();
+    test_mtu_recovery_only_grows_local();
+    test_explicit_mtu_disables_recovery();
+    test_invalid_config_rejected();
+
+    if (g_failures != 0) {
+        std::printf("%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::printf("dispatch: all checks passed\n");
+    return 0;
+}
