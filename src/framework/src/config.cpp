@@ -147,8 +147,8 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
         error = "config root must be a JSON object";
         return false;
     }
-    if (!only_keys(root, {"capture", "filter", "store", "dispatch", "api", "log"}, "config",
-                   error)) {
+    if (!only_keys(root, {"capture", "filter", "store", "dispatch", "api", "platform", "log"},
+                   "config", error)) {
         return false;
     }
 
@@ -275,6 +275,21 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
         config.api.max_body_bytes = static_cast<std::size_t>(max_body);
     }
 
+    if (root.contains("platform")) {
+        const auto& section = root.at("platform");
+        if (!section.is_object()) {
+            error = "config.platform must be an object";
+            return false;
+        }
+        if (!only_keys(section, {"sysfs_root"}, "config.platform", error)) {
+            return false;
+        }
+        if (!get_string(section, "sysfs_root", config.platform.sysfs_root, "config.platform",
+                        error)) {
+            return false;
+        }
+    }
+
     if (root.contains("log")) {
         const auto& section = root.at("log");
         if (!section.is_object()) {
@@ -356,6 +371,10 @@ bool validate_config(const AppConfig& config, std::string& error) {
     }
     if (config.api.max_body_bytes < 1024 || config.api.max_body_bytes > 16 * 1024 * 1024) {
         error = "api.max_body_bytes is out of range [1024, 16777216]";
+        return false;
+    }
+    if (config.platform.sysfs_root.empty()) {
+        error = "platform.sysfs_root must not be empty";
         return false;
     }
     return true;
@@ -446,6 +465,10 @@ bool parse_cli(int argc, char** argv, CliOptions& options, std::string& error) {
             }
             options.api_host = endpoint.substr(0, colon);
             options.api_port = static_cast<std::uint16_t>(port);
+        } else if (option == "--sysfs-root") {
+            if (!take_value(options.sysfs_root)) {
+                return false;
+            }
         } else if (option == "--log-level") {
             if (!take_value(options.log_level)) {
                 return false;
@@ -496,6 +519,9 @@ bool load_config(const CliOptions& options, AppConfig& config, std::string& erro
     if (options.api_port != 0) {
         config.api.port = options.api_port;
     }
+    if (!options.sysfs_root.empty()) {
+        config.platform.sysfs_root = options.sysfs_root;
+    }
     if (!options.log_level.empty()) {
         LogLevel level = LogLevel::kInfo;
         if (!parse_log_level(options.log_level, level)) {
@@ -517,6 +543,7 @@ std::string usage_text() {
         "  --iface <name|any>     Capture interface; 'any' = all interfaces (required unless set in config)\n"
         "  --db <path>            SQLite path (default: data/filters.db)\n"
         "  --api <host:port>      API endpoint (default: 127.0.0.1:8787; host must be 127.0.0.1)\n"
+        "  --sysfs-root <path>    sysfs root used by interface probes (default: /sys)\n"
         "  --log-level <level>    trace|debug|info|warn|error (default: info)\n"
         "  --print-config         Print effective configuration as JSON and exit\n"
         "  --version              Print version and exit\n"
@@ -545,6 +572,7 @@ bool config_to_json(const AppConfig& config, std::string& out, std::string& erro
         root["api"]["host"] = config.api.host;
         root["api"]["port"] = config.api.port;
         root["api"]["max_body_bytes"] = config.api.max_body_bytes;
+        root["platform"]["sysfs_root"] = config.platform.sysfs_root;
         root["log"]["level"] = log_level_name(config.log_level);
         out = root.dump(2);
         out.push_back('\n');

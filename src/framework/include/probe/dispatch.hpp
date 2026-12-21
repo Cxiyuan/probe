@@ -9,16 +9,17 @@
 #include <memory>
 #include <string>
 
+#include "probe/network.hpp"
 #include "probe/stats.hpp"
 #include "probe/types.hpp"
 
 namespace probe {
 
 enum class EngineState : std::uint8_t {
-    kAvailable = 0,    // 本端存在、peer 存在、链路 up（carrier=1）、发送 socket 可用
+    kAvailable = 0,    // 本端存在、admin up、peer 存在、链路 up（carrier=1）、发送 socket 可用
     kLocalMissing,     // 本端 veth 不存在
     kPeerMissing,      // 本端存在，但 iflink 指向的 peer 不可解析且 carrier=0
-    kPeerDown,         // 本端存在，但 carrier=0 / operstate 非 up
+    kPeerDown,         // 本端存在，但 admin down / carrier=0 / operstate 非 up
     kSendFailing,      // 连续发送失败达到阈值，暂停该路直至下次健康检查成功
 };
 
@@ -73,6 +74,7 @@ public:
     virtual ~IDispatch() = default;
 
     // 打开发送 socket 并启动工作线程 + 健康检查线程。单路 veth 缺失不是启动错误。
+    // 必须经 INetworkSystem 访问接口状态与 socket；不得直接读 sysfs/创建 socket（便于单测注入）。
     virtual OpResult start() = 0;
 
     // 停止接收新帧，排空队列后退出线程。幂等。
@@ -90,7 +92,7 @@ public:
     virtual bool any_available() const noexcept = 0;
 };
 
-std::unique_ptr<IDispatch> create_dispatch(const DispatchConfig& config, IStats& stats,
-                                           ILogger& logger, std::string& error);
+std::unique_ptr<IDispatch> create_dispatch(const DispatchConfig& config, INetworkSystem& network,
+                                           IStats& stats, ILogger& logger, std::string& error);
 
 }  // namespace probe

@@ -62,7 +62,13 @@ bool App::initialize(std::string& error) {
         return false;
     }
 
-    dispatch_ = create_dispatch(config_.dispatch, *stats_, logger_, error);
+    network_ = create_network_system(config_.platform.sysfs_root, logger_, error);
+    if (!network_) {
+        error = "network system init failed: " + error;
+        return false;
+    }
+
+    dispatch_ = create_dispatch(config_.dispatch, *network_, *stats_, logger_, error);
     if (!dispatch_) {
         return false;
     }
@@ -97,7 +103,7 @@ bool App::initialize(std::string& error) {
         config_.capture.exclude_interfaces.push_back(endpoint.peer);
     }
 
-    capture_ = create_capture(config_.capture, logger_, error);
+    capture_ = create_capture(config_.capture, *network_, logger_, error);
     if (!capture_) {
         return false;
     }

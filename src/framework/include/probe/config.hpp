@@ -14,12 +14,18 @@
 
 namespace probe {
 
+struct PlatformConfig {
+    // INetworkSystem 生产实现的 sysfs 根；默认为系统 /sys。测试/隔离环境可覆盖。
+    std::string sysfs_root = "/sys";
+};
+
 struct AppConfig {
     CaptureConfig capture;
     FilterConfig filter;
     StoreConfig store;
     DispatchConfig dispatch;
     ApiConfig api;
+    PlatformConfig platform;
     LogLevel log_level = LogLevel::kInfo;
 };
 
@@ -32,6 +38,7 @@ struct CliOptions {
     std::string db_path;
     std::string api_host;
     std::uint16_t api_port = 0;  // 0 = 未指定
+    std::string sysfs_root;
     std::string log_level;
 };
 

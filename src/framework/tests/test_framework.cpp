@@ -12,6 +12,7 @@
 
 #include "logger.hpp"
 #include "probe/config.hpp"
+#include "probe/network.hpp"
 #include "probe/types.hpp"
 #include "probe/wire.hpp"
 #include "rule_service.hpp"
@@ -210,12 +211,13 @@ void test_cli() {
     probe::CliOptions options;
     std::string error;
     CHECK(run_parse({"probe-interface", "--iface", "eth0", "--db=/tmp/probe.db", "--api",
-                     "127.0.0.1:9000", "--log-level", "debug"},
+                     "127.0.0.1:9000", "--sysfs-root", "/tmp/fake-sys", "--log-level", "debug"},
                     options, error));
     CHECK(options.iface == "eth0");
     CHECK(options.db_path == "/tmp/probe.db");
     CHECK(options.api_host == "127.0.0.1");
     CHECK(options.api_port == 9000);
+    CHECK(options.sysfs_root == "/tmp/fake-sys");
     CHECK(options.log_level == "debug");
 
     probe::CliOptions help_options;
@@ -240,6 +242,11 @@ std::filesystem::path write_temp_config(const std::string& name, const std::stri
     return path;
 }
 
+void write_text_file(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream output(path);
+    output << text;
+}
+
 void test_config_file() {
     const auto path = write_temp_config("probe-framework-test.json", R"json({
   "capture": {"interface": "any"},
@@ -248,6 +255,7 @@ void test_config_file() {
     "health_interval_ms": 250
   },
   "api": {"port": 9001},
+  "platform": {"sysfs_root": "/tmp/fake-sys"},
   "log": {"level": "debug"}
 })json");
 
@@ -261,6 +269,7 @@ void test_config_file() {
     CHECK(config.dispatch.endpoints[probe::engine_index(probe::Engine::kDpi)].veth == "tcap-dpi0");
     CHECK(config.dispatch.health_interval_ms == 250);
     CHECK(config.api.port == 9001);
+    CHECK(config.platform.sysfs_root == "/tmp/fake-sys");
     CHECK(config.log_level == probe::LogLevel::kDebug);
 
     std::filesystem::remove(path);
@@ -296,6 +305,49 @@ void test_config_json_output() {
     CHECK(parsed.at("capture").at("interface") == "eth0");
     CHECK(parsed.at("api").at("port") == 8790);
     CHECK(parsed.at("dispatch").at("engines").at("dpi").at("veth") == "tcap-dpi0");
+    CHECK(parsed.at("platform").at("sysfs_root") == "/sys");
+}
+
+void test_network_system_sysfs() {
+    NullLogger logger;
+    const auto root = std::filesystem::temp_directory_path() / "probe-framework-sysfs-test";
+    std::error_code error_code;
+    std::filesystem::remove_all(root, error_code);
+    const auto interface_dir = root / "class" / "net" / "veth-test";
+    std::filesystem::create_directories(interface_dir);
+
+    write_text_file(interface_dir / "flags", "0x1003\n");
+    write_text_file(interface_dir / "carrier", "1\n");
+    write_text_file(interface_dir / "operstate", "up\n");
+    write_text_file(interface_dir / "iflink", "0\n");
+
+    std::string error;
+    const auto network = probe::create_network_system(root.string(), logger, error);
+    CHECK(network != nullptr);
+    if (network) {
+        const auto link = network->query_link("veth-test");
+        CHECK(link.exists);
+        CHECK(link.admin_up);
+        CHECK(link.carrier);
+        CHECK(link.operstate_up);
+        CHECK(!link.peer_resolved);
+        CHECK(network->interface_index("veth-test") == 0);
+        CHECK(network->interface_index("lo") != 0);
+
+        write_text_file(interface_dir / "flags", "0x1002\n");
+        write_text_file(interface_dir / "carrier", "0\n");
+        write_text_file(interface_dir / "operstate", "down\n");
+        const auto down = network->query_link("veth-test");
+        CHECK(down.exists);
+        CHECK(!down.admin_up);
+        CHECK(!down.carrier);
+        CHECK(!down.operstate_up);
+
+        const auto missing = network->query_link("no-such-interface");
+        CHECK(!missing.exists);
+    }
+
+    std::filesystem::remove_all(root, error_code);
 }
 
 void test_rule_service() {
@@ -404,6 +456,7 @@ int main() {
     test_cli();
     test_config_file();
     test_config_json_output();
+    test_network_system_sysfs();
     test_rule_service();
     test_wire_helpers();
     test_engine_names();

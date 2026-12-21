@@ -2,6 +2,7 @@ add_library(probe_framework STATIC
     src/app.cpp
     src/config.cpp
     src/logger.cpp
+    src/network_system.cpp
     src/rule_service.cpp
 )
 

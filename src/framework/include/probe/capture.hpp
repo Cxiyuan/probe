@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "probe/network.hpp"
 #include "probe/types.hpp"
 
 namespace probe {
@@ -30,11 +31,13 @@ class ICapture {
 public:
     virtual ~ICapture() = default;
 
-    // 打开 AF_PACKET socket。失败时返回错误（无权限、接口不存在等）。
+    // 打开 AF_PACKET socket（必须经 INetworkSystem::open_packet_socket，不得直接系统调用）。
+    // 失败时返回错误（无权限、接口不存在等）。
     virtual OpResult open() = 0;
 
     // 阻塞收包，直到 stop() 被调用。每收到一帧同步调用 sink。
     // sink 不得抛出；实现必须容忍 EINTR。
+    // exclude_interfaces 在 open 时解析，并至少每 1 秒重新解析一次（veth 可能后创建）。
     virtual void run(const FrameSink& sink) = 0;
 
     // 线程安全、幂等。返回后 run() 应尽快结束（建议 poll 超时 <= 500ms）。
@@ -44,7 +47,7 @@ public:
     virtual void close() = 0;
 };
 
-std::unique_ptr<ICapture> create_capture(const CaptureConfig& config, ILogger& logger,
-                                         std::string& error);
+std::unique_ptr<ICapture> create_capture(const CaptureConfig& config, INetworkSystem& network,
+                                         ILogger& logger, std::string& error);
 
 }  // namespace probe
