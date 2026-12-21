@@ -1,6 +1,6 @@
 #pragma once
 
-// 接口契约 contract-v1.2.1（见 docs/interfaces/02-module-contracts.md）。
+// 接口契约 contract-v1.2（见 docs/interfaces/02-module-contracts.md）。
 // 任何修改都属于接口变更：架构框架提案 -> 产品负责确认 -> 同步功能模块与 QA链。
 
 #include <cstddef>
@@ -10,7 +10,7 @@
 
 namespace probe {
 
-inline constexpr const char* kContractVersion = "contract-v1.2.1";
+inline constexpr const char* kContractVersion = "contract-v1.2";
 
 // 目标架构：仅 linux/amd64（x86-64，小端）。不提供其它架构分支。
 

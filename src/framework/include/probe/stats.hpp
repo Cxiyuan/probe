@@ -1,6 +1,6 @@
 #pragma once
 
-// 统计模块契约（contract-v1.2.1）。
+// 统计模块契约（contract-v1.2）。
 // 计数口径见 docs/interfaces/02-module-contracts.md 与 03-http-api.md。
 
 #include <array>

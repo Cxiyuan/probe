@@ -1,6 +1,6 @@
 #pragma once
 
-// 平台适配契约（contract-v1.2.1）。
+// 平台适配契约（contract-v1.2）。
 //
 // 目的：capture / dispatch 不直接触碰 sysfs、AF_PACKET 或 ip 命令，而是依赖本接口。
 // 模块单测注入替身即可在无 veth、无 CAP_NET_RAW/ADMIN 的 CI 中运行；生产实现由框架提供
@@ -140,9 +140,9 @@ public:
     //   ip link add <local> type veth peer name <peer>
     //   ip link set dev <ifname> mtu <mtu>
     //   ip link set dev <ifname> up
-    // 注意：veth 由内核成对创建；v1.2.1 勘误（item 58）规定 dispatch 建链后**只对本端**
-    // 执行 set_mtu/set_up；对端只创建、不管理（不 up、不改 MTU、不迁 netns、不删除），
-    // 由引擎侧置 up。均为幂等失败安全的单步动作；是否存在/复用/冲突判断由 dispatch 负责。
+    // 注意：veth 由内核成对创建；建链成功后 dispatch 对**两端**执行 set_mtu/set_up，
+    // 对端除 up/MTU 外不做任何事（不迁 netns、不绑 socket、不改其它属性、不删除）。
+    // 均为幂等失败安全的单步动作；是否存在/复用/冲突判断由 dispatch 负责。
     virtual VethOpResult create_veth_pair(const std::string& local, const std::string& peer) = 0;
     virtual VethOpResult set_mtu(const std::string& ifname, std::uint32_t mtu) = 0;
     virtual VethOpResult set_up(const std::string& ifname) = 0;
