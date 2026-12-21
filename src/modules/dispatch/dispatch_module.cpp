@@ -46,7 +46,7 @@ struct EngineSlot {
     EngineStatus status;
     bool created_by_program = false;
     bool peer_up_seen = false;
-    bool local_configured = false;
+    bool pair_configured = false;
     std::uint32_t effective_mtu = 0;
     VethOpStatus veth_status = VethOpStatus::kOk;  // 最近一次 ensure 动作结果
     std::string pending_detail;
@@ -206,9 +206,9 @@ private:
         if (!link.exists) {
             ensure_local(slot);
             link = network_.query_link(slot.local);
-        } else if (slot.created_by_program && !slot.local_configured) {
-            // 上次建链成功但本端配置失败：只重试本端，不碰对端。
-            configure_local(slot);
+        } else if (slot.created_by_program && !slot.pair_configured) {
+            // 上次建链成功但两端配置未完成：重试两端配置（owner 最终裁定：两端都配 MTU/up）。
+            configure_pair(slot);
             link = network_.query_link(slot.local);
         }
 
@@ -311,38 +311,55 @@ private:
         {
             std::lock_guard<std::mutex> guard(slot.status_mutex);
             slot.created_by_program = true;
-            slot.local_configured = false;
+            slot.pair_configured = false;
         }
-        configure_local(slot);
+        configure_pair(slot);
     }
 
-    // 只配置本端：MTU 与 up，绝不触碰对端（需求基线 §8）。
-    void configure_local(EngineSlot& slot) {
-        if (config_.resolved_veth_mtu != 0) {
-            const VethOpResult mtu_result = network_.set_mtu(slot.local, config_.resolved_veth_mtu);
-            if (!mtu_result.ok()) {
-                set_veth_status(slot, mtu_result.status);
-                logger_.log(LogLevel::kWarn, "dispatch: set mtu on " + slot.local + " failed (" +
-                                                 veth_op_status_name(mtu_result.status) + "): " +
-                                                 mtu_result.message);
+    // owner 最终裁定：建链成功后两端都配置 MTU/up；对端除 up/MTU 外不做任何事
+    // （不迁 netns、不绑 socket、不改其它属性、不删除）。
+    void configure_pair(EngineSlot& slot) {
+        const std::uint32_t mtu = config_.resolved_veth_mtu;
+        if (mtu != 0) {
+            if (!apply_mtu(slot, slot.local, mtu) || !apply_mtu(slot, slot.peer, mtu)) {
                 return;
             }
-            set_veth_status(slot, VethOpStatus::kOk);
         }
-        const VethOpResult up_result = network_.set_up(slot.local);
-        if (!up_result.ok()) {
-            set_veth_status(slot, up_result.status);
-            logger_.log(LogLevel::kWarn, "dispatch: set up " + slot.local + " failed (" +
-                                             veth_op_status_name(up_result.status) + "): " +
-                                             up_result.message);
+        if (!apply_up(slot, slot.local) || !apply_up(slot, slot.peer)) {
             return;
         }
-        set_veth_status(slot, VethOpStatus::kOk);
         std::lock_guard<std::mutex> guard(slot.status_mutex);
-        slot.local_configured = true;
-        if (config_.resolved_veth_mtu != 0) {
-            slot.effective_mtu = config_.resolved_veth_mtu;
+        slot.pair_configured = true;
+        if (mtu != 0) {
+            slot.effective_mtu = mtu;
         }
+    }
+
+    bool apply_mtu(EngineSlot& slot, const std::string& ifname, std::uint32_t mtu) {
+        const VethOpResult result = network_.set_mtu(ifname, mtu);
+        if (!result.ok()) {
+            set_veth_status(slot, result.status);
+            logger_.log(LogLevel::kWarn, "dispatch: set mtu " + std::to_string(mtu) + " on " +
+                                             ifname + " failed (" +
+                                             veth_op_status_name(result.status) + "): " +
+                                             result.message);
+            return false;
+        }
+        set_veth_status(slot, VethOpStatus::kOk);
+        return true;
+    }
+
+    bool apply_up(EngineSlot& slot, const std::string& ifname) {
+        const VethOpResult result = network_.set_up(ifname);
+        if (!result.ok()) {
+            set_veth_status(slot, result.status);
+            logger_.log(LogLevel::kWarn, "dispatch: set up " + ifname + " failed (" +
+                                             veth_op_status_name(result.status) + "): " +
+                                             result.message);
+            return false;
+        }
+        set_veth_status(slot, VethOpStatus::kOk);
+        return true;
     }
 
     void open_socket(EngineSlot& slot) {
@@ -398,20 +415,17 @@ private:
         if (candidate <= current) {
             return false;
         }
-        const VethOpResult mtu_result = network_.set_mtu(slot.local, candidate);
-        if (!mtu_result.ok()) {
-            set_veth_status(slot, mtu_result.status);
-            logger_.log(LogLevel::kWarn, "dispatch: mtu recovery on " + slot.local + " failed (" +
-                                             veth_op_status_name(mtu_result.status) + ")");
+        // 恢复时两端一起升（owner 最终裁定：建链两端一致），任一端失败即保持 kMtuMismatch。
+        if (!apply_mtu(slot, slot.local, candidate) || !apply_mtu(slot, slot.peer, candidate)) {
+            logger_.log(LogLevel::kWarn, "dispatch: mtu recovery on " + slot.local + " failed");
             return false;
         }
-        set_veth_status(slot, VethOpStatus::kOk);
         std::lock_guard<std::mutex> guard(slot.status_mutex);
         slot.effective_mtu = candidate;
         slot.mtu_errors_total.store(0);
         slot.consecutive_mtu_errors.store(0);
-        logger_.log(LogLevel::kInfo, "dispatch: mtu recovered on " + slot.local + " to " +
-                                         std::to_string(candidate));
+        logger_.log(LogLevel::kInfo, "dispatch: mtu recovered on " + slot.local + " <-> " +
+                                         slot.peer + " to " + std::to_string(candidate));
         return true;
     }
 
