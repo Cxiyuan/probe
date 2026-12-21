@@ -301,7 +301,7 @@ probe::FrameView view_of(const std::vector<std::uint8_t>& frame) {
 
 // ---------- ensure 与状态机 ----------
 
-void test_ensure_creates_pair_and_configures_both_ends() {
+void test_ensure_creates_pair_and_configures_local_only() {
     Harness harness;
     probe::DispatchConfig config = base_config();
     config.resolved_veth_mtu = 9000;
@@ -315,15 +315,14 @@ void test_ensure_creates_pair_and_configures_both_ends() {
     CHECK_EQ(harness.network.create_calls[0], std::string("ndpi-out|ndpi-in"));
     CHECK_EQ(harness.network.create_calls[1], std::string("suricata-put|suricata-in"));
     CHECK_EQ(harness.network.create_calls[2], std::string("zeek-out|zeek-in"));
-    // owner 最终裁定：两端都配置 MTU/up（每路 2 次 set_mtu、2 次 set_up）。
-    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(6));
+    // 需求基线 §8 / item 58：创建成对，管理只到本端（每路 1 次 set_mtu、1 次 set_up）。
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(3));
     CHECK_EQ(harness.network.set_mtu_calls[0], std::string("ndpi-out=9000"));
-    CHECK_EQ(harness.network.set_mtu_calls[1], std::string("ndpi-in=9000"));
-    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(6));
+    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(3));
     CHECK_EQ(harness.network.set_up_calls[0], std::string("ndpi-out"));
-    CHECK_EQ(harness.network.set_up_calls[1], std::string("ndpi-in"));
-    CHECK_EQ(harness.network.links["ndpi-in"].mtu, static_cast<std::uint32_t>(9000));
-    CHECK_TRUE(harness.network.links["ndpi-in"].admin_up);
+    // 对端保持创建后的原状：MTU 未改、未 up。
+    CHECK_EQ(harness.network.links["ndpi-in"].mtu, static_cast<std::uint32_t>(1500));
+    CHECK_FALSE(harness.network.links["ndpi-in"].admin_up);
 
     const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
     CHECK_TRUE(status.created_by_program);
@@ -603,7 +602,7 @@ void test_all_down_and_queue_limits() {
     CHECK_EQ(harness.stats->snapshot().queue_drops.packets, before + 1);
 }
 
-void test_mtu_recovery_grows_both_ends() {
+void test_mtu_recovery_grows_local_only() {
     Harness harness;
     probe::DispatchConfig config = base_config();
     config.send_error_degrade_threshold = 1;
@@ -630,11 +629,10 @@ void test_mtu_recovery_grows_both_ends() {
 
     harness.network.set_mtu_calls.clear();
     dispatch->check_once();
-    // 恢复：两端一起升到 9000，状态回到可用、mtu_errors 清零。
-    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(2));
+    // 恢复只升本端，状态回到可用、mtu_errors 清零。
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(1));
     CHECK_EQ(harness.network.set_mtu_calls[0], std::string("ndpi-out=9000"));
-    CHECK_EQ(harness.network.set_mtu_calls[1], std::string("ndpi-in=9000"));
-    CHECK_EQ(harness.network.links["ndpi-in"].mtu, static_cast<std::uint32_t>(9000));
+    CHECK_EQ(harness.network.links["ndpi-in"].mtu, static_cast<std::uint32_t>(1500));
     const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
     CHECK_TRUE(status.state == probe::EngineState::kAvailable);
     CHECK_EQ(status.effective_mtu, static_cast<std::uint32_t>(9000));
@@ -877,10 +875,64 @@ void test_socket_reopened_when_ifindex_changes() {
     dispatch->stop();
 }
 
+// 回归护栏（产品负责要求）：对端绝不能收到 set_mtu / set_up。
+void test_peer_never_receives_mtu_or_up() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    config.resolved_veth_mtu = 9000;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    harness.network.set_carrier("ndpi-out", true);
+    dispatch->check_once();
+
+    const char* peers[] = {"ndpi-in", "suricata-in", "zeek-in"};
+    for (const std::string& call : harness.network.set_mtu_calls) {
+        for (const char* peer : peers) {
+            CHECK_TRUE(call.find(peer) == std::string::npos);
+        }
+    }
+    for (const std::string& call : harness.network.set_up_calls) {
+        for (const char* peer : peers) {
+            CHECK_TRUE(call.find(peer) == std::string::npos);
+        }
+    }
+    // 对端保持创建后的状态。
+    for (const char* peer : peers) {
+        CHECK_FALSE(harness.network.links[peer].admin_up);
+        CHECK_EQ(harness.network.links[peer].mtu, static_cast<std::uint32_t>(1500));
+    }
+}
+
+// 对端 MTU 只读提示：只进 detail，不加 API 字段，且不改动对端。
+void test_peer_mtu_hint_goes_to_detail_only() {
+    Harness harness;
+    harness.network.preinstall_pair("ndpi-out", "ndpi-in", 9000);
+    harness.network.links["ndpi-in"].mtu = 1500;  // 引擎侧 MTU 更小
+    harness.network.set_carrier("ndpi-out", true);
+    probe::DispatchConfig config = base_config();
+    config.create_veth = false;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    CHECK_TRUE(status.state == probe::EngineState::kAvailable);
+    CHECK_TRUE(status.detail.find("MTU") != std::string::npos);
+    CHECK_TRUE(status.detail.find("ndpi-in") != std::string::npos);
+    // 只读：没有对任何一端发起 set_mtu / set_up。
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(0));
+    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(0));
+}
+
 }  // namespace
 
 int main() {
-    test_ensure_creates_pair_and_configures_both_ends();
+    test_ensure_creates_pair_and_configures_local_only();
     test_carrier_up_becomes_available();
     test_reused_pair_is_not_touched();
     test_peer_conflict_detected();
@@ -892,7 +944,7 @@ int main() {
     test_link_errors_reach_send_failing();
     test_unavailable_engines_drop_per_engine();
     test_all_down_and_queue_limits();
-    test_mtu_recovery_grows_both_ends();
+    test_mtu_recovery_grows_local_only();
     test_explicit_mtu_disables_recovery();
     test_invalid_config_rejected();
     test_veth_status_is_structured();
@@ -900,6 +952,8 @@ int main() {
     test_unresolvable_peer_down_is_peer_missing();
     test_peer_up_seen_resets_when_local_disappears();
     test_socket_reopened_when_ifindex_changes();
+    test_peer_never_receives_mtu_or_up();
+    test_peer_mtu_hint_goes_to_detail_only();
 
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);

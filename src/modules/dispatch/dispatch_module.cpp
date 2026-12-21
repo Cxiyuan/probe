@@ -47,9 +47,10 @@ struct EngineSlot {
     bool created_by_program = false;
     bool peer_up_seen = false;
     bool local_existed = false;
-    bool pair_configured = false;
+    bool local_configured = false;
     std::uint32_t effective_mtu = 0;
     VethOpStatus veth_status = VethOpStatus::kOk;  // 最近一次 ensure 动作结果
+    bool peer_mtu_warned = false;                  // 对端 MTU 提示的限频标记
     std::string pending_detail;
 
     // 发送 socket 只在 health 线程打开、worker 线程使用。
@@ -213,9 +214,9 @@ private:
             slot.local_existed = false;
             ensure_local(slot);
             link = network_.query_link(slot.local);
-        } else if (slot.created_by_program && !slot.pair_configured) {
-            // 上次建链成功但两端配置未完成：重试两端配置（owner 最终裁定：两端都配 MTU/up）。
-            configure_pair(slot);
+        } else if (slot.created_by_program && !slot.local_configured) {
+            // 上次建链成功但本端配置未完成：只重试本端（需求基线 §8 / item 58）。
+            configure_local(slot);
             link = network_.query_link(slot.local);
         }
         if (link.exists) {
@@ -289,6 +290,25 @@ private:
             }
         }
 
+        // 对端 MTU 只读提示：本端 EMSGSIZE 反映不了对端 MTU，超标帧在对端接收路径被丢，
+        // 程序测不出来，只能提示部署要求（产品负责批准：只进 detail 与日志，不加 API 字段）。
+        if (link.exists && link.peer_resolved) {
+            const std::uint32_t peer_mtu = network_.interface_mtu(slot.peer);
+            if (peer_mtu != 0 && slot.effective_mtu != 0 && peer_mtu < slot.effective_mtu) {
+                const std::string hint =
+                    "peer " + slot.peer + " MTU " + std::to_string(peer_mtu) +
+                    " is smaller than local MTU " + std::to_string(slot.effective_mtu) +
+                    "; oversized frames are dropped by the peer (deployment requirement: peer MTU >= veth_mtu)";
+                detail = detail.empty() ? hint : detail + "; " + hint;
+                if (!slot.peer_mtu_warned) {
+                    slot.peer_mtu_warned = true;
+                    logger_.log(LogLevel::kError, "dispatch: " + slot.local + ": " + hint);
+                }
+            } else {
+                slot.peer_mtu_warned = false;
+            }
+        }
+
         {
             std::lock_guard<std::mutex> guard(slot.status_mutex);
             slot.status.state = state;
@@ -318,7 +338,7 @@ private:
         std::lock_guard<std::mutex> guard(slot.status_mutex);
         slot.peer_up_seen = false;
         slot.created_by_program = false;
-        slot.pair_configured = false;
+        slot.local_configured = false;
         slot.effective_mtu = 0;
         slot.consecutive_send_errors.store(0);
         slot.consecutive_mtu_errors.store(0);
@@ -357,25 +377,24 @@ private:
         {
             std::lock_guard<std::mutex> guard(slot.status_mutex);
             slot.created_by_program = true;
-            slot.pair_configured = false;
+            slot.local_configured = false;
         }
-        configure_pair(slot);
+        configure_local(slot);
     }
 
-    // owner 最终裁定：建链成功后两端都配置 MTU/up；对端除 up/MTU 外不做任何事
-    // （不迁 netns、不绑 socket、不改其它属性、不删除）。
-    void configure_pair(EngineSlot& slot) {
+    // 创建成对（veth 的物理限制），管理只到本端：只对本端设 MTU 与 up。
+    // 出处：docs/process/02-需求基线.md §8（"只配置本端"）、item 58 owner 裁定
+    //（对端 veth 由引擎侧自己置 up，程序只建对、只管本端）。
+    void configure_local(EngineSlot& slot) {
         const std::uint32_t mtu = config_.resolved_veth_mtu;
-        if (mtu != 0) {
-            if (!apply_mtu(slot, slot.local, mtu) || !apply_mtu(slot, slot.peer, mtu)) {
-                return;
-            }
+        if (mtu != 0 && !apply_mtu(slot, slot.local, mtu)) {
+            return;
         }
-        if (!apply_up(slot, slot.local) || !apply_up(slot, slot.peer)) {
+        if (!apply_up(slot, slot.local)) {
             return;
         }
         std::lock_guard<std::mutex> guard(slot.status_mutex);
-        slot.pair_configured = true;
+        slot.local_configured = true;
         if (mtu != 0) {
             slot.effective_mtu = mtu;
         }
@@ -433,7 +452,7 @@ private:
         }
     }
 
-    // 契约 §4.4：仅 kMtuMismatch + 继承模式 + 本程序建链时，限频重采样并对两端一起升。
+    // 契约 §4.4：仅 kMtuMismatch + 继承模式 + 本程序建链时，限频重采样并只升本端。
     bool recover_mtu(EngineSlot& slot) {
         if (config_.veth_mtu != 0 || !config_.inherit_mtu_provider) {
             return false;
@@ -462,16 +481,16 @@ private:
         if (candidate <= current) {
             return false;
         }
-        // 恢复时两端一起升（owner 最终裁定：建链两端一致），任一端失败即保持 kMtuMismatch。
-        if (!apply_mtu(slot, slot.local, candidate) || !apply_mtu(slot, slot.peer, candidate)) {
+        // 恢复只升本端（需求基线 §8：对端 MTU 归引擎侧），失败则保持 kMtuMismatch。
+        if (!apply_mtu(slot, slot.local, candidate)) {
             logger_.log(LogLevel::kWarn, "dispatch: mtu recovery on " + slot.local + " failed");
             return false;
         }
         std::lock_guard<std::mutex> guard(slot.status_mutex);
         slot.effective_mtu = candidate;
         slot.consecutive_mtu_errors.store(0);
-        logger_.log(LogLevel::kInfo, "dispatch: mtu recovered on " + slot.local + " <-> " +
-                                         slot.peer + " to " + std::to_string(candidate));
+        logger_.log(LogLevel::kInfo, "dispatch: mtu recovered on " + slot.local + " to " +
+                                         std::to_string(candidate));
         return true;
     }
 
