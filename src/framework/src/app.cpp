@@ -12,6 +12,8 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include "veth_mtu.hpp"
+
 namespace probe {
 namespace {
 
@@ -68,6 +70,37 @@ bool App::initialize(std::string& error) {
         return false;
     }
 
+    config_.capture.exclude_interfaces.clear();
+    for (std::size_t i = 0; i < kEngineCount; ++i) {
+        const auto& endpoint = config_.dispatch.endpoints[i];
+        config_.capture.exclude_interfaces.push_back(endpoint.veth);
+        config_.capture.exclude_interfaces.push_back(endpoint.peer);
+    }
+
+    VethMtuResolution mtu_resolution;
+    result = resolve_veth_mtu(config_.capture, *network_, config_.dispatch.veth_mtu,
+                              mtu_resolution);
+    if (!result.ok()) {
+        error = "veth mtu resolution failed: " + result.message;
+        return false;
+    }
+    config_.dispatch.resolved_veth_mtu = mtu_resolution.veth_mtu;
+    if (mtu_resolution.inherit) {
+        const CaptureConfig capture_copy = config_.capture;
+        INetworkSystem* const network_ptr = network_.get();
+        config_.dispatch.inherit_mtu_provider =
+            [capture_copy, network_ptr]() -> std::uint32_t {
+            std::string ignored;
+            return resolve_capture_mtu(capture_copy, *network_ptr, ignored);
+        };
+    } else {
+        config_.dispatch.inherit_mtu_provider = nullptr;
+    }
+    logger_.log(LogLevel::kInfo,
+                "mtu: capture=" + std::to_string(mtu_resolution.capture_mtu) + " veth=" +
+                    std::to_string(mtu_resolution.veth_mtu) +
+                    (mtu_resolution.inherit ? " (inherit)" : " (explicit)"));
+
     dispatch_ = create_dispatch(config_.dispatch, *network_, *stats_, logger_, error);
     if (!dispatch_) {
         return false;
@@ -94,13 +127,6 @@ bool App::initialize(std::string& error) {
     if (!result.ok()) {
         error = "api start failed: " + result.message;
         return false;
-    }
-
-    config_.capture.exclude_interfaces.clear();
-    for (std::size_t i = 0; i < kEngineCount; ++i) {
-        const auto& endpoint = config_.dispatch.endpoints[i];
-        config_.capture.exclude_interfaces.push_back(endpoint.veth);
-        config_.capture.exclude_interfaces.push_back(endpoint.peer);
     }
 
     capture_ = create_capture(config_.capture, *network_, logger_, error);

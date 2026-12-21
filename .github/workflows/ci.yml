@@ -93,10 +93,17 @@ jobs:
         run: cmake --build build --parallel "$(nproc)"
       - name: Static analysis
         run: |
+          set -euo pipefail
+          sources=(src/framework/src)
+          if [ -d src/modules ]; then
+            if find src/modules -name '*.cpp' -print -quit | grep -q .; then
+              sources+=(src/modules)
+            fi
+          fi
           cppcheck --enable=warning,performance,portability --std=c++17 \
             --error-exitcode=1 --inline-suppr --suppress=missingIncludeSystem \
             --suppress='*:*third_party*' \
             -I src/framework/include -I src/framework/third_party \
-            src/framework/src
+            "${sources[@]}"
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure

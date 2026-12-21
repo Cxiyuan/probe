@@ -1,7 +1,9 @@
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -16,6 +18,7 @@
 #include "probe/types.hpp"
 #include "probe/wire.hpp"
 #include "rule_service.hpp"
+#include "veth_mtu.hpp"
 
 namespace {
 
@@ -186,6 +189,45 @@ public:
     probe::OpResult delete_result;
 };
 
+class FakeNetworkSystem final : public probe::INetworkSystem {
+public:
+    std::uint32_t interface_index(const std::string& ifname) override {
+        const auto found = links.find(ifname);
+        return (found != links.end() && found->second.exists) ? 1 : 0;
+    }
+
+    probe::InterfaceLink query_link(const std::string& ifname) override {
+        const auto found = links.find(ifname);
+        return found == links.end() ? probe::InterfaceLink{} : found->second;
+    }
+
+    std::uint32_t interface_mtu(const std::string& ifname) override {
+        return query_link(ifname).mtu;
+    }
+
+    std::vector<std::string> list_interfaces() override { return interfaces; }
+
+    std::unique_ptr<probe::IPacketSocket> open_packet_socket(std::string& error) override {
+        error = "not supported by fake network system";
+        return nullptr;
+    }
+
+    probe::VethOpResult create_veth_pair(const std::string&, const std::string&) override {
+        return probe::VethOpResult::success();
+    }
+
+    probe::VethOpResult set_mtu(const std::string&, std::uint32_t) override {
+        return probe::VethOpResult::success();
+    }
+
+    probe::VethOpResult set_up(const std::string&) override {
+        return probe::VethOpResult::success();
+    }
+
+    std::vector<std::string> interfaces;
+    std::map<std::string, probe::InterfaceLink> links;
+};
+
 bool run_parse(const std::vector<std::string>& args, probe::CliOptions& options,
                std::string& error) {
     std::vector<char*> argv;
@@ -236,7 +278,7 @@ void test_cli() {
 }
 
 std::filesystem::path write_temp_config(const std::string& name, const std::string& content) {
-    const auto path = std::filesystem::temp_directory_path() / name;
+    const auto path = std::filesystem::current_path() / name;
     std::ofstream output(path);
     output << content;
     return path;
@@ -252,7 +294,8 @@ void test_config_file() {
   "capture": {"interface": "any"},
   "dispatch": {
     "engines": {"zeek": {"veth": "vzek0", "peer": "vzek1"}},
-    "health_interval_ms": 250
+    "health_interval_ms": 250,
+    "veth_mtu": 9000
   },
   "api": {"port": 9001},
   "platform": {"sysfs_root": "/tmp/fake-sys"},
@@ -268,6 +311,7 @@ void test_config_file() {
     CHECK(config.dispatch.endpoints[probe::engine_index(probe::Engine::kZeek)].veth == "vzek0");
     CHECK(config.dispatch.endpoints[probe::engine_index(probe::Engine::kDpi)].veth == "tcap-dpi0");
     CHECK(config.dispatch.health_interval_ms == 250);
+    CHECK(config.dispatch.veth_mtu == 9000);
     CHECK(config.api.port == 9001);
     CHECK(config.platform.sysfs_root == "/tmp/fake-sys");
     CHECK(config.log_level == probe::LogLevel::kDebug);
@@ -304,13 +348,14 @@ void test_config_json_output() {
     const auto parsed = nlohmann::json::parse(output);
     CHECK(parsed.at("capture").at("interface") == "eth0");
     CHECK(parsed.at("api").at("port") == 8790);
-    CHECK(parsed.at("dispatch").at("engines").at("dpi").at("veth") == "tcap-dpi0");
+    CHECK(parsed.at("dispatch").at("engines").at("dpi").at("veth") == "ndpi-out");
+    CHECK(parsed.at("dispatch").at("veth_mtu") == 0);
     CHECK(parsed.at("platform").at("sysfs_root") == "/sys");
 }
 
 void test_network_system_sysfs() {
     NullLogger logger;
-    const auto root = std::filesystem::temp_directory_path() / "probe-framework-sysfs-test";
+    const auto root = std::filesystem::current_path() / "probe-framework-sysfs-test";
     std::error_code error_code;
     std::filesystem::remove_all(root, error_code);
     const auto interface_dir = root / "class" / "net" / "veth-test";
@@ -318,7 +363,7 @@ void test_network_system_sysfs() {
 
     write_text_file(interface_dir / "flags", "0x1003\n");
     write_text_file(interface_dir / "carrier", "1\n");
-    write_text_file(interface_dir / "operstate", "up\n");
+    write_text_file(interface_dir / "mtu", "9000\n");
     write_text_file(interface_dir / "iflink", "0\n");
 
     std::string error;
@@ -329,25 +374,76 @@ void test_network_system_sysfs() {
         CHECK(link.exists);
         CHECK(link.admin_up);
         CHECK(link.carrier);
-        CHECK(link.operstate_up);
+        CHECK(link.mtu == 9000);
         CHECK(!link.peer_resolved);
+        CHECK(network->interface_mtu("veth-test") == 9000);
         CHECK(network->interface_index("veth-test") == 0);
         CHECK(network->interface_index("lo") != 0);
 
+        const auto names = network->list_interfaces();
+        CHECK(std::find(names.begin(), names.end(), "veth-test") != names.end());
+
         write_text_file(interface_dir / "flags", "0x1002\n");
         write_text_file(interface_dir / "carrier", "0\n");
-        write_text_file(interface_dir / "operstate", "down\n");
+        write_text_file(interface_dir / "mtu", "1500\n");
         const auto down = network->query_link("veth-test");
         CHECK(down.exists);
         CHECK(!down.admin_up);
         CHECK(!down.carrier);
-        CHECK(!down.operstate_up);
+        CHECK(down.mtu == 1500);
 
         const auto missing = network->query_link("no-such-interface");
         CHECK(!missing.exists);
     }
 
     std::filesystem::remove_all(root, error_code);
+}
+
+void test_veth_mtu_resolution() {
+    FakeNetworkSystem network;
+    network.interfaces = {"lo", "eth0", "eth1", "ndpi-out", "ndpi-in"};
+    const auto set_link = [&network](const std::string& name, std::uint32_t mtu) {
+        probe::InterfaceLink link;
+        link.exists = true;
+        link.admin_up = true;
+        link.carrier = true;
+        link.mtu = mtu;
+        network.links[name] = link;
+    };
+    set_link("lo", 65536);
+    set_link("eth0", 1500);
+    set_link("eth1", 9000);
+    set_link("ndpi-out", 1500);
+    set_link("ndpi-in", 1500);
+
+    probe::CaptureConfig capture;
+    capture.interface_name = "any";
+    capture.snaplen = 65536;
+    capture.exclude_interfaces = {"ndpi-out", "ndpi-in"};
+
+    std::string error;
+    CHECK(probe::resolve_capture_mtu(capture, network, error) == 9000);
+
+    probe::VethMtuResolution resolution;
+    CHECK(probe::resolve_veth_mtu(capture, network, 0, resolution).ok());
+    CHECK(resolution.capture_mtu == 9000);
+    CHECK(resolution.veth_mtu == 9000);
+    CHECK(resolution.inherit);
+    CHECK(probe::resolve_veth_mtu(capture, network, 9000, resolution).ok());
+    CHECK(!resolution.inherit);
+    CHECK(!probe::resolve_veth_mtu(capture, network, 1500, resolution).ok());
+
+    capture.interface_name = "eth0";
+    CHECK(probe::resolve_capture_mtu(capture, network, error) == 1500);
+    capture.snaplen = 1000;
+    CHECK(!probe::resolve_veth_mtu(capture, network, 0, resolution).ok());
+
+    capture.interface_name = "any";
+    capture.snaplen = 65536;
+    network.interfaces = {"lo", "ndpi-out"};
+    error.clear();
+    CHECK(probe::resolve_capture_mtu(capture, network, error) == 0);
+    CHECK(!error.empty());
 }
 
 void test_rule_service() {
@@ -446,7 +542,10 @@ void test_engine_names() {
     CHECK(probe::engine_from_name("zeek", engine));
     CHECK(engine == probe::Engine::kZeek);
     CHECK(!probe::engine_from_name("nope", engine));
-    CHECK(std::string(probe::engine_state_name(probe::EngineState::kPeerDown)) == "peer_down");
+    CHECK(std::string(probe::engine_state_name(probe::EngineState::kPeerWaitUp)) ==
+          "peer_wait_up");
+    CHECK(std::string(probe::engine_state_name(probe::EngineState::kMtuMismatch)) ==
+          "mtu_mismatch");
 }
 
 }  // namespace
@@ -457,6 +556,7 @@ int main() {
     test_config_file();
     test_config_json_output();
     test_network_system_sysfs();
+    test_veth_mtu_resolution();
     test_rule_service();
     test_wire_helpers();
     test_engine_names();

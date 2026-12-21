@@ -5,11 +5,16 @@
 #include <linux/if_packet.h>
 #include <net/if.h>
 #include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -20,10 +25,16 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
+#include <vector>
+
+extern char** environ;
 
 namespace probe {
 namespace {
+
+constexpr int kIpCommandTimeoutMs = 5000;
 
 bool valid_ifname(const std::string& ifname) {
     return !ifname.empty() && ifname != "." && ifname != ".." &&
@@ -75,9 +86,165 @@ bool flags_have_up(const std::string& text) {
     return (flags & IFF_UP) != 0;
 }
 
-OpResult errno_failure(const char* operation, int error) {
-    return OpResult::failure(OpStatus::kStorageError,
-                             std::string(operation) + ": " + std::strerror(error));
+std::string ascii_lower(std::string text) {
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return text;
+}
+
+bool contains(const std::string& haystack, std::string_view needle) {
+    return haystack.find(needle) != std::string::npos;
+}
+
+struct CommandOutcome {
+    bool spawned = false;
+    bool timed_out = false;
+    bool wait_failed = false;
+    int exit_code = -1;
+    int spawn_error = 0;
+    std::string output;
+};
+
+CommandOutcome run_command(const std::vector<std::string>& arguments, int timeout_ms) {
+    CommandOutcome outcome;
+    if (arguments.empty()) {
+        outcome.spawn_error = EINVAL;
+        return outcome;
+    }
+
+    int pipe_fds[2] = {-1, -1};
+    if (::pipe(pipe_fds) != 0) {
+        outcome.spawn_error = errno;
+        return outcome;
+    }
+
+    posix_spawn_file_actions_t actions;
+    const int init_result = ::posix_spawn_file_actions_init(&actions);
+    if (init_result != 0) {
+        ::close(pipe_fds[0]);
+        ::close(pipe_fds[1]);
+        outcome.spawn_error = init_result;
+        return outcome;
+    }
+    ::posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDOUT_FILENO);
+    ::posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDERR_FILENO);
+    ::posix_spawn_file_actions_addclose(&actions, pipe_fds[0]);
+    ::posix_spawn_file_actions_addclose(&actions, pipe_fds[1]);
+
+    std::vector<char*> argv;
+    argv.reserve(arguments.size() + 1);
+    for (const auto& argument : arguments) {
+        argv.push_back(const_cast<char*>(argument.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    pid_t pid = -1;
+    const int spawn_result = ::posix_spawnp(&pid, arguments.front().c_str(), &actions, nullptr,
+                                            argv.data(), environ);
+    ::posix_spawn_file_actions_destroy(&actions);
+    ::close(pipe_fds[1]);
+
+    if (spawn_result != 0) {
+        outcome.spawn_error = spawn_result;
+        ::close(pipe_fds[0]);
+        return outcome;
+    }
+    outcome.spawned = true;
+
+    int status = 0;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const pid_t waited = ::waitpid(pid, &status, WNOHANG);
+        if (waited == pid) {
+            break;
+        }
+        if (waited < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            const int wait_error = errno;
+            ::kill(pid, SIGKILL);
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            outcome.spawn_error = wait_error;
+            outcome.wait_failed = true;
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            ::kill(pid, SIGKILL);
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            outcome.timed_out = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    outcome.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+
+    char buffer[4096];
+    for (;;) {
+        const ssize_t received = ::read(pipe_fds[0], buffer, sizeof(buffer));
+        if (received > 0) {
+            outcome.output.append(buffer, static_cast<std::size_t>(received));
+            if (outcome.output.size() >= 16384) {
+                break;
+            }
+        } else if (received == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    ::close(pipe_fds[0]);
+    return outcome;
+}
+
+VethOpResult classify_ip_result(const CommandOutcome& outcome, const char* action) {
+    if (!outcome.spawned) {
+        if (outcome.spawn_error == ENOENT) {
+            return VethOpResult::failure(VethOpStatus::kUnsupported, "ip command not found");
+        }
+        return VethOpResult::failure(
+            VethOpStatus::kIoError,
+            std::string(action) + " failed to spawn: " + std::strerror(outcome.spawn_error));
+    }
+    if (outcome.timed_out) {
+        return VethOpResult::failure(VethOpStatus::kIoError,
+                                     std::string(action) + " timed out");
+    }
+    if (outcome.wait_failed) {
+        return VethOpResult::failure(
+            VethOpStatus::kIoError,
+            std::string(action) + " wait failed: " + std::strerror(outcome.spawn_error));
+    }
+    if (outcome.exit_code == 0) {
+        return VethOpResult::success();
+    }
+
+    const std::string output = ascii_lower(outcome.output);
+    if (contains(output, "operation not permitted") || contains(output, "permission denied")) {
+        return VethOpResult::failure(VethOpStatus::kPermissionDenied,
+                                     std::string(action) + ": " + outcome.output);
+    }
+    if (contains(output, "file exists") || contains(output, "already exists")) {
+        return VethOpResult::failure(VethOpStatus::kNameConflict,
+                                     std::string(action) + ": " + outcome.output);
+    }
+    if (contains(output, "not supported") || contains(output, "operation not supported")) {
+        return VethOpResult::failure(VethOpStatus::kUnsupported,
+                                     std::string(action) + ": " + outcome.output);
+    }
+    return VethOpResult::failure(
+        VethOpStatus::kIoError,
+        std::string(action) + " failed (exit " + std::to_string(outcome.exit_code) + "): " +
+            outcome.output);
 }
 
 class PacketSocket final : public IPacketSocket {
@@ -96,7 +263,8 @@ public:
         address_.sll_protocol = htons(ethertype);
         address_.sll_ifindex = static_cast<int>(ifindex);
         if (::bind(fd_, reinterpret_cast<const sockaddr*>(&address_), sizeof(address_)) < 0) {
-            return errno_failure("bind packet socket", errno);
+            return OpResult::failure(OpStatus::kStorageError,
+                                     std::string("bind packet socket: ") + std::strerror(errno));
         }
         bound_ = true;
 
@@ -106,7 +274,9 @@ public:
             request.mr_type = PACKET_MR_PROMISC;
             if (::setsockopt(fd_, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &request, sizeof(request)) <
                 0) {
-                return errno_failure("enable promiscuous mode", errno);
+                return OpResult::failure(
+                    OpStatus::kStorageError,
+                    std::string("enable promiscuous mode: ") + std::strerror(errno));
             }
         }
         return OpResult::success();
@@ -156,26 +326,35 @@ public:
         }
     }
 
-    OpResult send(const std::uint8_t* data, std::size_t length) override {
+    SendOutcome send(const std::uint8_t* data, std::size_t length) override {
+        SendOutcome outcome;
         if (fd_ < 0 || !bound_) {
-            return OpResult::failure(OpStatus::kInternal, "packet socket is not bound");
+            outcome.status = SendStatus::kLinkError;
+            outcome.error_code = EBADF;
+            return outcome;
         }
+
         const ssize_t sent = ::sendto(fd_, data, length, MSG_DONTWAIT,
                                       reinterpret_cast<const sockaddr*>(&address_),
                                       sizeof(address_));
         if (sent < 0) {
-            const int error = errno;
-            if (error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS) {
-                return OpResult::failure(
-                    OpStatus::kConflict,
-                    std::string("packet send would block: ") + std::strerror(error));
+            outcome.error_code = errno;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) {
+                outcome.status = SendStatus::kWouldBlock;
+            } else if (errno == EMSGSIZE) {
+                outcome.status = SendStatus::kPayloadTooLarge;
+            } else {
+                outcome.status = SendStatus::kLinkError;
             }
-            return errno_failure("send packet", error);
+            return outcome;
         }
         if (static_cast<std::size_t>(sent) != length) {
-            return OpResult::failure(OpStatus::kInternal, "packet send truncated");
+            outcome.status = SendStatus::kLinkError;
+            outcome.error_code = EIO;
+            return outcome;
         }
-        return OpResult::success();
+        outcome.status = SendStatus::kOk;
+        return outcome;
     }
 
     void close() override {
@@ -194,7 +373,15 @@ private:
 
 class NetworkSystem final : public INetworkSystem {
 public:
-    explicit NetworkSystem(std::string sysfs_root) : root_(std::move(sysfs_root)) {}
+    NetworkSystem(std::string sysfs_root, ILogger& logger)
+        : root_(std::move(sysfs_root)), logger_(logger) {
+        const auto probe = run_command({"ip", "-V"}, 2000);
+        ip_available_ = probe.spawned && !probe.timed_out && probe.exit_code == 0;
+        if (!ip_available_) {
+            logger_.log(LogLevel::kWarn,
+                        "ip command unavailable; veth ensure will report unsupported");
+        }
+    }
 
     std::uint32_t interface_index(const std::string& ifname) override {
         if (!valid_ifname(ifname) || ifname == "any") {
@@ -218,7 +405,11 @@ public:
         link.exists = true;
         link.admin_up = flags_have_up(read_text_file(directory / "flags"));
         link.carrier = read_text_file(directory / "carrier") == "1";
-        link.operstate_up = read_text_file(directory / "operstate") == "up";
+        std::uint64_t mtu = 0;
+        if (parse_uint(read_text_file(directory / "mtu"), mtu) &&
+            mtu <= std::numeric_limits<std::uint32_t>::max()) {
+            link.mtu = static_cast<std::uint32_t>(mtu);
+        }
 
         const std::uint32_t own_index = ::if_nametoindex(ifname.c_str());
         std::uint64_t peer_index = 0;
@@ -234,6 +425,27 @@ public:
         return link;
     }
 
+    std::uint32_t interface_mtu(const std::string& ifname) override {
+        return query_link(ifname).mtu;
+    }
+
+    std::vector<std::string> list_interfaces() override {
+        std::vector<std::string> names;
+        std::error_code error;
+        const auto directory = root_ / "class" / "net";
+        if (!std::filesystem::is_directory(directory, error)) {
+            return names;
+        }
+        std::filesystem::directory_iterator iterator(directory, error);
+        const std::filesystem::directory_iterator end;
+        while (!error && iterator != end) {
+            names.push_back(iterator->path().filename().string());
+            iterator.increment(error);
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    }
+
     std::unique_ptr<IPacketSocket> open_packet_socket(std::string& error) override {
         const int fd = ::socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
         if (fd < 0) {
@@ -243,19 +455,59 @@ public:
         return std::make_unique<PacketSocket>(fd);
     }
 
+    VethOpResult create_veth_pair(const std::string& local, const std::string& peer) override {
+        if (!valid_ifname(local) || !valid_ifname(peer)) {
+            return VethOpResult::failure(VethOpStatus::kIoError, "invalid interface name");
+        }
+        if (!ip_available_) {
+            return VethOpResult::failure(VethOpStatus::kUnsupported, "ip command unavailable");
+        }
+        return classify_ip_result(
+            run_command({"ip", "link", "add", local, "type", "veth", "peer", "name", peer},
+                        kIpCommandTimeoutMs),
+            "create veth pair");
+    }
+
+    VethOpResult set_mtu(const std::string& ifname, std::uint32_t mtu) override {
+        if (!valid_ifname(ifname) || mtu == 0) {
+            return VethOpResult::failure(VethOpStatus::kIoError, "invalid interface name or MTU");
+        }
+        if (!ip_available_) {
+            return VethOpResult::failure(VethOpStatus::kUnsupported, "ip command unavailable");
+        }
+        return classify_ip_result(run_command({"ip", "link", "set", "dev", ifname, "mtu",
+                                               std::to_string(mtu)},
+                                              kIpCommandTimeoutMs),
+                                  "set interface MTU");
+    }
+
+    VethOpResult set_up(const std::string& ifname) override {
+        if (!valid_ifname(ifname)) {
+            return VethOpResult::failure(VethOpStatus::kIoError, "invalid interface name");
+        }
+        if (!ip_available_) {
+            return VethOpResult::failure(VethOpStatus::kUnsupported, "ip command unavailable");
+        }
+        return classify_ip_result(
+            run_command({"ip", "link", "set", "dev", ifname, "up"}, kIpCommandTimeoutMs),
+            "set interface up");
+    }
+
 private:
     std::filesystem::path root_;
+    ILogger& logger_;
+    bool ip_available_ = false;
 };
 
 }  // namespace
 
-std::unique_ptr<INetworkSystem> create_network_system(const std::string& sysfs_root, ILogger&,
-                                                      std::string& error) {
+std::unique_ptr<INetworkSystem> create_network_system(const std::string& sysfs_root,
+                                                      ILogger& logger, std::string& error) {
     if (sysfs_root.empty()) {
         error = "platform.sysfs_root must not be empty";
         return nullptr;
     }
-    return std::make_unique<NetworkSystem>(sysfs_root);
+    return std::make_unique<NetworkSystem>(sysfs_root, logger);
 }
 
 }  // namespace probe

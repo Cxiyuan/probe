@@ -28,6 +28,7 @@ struct EngineCounters {
     Counter sent;
     Counter send_errors;
     Counter unavailable_drops;
+    Counter mtu_errors;  // EMSGSIZE 单列，不计入 send_errors（需求基线 §8.3.4）
     Rates sent_rates;
 };
 
@@ -57,9 +58,12 @@ public:
     virtual void on_all_down_drop(std::size_t bytes) noexcept = 0;
     virtual void on_sent(Engine engine, std::size_t bytes) noexcept = 0;
     virtual void on_send_error(Engine engine, std::size_t bytes) noexcept = 0;
+    virtual void on_mtu_error(Engine engine, std::size_t bytes) noexcept = 0;
     virtual void on_unavailable_drop(Engine engine, std::size_t bytes) noexcept = 0;
 
-    // 快照必须可在抓包过程中调用，不阻塞收包路径（实现自行决定采样方式）。
+    // 快照必须可在抓包过程中调用，不阻塞收包路径。实现约束：
+    //  - on_* 使用 std::atomic 以 relaxed 累加；snapshot 以 relaxed 读取，允许非严格一致视图；
+    //  - snapshot 不得获取与 on_* 共享的互斥锁（速率桶由采样线程独立维护）。
     virtual StatsSnapshot snapshot() const = 0;
 
     // 启动/停止 1Hz 采样线程，用于计算 last_1s/5s/60s 速率。可重复调用。

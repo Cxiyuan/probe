@@ -4,6 +4,7 @@ add_library(probe_framework STATIC
     src/logger.cpp
     src/network_system.cpp
     src/rule_service.cpp
+    src/veth_mtu.cpp
 )
 
 target_include_directories(probe_framework
