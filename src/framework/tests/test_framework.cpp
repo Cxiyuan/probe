@@ -295,7 +295,8 @@ void test_config_file() {
   "dispatch": {
     "engines": {"zeek": {"veth": "vzek0", "peer": "vzek1"}},
     "health_interval_ms": 250,
-    "veth_mtu": 9000
+    "veth_mtu": 9000,
+    "create_veth": false
   },
   "api": {"port": 9001},
   "platform": {"sysfs_root": "/tmp/fake-sys"},
@@ -312,6 +313,7 @@ void test_config_file() {
     CHECK(config.dispatch.endpoints[probe::engine_index(probe::Engine::kDpi)].veth == "ndpi-out");
     CHECK(config.dispatch.health_interval_ms == 250);
     CHECK(config.dispatch.veth_mtu == 9000);
+    CHECK(!config.dispatch.create_veth);
     CHECK(config.api.port == 9001);
     CHECK(config.platform.sysfs_root == "/tmp/fake-sys");
     CHECK(config.log_level == probe::LogLevel::kDebug);
@@ -350,6 +352,7 @@ void test_config_json_output() {
     CHECK(parsed.at("api").at("port") == 8790);
     CHECK(parsed.at("dispatch").at("engines").at("dpi").at("veth") == "ndpi-out");
     CHECK(parsed.at("dispatch").at("veth_mtu") == 0);
+    CHECK(parsed.at("dispatch").at("create_veth") == true);
     CHECK(parsed.at("platform").at("sysfs_root") == "/sys");
 }
 
