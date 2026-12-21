@@ -290,6 +290,12 @@ private:
             }
         }
 
+        // 复用链路以本端实际 MTU 为生效值（契约 §4.1 第 1 条），提示与发布都用这个值。
+        if (!slot.created_by_program && link.exists) {
+            std::lock_guard<std::mutex> guard(slot.status_mutex);
+            slot.effective_mtu = link.mtu;
+        }
+
         // 对端 MTU 只读提示：本端 EMSGSIZE 反映不了对端 MTU，超标帧在对端接收路径被丢，
         // 程序测不出来，只能提示部署要求（产品负责批准：只进 detail 与日志，不加 API 字段）。
         if (link.exists && link.peer_resolved) {
