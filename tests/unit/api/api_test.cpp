@@ -1,0 +1,541 @@
+// api 模块单元测试（验收点见 docs/interfaces/04-module-split.md 4.6）。
+// 伪造 IRuleAdmin/IDispatch/IStats + 本机回环端口，不需要 root、不需要真实数据面。
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "httplib.h"
+#include "nlohmann/json.hpp"
+#include "probe/api.hpp"
+#include "probe/dispatch.hpp"
+#include "probe/rule.hpp"
+#include "probe/stats.hpp"
+#include "probe/types.hpp"
+
+namespace {
+
+using Json = nlohmann::json;
+
+int g_failures = 0;
+
+void report_failure(const char* file, int line, const std::string& message) {
+    std::printf("FAIL %s:%d: %s\n", file, line, message.c_str());
+    ++g_failures;
+}
+
+#define CHECK_TRUE(expr)                                                        \
+    do {                                                                        \
+        if (!(expr)) {                                                          \
+            report_failure(__FILE__, __LINE__, "expected true: " #expr);        \
+        }                                                                       \
+    } while (false)
+
+#define CHECK_FALSE(expr)                                                       \
+    do {                                                                        \
+        if ((expr)) {                                                           \
+            report_failure(__FILE__, __LINE__, "expected false: " #expr);       \
+        }                                                                       \
+    } while (false)
+
+#define CHECK_EQ(actual, expected)                                              \
+    do {                                                                        \
+        const auto actual_value = (actual);                                     \
+        const auto expected_value = (expected);                                 \
+        if (!(actual_value == expected_value)) {                                \
+            report_failure(__FILE__, __LINE__,                                  \
+                           std::string("expected ") + #actual + " == " + #expected); \
+        }                                                                       \
+    } while (false)
+
+class NullLogger final : public probe::ILogger {
+public:
+    void log(probe::LogLevel, const std::string&) override {}
+};
+
+class FakeRuleAdmin final : public probe::IRuleAdmin {
+public:
+    std::vector<probe::Rule> rules;
+    std::int64_t next_id = 1;
+    bool override_next_mutation = false;
+    probe::OpResult override_result;
+
+    probe::OpResult normalize(const probe::RuleInput& input, probe::Rule& out) override {
+        const std::string fields[4] = {input.src_ip, input.dst_ip, input.dst_port, input.proto};
+        for (const std::string& field : fields) {
+            if (field.empty()) {
+                return probe::OpResult::failure(probe::OpStatus::kInvalidArgument,
+                                                "field is required");
+            }
+        }
+        out = probe::Rule{};
+        out.src_cidr = input.src_ip == "any" ? "any" : input.src_ip;
+        out.dst_cidr = input.dst_ip == "any" ? "any" : input.dst_ip;
+        if (input.dst_port == "any") {
+            out.dst_port = probe::kAnyPort;
+        } else {
+            if (input.dst_port.find_first_not_of("0123456789") != std::string::npos) {
+                return probe::OpResult::failure(probe::OpStatus::kInvalidArgument,
+                                                "dst_port must be any or 1..65535");
+            }
+            out.dst_port = static_cast<std::uint16_t>(std::stoi(input.dst_port));
+        }
+        if (input.proto == "any") {
+            out.proto = probe::kAnyProto;
+        } else if (input.proto == "tcp" || input.proto == "TCP") {
+            out.proto = probe::kTcpProto;
+        } else if (input.proto == "udp" || input.proto == "UDP") {
+            out.proto = probe::kUdpProto;
+        } else {
+            return probe::OpResult::failure(probe::OpStatus::kInvalidArgument,
+                                            "proto must be any, tcp or udp");
+        }
+        return probe::OpResult::success();
+    }
+
+    probe::OpResult list(std::vector<probe::Rule>& out) override {
+        out = rules;
+        return probe::OpResult::success();
+    }
+
+    probe::OpResult add(const probe::RuleInput& input, probe::Rule& created) override {
+        if (override_next_mutation) {
+            return override_result;
+        }
+        probe::Rule rule;
+        const probe::OpResult normalized = normalize(input, rule);
+        if (!normalized.ok()) {
+            return normalized;
+        }
+        rule.id = next_id++;
+        rule.created_at = "2026-12-21T02:11:22.123Z";
+        rule.updated_at = rule.created_at;
+        rules.push_back(rule);
+        created = rule;
+        return probe::OpResult::success();
+    }
+
+    probe::OpResult update(std::int64_t id, const probe::RuleInput& input,
+                           probe::Rule& updated) override {
+        if (override_next_mutation) {
+            return override_result;
+        }
+        for (probe::Rule& rule : rules) {
+            if (rule.id != id) {
+                continue;
+            }
+            probe::Rule next;
+            const probe::OpResult normalized = normalize(input, next);
+            if (!normalized.ok()) {
+                return normalized;
+            }
+            next.id = rule.id;
+            next.created_at = rule.created_at;
+            next.updated_at = "2026-12-21T02:11:33.000Z";
+            rule = next;
+            updated = next;
+            return probe::OpResult::success();
+        }
+        return probe::OpResult::failure(probe::OpStatus::kNotFound, "rule does not exist");
+    }
+
+    probe::OpResult remove(const std::vector<std::int64_t>& ids, std::size_t& deleted) override {
+        deleted = 0;
+        if (override_next_mutation) {
+            return override_result;
+        }
+        for (const std::int64_t id : ids) {
+            for (std::size_t index = 0; index < rules.size(); ++index) {
+                if (rules[index].id == id) {
+                    rules.erase(rules.begin() + static_cast<std::ptrdiff_t>(index));
+                    ++deleted;
+                    break;
+                }
+            }
+        }
+        return probe::OpResult::success();
+    }
+};
+
+class FakeDispatch final : public probe::IDispatch {
+public:
+    std::array<probe::EngineStatus, probe::kEngineCount> statuses{};
+
+    probe::OpResult start() override { return probe::OpResult::success(); }
+    void stop() override {}
+    void submit(probe::FrameView) override {}
+    probe::EngineStatus status(probe::Engine engine) const override {
+        const std::size_t index = probe::engine_index(engine);
+        return index < probe::kEngineCount ? statuses[index] : probe::EngineStatus{};
+    }
+    void check_once() override {}
+    bool any_available() const noexcept override { return true; }
+};
+
+class FakeStats final : public probe::IStats {
+public:
+    probe::StatsSnapshot snapshot_data;
+    void on_captured(std::size_t) noexcept override {}
+    void on_matched(std::size_t) noexcept override {}
+    void on_filtered_out(std::size_t) noexcept override {}
+    void on_accepted(std::size_t) noexcept override {}
+    void on_queue_drop(std::size_t) noexcept override {}
+    void on_all_down_drop(std::size_t) noexcept override {}
+    void on_sent(probe::Engine, std::size_t) noexcept override {}
+    void on_send_error(probe::Engine, std::size_t) noexcept override {}
+    void on_mtu_error(probe::Engine, std::size_t) noexcept override {}
+    void on_unavailable_drop(probe::Engine, std::size_t) noexcept override {}
+    probe::StatsSnapshot snapshot() const override { return snapshot_data; }
+    probe::OpResult start_sampling() override { return probe::OpResult::success(); }
+    void stop_sampling() override {}
+};
+
+struct Fixture {
+    NullLogger logger;
+    FakeRuleAdmin admin;
+    FakeDispatch dispatch;
+    FakeStats stats;
+    std::unique_ptr<probe::IApiServer> api;
+    int port = 0;
+
+    bool start_api(std::size_t max_body_bytes = 4096) {
+        std::string error;
+        probe::ApiConfig config;
+        config.max_body_bytes = max_body_bytes;
+        for (int candidate = 18200; candidate < 18400; ++candidate) {
+            config.port = static_cast<std::uint16_t>(candidate);
+            std::unique_ptr<probe::IApiServer> server =
+                probe::create_api_server(config, logger, admin, dispatch, stats, error);
+            if (!server) {
+                report_failure(__FILE__, __LINE__, "create_api_server failed");
+                return false;
+            }
+            if (server->start().ok()) {
+                api = std::move(server);
+                port = candidate;
+                return true;
+            }
+        }
+        report_failure(__FILE__, __LINE__, "could not bind any test port");
+        return false;
+    }
+};
+
+struct Response {
+    int status = 0;
+    std::string body;
+    std::string allow_header;
+};
+
+Response request(Fixture& fixture, const char* method, const std::string& path,
+                 const std::string& body = std::string(),
+                 const char* content_type = "application/json") {
+    httplib::Client client("127.0.0.1", fixture.port);
+    client.set_read_timeout(5, 0);
+    client.set_write_timeout(5, 0);
+    httplib::Headers headers;
+    httplib::Result result;
+    const std::string http_method(method);
+    if (http_method == "GET") {
+        result = client.Get(path.c_str(), headers);
+    } else if (http_method == "POST") {
+        result = client.Post(path.c_str(), headers, body, content_type);
+    } else if (http_method == "PUT") {
+        result = client.Put(path.c_str(), headers, body, content_type);
+    } else {
+        result = client.Delete(path.c_str(), headers);
+    }
+    Response out;
+    if (!result) {
+        report_failure(__FILE__, __LINE__,
+                       std::string("request failed: ") + method + " " + path);
+        return out;
+    }
+    out.status = result->status;
+    out.body = result->body;
+    out.allow_header = result->get_header_value("Allow");
+    return out;
+}
+
+Json parse_body(const Response& response) {
+    try {
+        return Json::parse(response.body);
+    } catch (const std::exception&) {
+        report_failure(__FILE__, __LINE__, "response body is not JSON: " + response.body);
+        return Json::object();
+    }
+}
+
+void test_health_and_unknown_routes(Fixture& fixture) {
+    const Response health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    const Json body = parse_body(health);
+    CHECK_EQ(body["status"].get<std::string>(), std::string("ok"));
+    CHECK_TRUE(body.contains("contract"));
+    CHECK_TRUE(body.contains("uptime_ms"));
+
+    const Response unknown = request(fixture, "GET", "/api/v1/nope");
+    CHECK_EQ(unknown.status, 404);
+
+    // 已知路由、方法不支持 → 405 + Allow。
+    const Response wrong_method = request(fixture, "GET", "/api/v1/filters/delete");
+    CHECK_EQ(wrong_method.status, 405);
+    CHECK_TRUE(wrong_method.allow_header.find("POST") != std::string::npos);
+    const Json error = parse_body(wrong_method);
+    CHECK_EQ(error["error"]["code"].get<std::string>(), std::string("method_not_allowed"));
+}
+
+void test_rule_crud(Fixture& fixture) {
+    const Response empty = request(fixture, "GET", "/api/v1/filters");
+    CHECK_EQ(empty.status, 200);
+    CHECK_EQ(parse_body(empty)["count"].get<int>(), 0);
+
+    const std::string valid =
+        R"({"src_ip":"10.0.0.0/8","dst_ip":"any","dst_port":443,"proto":"tcp"})";
+    const Response created = request(fixture, "POST", "/api/v1/filters", valid);
+    CHECK_EQ(created.status, 201);
+    Json body = parse_body(created);
+    CHECK_EQ(body["rule"]["src_ip"].get<std::string>(), std::string("10.0.0.0/8"));
+    CHECK_EQ(body["rule"]["dst_port"].get<int>(), 443);
+    CHECK_EQ(body["rule"]["proto"].get<std::string>(), std::string("tcp"));
+    const std::int64_t id = body["rule"]["id"].get<std::int64_t>();
+    CHECK_TRUE(id > 0);
+
+    const Response listed = request(fixture, "GET", "/api/v1/filters");
+    CHECK_EQ(parse_body(listed)["count"].get<int>(), 1);
+
+    // 条件查询：proto=tcp 命中，proto=udp 不命中。
+    const Response by_proto = request(fixture, "GET", "/api/v1/filters?proto=tcp");
+    CHECK_EQ(parse_body(by_proto)["count"].get<int>(), 1);
+    const Response by_udp = request(fixture, "GET", "/api/v1/filters?proto=udp");
+    CHECK_EQ(parse_body(by_udp)["count"].get<int>(), 0);
+    const Response by_id = request(fixture, "GET", "/api/v1/filters?id=" + std::to_string(id));
+    CHECK_EQ(parse_body(by_id)["count"].get<int>(), 1);
+    const Response bad_param = request(fixture, "GET", "/api/v1/filters?id=abc");
+    CHECK_EQ(bad_param.status, 400);
+
+    const Response one =
+        request(fixture, "GET", "/api/v1/filters/" + std::to_string(id));
+    CHECK_EQ(one.status, 200);
+    CHECK_EQ(parse_body(one)["rule"]["dst_port"].get<int>(), 443);
+    const Response missing_one = request(fixture, "GET", "/api/v1/filters/999999");
+    CHECK_EQ(missing_one.status, 404);
+
+    const std::string update_body =
+        R"({"src_ip":"any","dst_ip":"10.0.0.0/8","dst_port":"any","proto":"udp"})";
+    const Response updated =
+        request(fixture, "PUT", "/api/v1/filters/" + std::to_string(id), update_body);
+    CHECK_EQ(updated.status, 200);
+    body = parse_body(updated);
+    CHECK_EQ(body["rule"]["dst_ip"].get<std::string>(), std::string("10.0.0.0/8"));
+    CHECK_EQ(body["rule"]["dst_port"].get<std::string>(), std::string("any"));
+
+    const Response updated_missing = request(fixture, "PUT", "/api/v1/filters/999999",
+                                             update_body);
+    CHECK_EQ(updated_missing.status, 404);
+
+    const Response deleted =
+        request(fixture, "DELETE", "/api/v1/filters/" + std::to_string(id));
+    CHECK_EQ(deleted.status, 200);
+    CHECK_EQ(parse_body(deleted)["deleted"].get<int>(), 1);
+    const Response deleted_again =
+        request(fixture, "DELETE", "/api/v1/filters/" + std::to_string(id));
+    CHECK_EQ(deleted_again.status, 404);
+}
+
+void test_validation_and_limits(Fixture& fixture) {
+    struct Case {
+        const char* body;
+        int status;
+        const char* what;
+    };
+    const Case cases[] = {
+        {R"({"unknown":"x"})", 400, "missing fields"},
+        {R"({"src_ip":"any","dst_ip":"any","dst_port":1,"proto":"tcp","extra":1})", 400,
+         "unknown field"},
+        {R"({"src_ip":1,"dst_ip":"any","dst_port":1,"proto":"tcp"})", 400, "wrong type"},
+        {R"({"src_ip":"any","dst_ip":"any","dst_port":true,"proto":"tcp"})", 400,
+         "dst_port type"},
+        {R"({"src_ip":"any","dst_ip":"any","dst_port":1,"proto":"icmp"})", 400,
+         "invalid proto"},
+        {"not json", 400, "invalid json"},
+    };
+    for (const Case& item : cases) {
+        const Response response = request(fixture, "POST", "/api/v1/filters", item.body);
+        if (response.status != item.status) {
+            report_failure(__FILE__, __LINE__,
+                           std::string("wrong status for ") + item.what + ": " +
+                               std::to_string(response.status));
+        }
+    }
+
+    // 非 JSON Content-Type → 415。
+    const Response wrong_type = request(
+        fixture, "POST", "/api/v1/filters",
+        R"({"src_ip":"any","dst_ip":"any","dst_port":1,"proto":"tcp"})", "text/plain");
+    CHECK_EQ(wrong_type.status, 415);
+
+    // 批量删除参数校验。
+    const Response empty_ids = request(fixture, "POST", "/api/v1/filters/delete",
+                                       R"({"ids":[]})");
+    CHECK_EQ(empty_ids.status, 400);
+    const Response bad_ids = request(fixture, "POST", "/api/v1/filters/delete",
+                                     R"({"ids":["x"]})");
+    CHECK_EQ(bad_ids.status, 400);
+}
+
+void test_payload_too_large() {
+    Fixture fixture;
+    if (!fixture.start_api(128)) {
+        return;
+    }
+    std::string big = R"({"src_ip":"any","dst_ip":"any","dst_port":1,"proto":"tcp","pad":")";
+    big += std::string(400, 'a');
+    big += R"("})";
+    const Response response = request(fixture, "POST", "/api/v1/filters", big);
+    CHECK_EQ(response.status, 413);
+    const Json body = parse_body(response);
+    CHECK_EQ(body["error"]["code"].get<std::string>(), std::string("payload_too_large"));
+}
+
+void test_storage_failure_mapping(Fixture& fixture) {
+    fixture.admin.override_next_mutation = true;
+    fixture.admin.override_result = probe::OpResult::failure(
+        probe::OpStatus::kStorageError, "disk is full");
+    const Response response = request(
+        fixture, "POST", "/api/v1/filters",
+        R"({"src_ip":"any","dst_ip":"any","dst_port":1,"proto":"tcp"})");
+    CHECK_EQ(response.status, 500);
+    CHECK_EQ(parse_body(response)["error"]["code"].get<std::string>(),
+             std::string("storage_error"));
+
+    fixture.admin.override_result = probe::OpResult::failure(
+        probe::OpStatus::kLimitExceeded, "too many rules");
+    const Response limited = request(
+        fixture, "POST", "/api/v1/filters",
+        R"({"src_ip":"any","dst_ip":"any","dst_port":1,"proto":"tcp"})");
+    CHECK_EQ(limited.status, 409);
+    CHECK_EQ(parse_body(limited)["error"]["code"].get<std::string>(),
+             std::string("limit_exceeded"));
+    fixture.admin.override_next_mutation = false;
+}
+
+void test_engines_and_stats(Fixture& fixture) {
+    const probe::EngineState states[] = {probe::EngineState::kAvailable,
+                                         probe::EngineState::kPeerWaitUp,
+                                         probe::EngineState::kMtuMismatch};
+    for (std::size_t index = 0; index < probe::kEngineCount; ++index) {
+        probe::EngineStatus status;
+        status.engine = static_cast<probe::Engine>(index);
+        status.state = states[index];
+        status.local_veth = std::string("veth") + std::to_string(index);
+        status.peer_veth = std::string("peer") + std::to_string(index);
+        status.created_by_program = index == 0;
+        status.peer_up_seen = index == 0;
+        status.effective_mtu = 9000;
+        status.mtu_errors = 2;
+        status.veth_status = probe::VethOpStatus::kOk;
+        status.checked_at_ms = 1000 + static_cast<std::int64_t>(index);
+        fixture.dispatch.statuses[index] = status;
+    }
+
+    const Response engines = request(fixture, "GET", "/api/v1/engines");
+    CHECK_EQ(engines.status, 200);
+    const Json body = parse_body(engines);
+    CHECK_EQ(body["engines"].size(), static_cast<std::size_t>(3));
+    CHECK_EQ(body["checked_at_ms"].get<std::int64_t>(), static_cast<std::int64_t>(1000));
+    CHECK_EQ(body["engines"][0]["engine"].get<std::string>(), std::string("dpi"));
+    CHECK_EQ(body["engines"][1]["state"].get<std::string>(), std::string("peer_wait_up"));
+    CHECK_EQ(body["engines"][2]["state"].get<std::string>(), std::string("mtu_mismatch"));
+    CHECK_TRUE(body["engines"][0]["created_by_program"].get<bool>());
+    CHECK_EQ(body["engines"][0]["effective_mtu"].get<int>(), 9000);
+    CHECK_EQ(body["engines"][0]["veth_status"].get<std::string>(), std::string("ok"));
+
+    probe::StatsSnapshot snapshot;
+    snapshot.uptime_ms = 4242;
+    snapshot.captured = probe::Counter{10, 1000};
+    snapshot.matched = probe::Counter{6, 600};
+    snapshot.filtered_out = probe::Counter{4, 400};
+    snapshot.engines[0].sent = probe::Counter{6, 600};
+    snapshot.engines[0].sent_rates.last_1s = probe::Counter{1, 100};
+    fixture.stats.snapshot_data = snapshot;
+
+    const Response stats = request(fixture, "GET", "/api/v1/stats");
+    CHECK_EQ(stats.status, 200);
+    const Json stats_body = parse_body(stats);
+    CHECK_EQ(stats_body["captured"]["packets"].get<int>(), 10);
+    CHECK_EQ(stats_body["captured"]["bytes"].get<int>(), 1000);
+    CHECK_EQ(stats_body["engines"].size(), static_cast<std::size_t>(3));
+    CHECK_EQ(stats_body["engines"][0]["sent"]["packets"].get<int>(), 6);
+    CHECK_EQ(stats_body["rates"]["captured"]["last_1s"]["packets"].get<int>(), 0);
+    CHECK_EQ(stats_body["engines"][0]["rates"]["last_1s"]["bytes"].get<int>(), 100);
+}
+
+void test_lifecycle() {
+    Fixture fixture;
+    NullLogger logger;
+    std::string error;
+    probe::ApiConfig config;
+    config.host = "0.0.0.0";  // 非回环必须拒绝
+    config.port = 18299;
+    std::unique_ptr<probe::IApiServer> server =
+        probe::create_api_server(config, logger, fixture.admin, fixture.dispatch, fixture.stats,
+                                 error);
+    CHECK_TRUE(server != nullptr);
+    CHECK_FALSE(server->start().ok());
+
+    config.host = "127.0.0.1";
+    config.port = 0;
+    std::unique_ptr<probe::IApiServer> zero_port =
+        probe::create_api_server(config, logger, fixture.admin, fixture.dispatch, fixture.stats,
+                                 error);
+    CHECK_FALSE(zero_port->start().ok());
+
+    if (!fixture.start_api()) {
+        return;
+    }
+    // start 幂等、stop 幂等。
+    CHECK_TRUE(fixture.api->start().ok());
+    const int port = fixture.port;
+    fixture.api->stop();
+    fixture.api->stop();
+    // 停止后端口不再接受连接（这里预期失败，不算用例失败）。
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(0, 200000);
+    const httplib::Result after_stop = client.Get("/api/v1/health");
+    CHECK_FALSE(static_cast<bool>(after_stop));
+}
+
+}  // namespace
+
+int main() {
+    {
+        Fixture fixture;
+        if (fixture.start_api()) {
+            test_health_and_unknown_routes(fixture);
+            test_rule_crud(fixture);
+            test_validation_and_limits(fixture);
+            test_storage_failure_mapping(fixture);
+        }
+    }
+    test_payload_too_large();
+    {
+        Fixture fixture;
+        if (fixture.start_api()) {
+            test_engines_and_stats(fixture);
+        }
+    }
+    test_lifecycle();
+
+    if (g_failures != 0) {
+        std::printf("%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::printf("api: all checks passed\n");
+    return 0;
+}
