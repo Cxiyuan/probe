@@ -12,6 +12,7 @@ qa/
 # 本地环境与工具缓存
 .venv/
 .qa/
+data/
 __pycache__/
 *.py[cod]
 .mypy_cache/

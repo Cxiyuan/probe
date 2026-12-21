@@ -1,0 +1,137 @@
+name: ci
+
+# 目标架构：仅 linux/amd64（owner 硬约束）。runner 固定 amd64；
+# 不使用构建矩阵、多架构镜像或 docker buildx --platform。
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflow-lint:
+    name: workflow-lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: actionlint
+        run: |
+          set -euo pipefail
+          version=1.7.12
+          curl -fsSL -o "${RUNNER_TEMP}/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_linux_amd64.tar.gz"
+          tar -xzf "${RUNNER_TEMP}/actionlint.tar.gz" -C "${RUNNER_TEMP}" actionlint
+          "${RUNNER_TEMP}/actionlint" -color
+      - name: yamllint
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --break-system-packages --quiet yamllint==1.38.0
+          python3 -m yamllint -c .yamllint.yaml .github/workflows
+
+  secret-scan:
+    name: secret-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks
+        run: |
+          set -euo pipefail
+          version=8.30.1
+          curl -fsSL -o "${RUNNER_TEMP}/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_x64.tar.gz"
+          tar -xzf "${RUNNER_TEMP}/gitleaks.tar.gz" -C "${RUNNER_TEMP}" gitleaks
+          "${RUNNER_TEMP}/gitleaks" git --config .gitleaks.toml --redact --verbose .
+
+  e2e-veth-probe:
+    name: e2e-veth-probe (non-blocking)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # owner 已定端到端后置；此 job 只探测 runner 是否支持建 veth，失败不阻塞 v1 关闭。
+    # 完整 veth + 替身收包程序的集成测试由 QA链 在 tests/integration 落地后再接。
+    continue-on-error: true
+    steps:
+      - name: Probe veth support
+        run: |
+          set -euo pipefail
+          # IFNAMSIZ=16（含 NUL），名字必须 <= 15 字符；使用本次 run 唯一短前缀，
+          # 禁止使用固定产品名 ndpi-out/suricata-put/zeek-out 及对端名。
+          suffix="${GITHUB_RUN_ID: -6}"
+          local_if="ci${suffix}o"
+          peer_if="ci${suffix}i"
+          cleanup() {
+            sudo ip link del "${local_if}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sudo ip link add "${local_if}" type veth peer name "${peer_if}"
+          sudo ip link set dev "${local_if}" up
+          sudo ip link set dev "${peer_if}" up
+          ip -br link show "${local_if}"
+          ip -br link show "${peer_if}"
+          test "$(cat "/sys/class/net/${local_if}/carrier")" = "1"
+          echo "runner supports veth: YES (${local_if}<->${peer_if})"
+
+  build-test:
+    name: build-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Arch guard (linux/amd64)
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+      - name: Repo hygiene
+        run: |
+          set -euo pipefail
+          forbidden="$(git ls-files | grep -E '^(docs/|qa/|README($|\.))' || true)"
+          if [ -n "${forbidden}" ]; then
+            echo "development docs must not be tracked:" >&2
+            echo "${forbidden}" >&2
+            exit 1
+          fi
+          markdown="$(git ls-files '*.md' | grep -vE '^src/' || true)"
+          if [ -n "${markdown}" ]; then
+            echo "markdown files outside src/ must not be tracked:" >&2
+            echo "${markdown}" >&2
+            exit 1
+          fi
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev cppcheck
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPROBE_WERROR=ON
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+      - name: Static analysis
+        run: |
+          set -euo pipefail
+          sources=(src/framework/src)
+          if [ -d src/modules ]; then
+            if find src/modules -name '*.cpp' -print -quit | grep -q .; then
+              sources+=(src/modules)
+            fi
+          fi
+          cppcheck --enable=warning,performance,portability --std=c++17 \
+            --error-exitcode=1 --inline-suppr --suppress=missingIncludeSystem \
+            --suppress='*:*third_party*' \
+            -I src/framework/include -I src/framework/third_party \
+            "${sources[@]}"
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
