@@ -13,6 +13,7 @@
 #include "logger.hpp"
 #include "probe/config.hpp"
 #include "probe/types.hpp"
+#include "probe/wire.hpp"
 #include "rule_service.hpp"
 
 namespace {
@@ -376,6 +377,17 @@ void test_rule_service() {
     CHECK(listed.size() == 1);
 }
 
+void test_wire_helpers() {
+    const std::uint8_t bytes16[] = {0x12, 0x34, 0x56, 0x78};
+    CHECK(probe::wire::be16(bytes16) == 0x1234);
+    CHECK(probe::wire::be16(bytes16 + 1) == 0x3456);  // 非对齐偏移
+
+    const std::uint8_t bytes32[] = {0xde, 0xad, 0xbe, 0xef, 0x01};
+    CHECK(probe::wire::be32(bytes32) == 0xDEADBEEFu);
+    CHECK(probe::wire::be32(bytes32 + 1) == 0xADBEEF01u);  // 非对齐偏移
+    CHECK(probe::wire::u8(bytes32) == 0xde);
+}
+
 void test_engine_names() {
     CHECK(std::string(probe::engine_name(probe::Engine::kSuricata)) == "suricata");
     probe::Engine engine = probe::Engine::kDpi;
@@ -393,6 +405,7 @@ int main() {
     test_config_file();
     test_config_json_output();
     test_rule_service();
+    test_wire_helpers();
     test_engine_names();
 
     if (g_failures != 0) {

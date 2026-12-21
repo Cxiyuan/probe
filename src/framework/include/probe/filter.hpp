@@ -30,6 +30,10 @@ public:
     //  - 规则表非空：IPv4 帧逐条匹配（规则内 AND、规则间 OR）；非 IPv4 帧只可能被
     //    四元素全为 "any" 的规则命中。
     // 实现不得抛出异常；解析失败/截断帧视为不命中。
+    //
+    // 帧解析约束（linux/amd64，小端）：FrameView::data 无对齐保证，读取 EtherType、
+    // IPv4 字段、端口等多字节整数必须使用 probe/wire.hpp 的未对齐安全函数（memcpy），
+    // 禁止 reinterpret_cast/直接解引用为 uint16_t/uint32_t。
     virtual bool matches(FrameView frame) const noexcept = 0;
     virtual std::size_t rule_count() const noexcept = 0;
     virtual bool default_allow() const noexcept = 0;

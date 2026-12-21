@@ -23,6 +23,7 @@ struct CaptureConfig {
 };
 
 // 仅在本回调返回前有效；不得在回调内保存 FrameView 或其 data 指针。
+// data 不保证内存对齐，读取多字节字段必须使用 probe/wire.hpp 的辅助函数。
 using FrameSink = std::function<void(FrameView frame)>;
 
 class ICapture {

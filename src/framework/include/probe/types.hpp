@@ -12,8 +12,14 @@ namespace probe {
 
 inline constexpr const char* kContractVersion = "contract-v1";
 
+// 目标架构：仅 linux/amd64（x86-64，小端）。不提供其它架构分支。
+
 // 一帧原始二层数据（含以太网头）。仅在 FrameSink 回调或 submit 调用期间有效，
 // 调用方不得保存指针。
+//
+// 对齐要求：data 不保证 2/4 字节对齐。从帧中读取多字节整数必须使用
+// probe/wire.hpp 的 be16/be32 等未对齐安全函数（内部 memcpy）；
+// 禁止 reinterpret_cast 或直接解引用为 uint16_t/uint32_t。
 struct FrameView {
     const std::uint8_t* data = nullptr;
     std::size_t size = 0;

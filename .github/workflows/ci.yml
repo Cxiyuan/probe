@@ -1,5 +1,8 @@
 name: ci
 
+# 目标架构：仅 linux/amd64（owner 硬约束）。runner 固定 amd64；
+# 不使用构建矩阵、多架构镜像或 docker buildx --platform。
+
 on:
   push:
     branches:
@@ -61,6 +64,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Arch guard (linux/amd64)
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
       - name: Repo hygiene
         run: |
           set -euo pipefail
