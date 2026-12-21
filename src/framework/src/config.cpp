@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -326,6 +327,18 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
 }
 
 bool validate_config(const AppConfig& config, std::string& error) {
+    const auto valid_veth_name = [](const std::string& name) {
+        if (name.empty() || name.size() > 15 || name == "." || name == "..") {
+            return false;
+        }
+        for (const char c : name) {
+            if (c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\0') {
+                return false;
+            }
+        }
+        return true;
+    };
+
     if (config.capture.interface_name.empty()) {
         error =
             "capture interface is required: use --iface <name|any> or set capture.interface in "
@@ -371,6 +384,25 @@ bool validate_config(const AppConfig& config, std::string& error) {
         if (endpoint.peer.empty()) {
             error = std::string("dispatch engine ") + engine_name(static_cast<Engine>(i)) +
                     ": peer name must not be empty";
+            return false;
+        }
+        if (!valid_veth_name(endpoint.veth) || !valid_veth_name(endpoint.peer)) {
+            error = std::string("dispatch engine ") + engine_name(static_cast<Engine>(i)) +
+                    ": veth/peer name must be 1..15 chars, no '/' or whitespace";
+            return false;
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+            const auto& other = config.dispatch.endpoints[j];
+            if (endpoint.veth == other.veth || endpoint.veth == other.peer ||
+                endpoint.peer == other.veth || endpoint.peer == other.peer) {
+                error = std::string("dispatch engine ") + engine_name(static_cast<Engine>(i)) +
+                        ": veth names duplicate another engine";
+                return false;
+            }
+        }
+        if (endpoint.veth == endpoint.peer) {
+            error = std::string("dispatch engine ") + engine_name(static_cast<Engine>(i)) +
+                    ": veth and peer names must differ";
             return false;
         }
     }

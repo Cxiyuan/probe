@@ -1,6 +1,6 @@
 #pragma once
 
-// 平台适配契约（contract-v1.1）。
+// 平台适配契约（contract-v1.2）。
 //
 // 目的：capture / dispatch 不直接触碰 sysfs、AF_PACKET 或 ip 命令，而是依赖本接口。
 // 模块单测注入替身即可在无 veth、无 CAP_NET_RAW/ADMIN 的 CI 中运行；生产实现由框架提供

@@ -154,10 +154,42 @@ CommandOutcome run_command(const std::vector<std::string>& arguments, int timeou
     }
     outcome.spawned = true;
 
+    bool pipe_eof = false;
+    const auto drain_output = [&]() {
+        for (;;) {
+            pollfd descriptor{};
+            descriptor.fd = pipe_fds[0];
+            descriptor.events = POLLIN;
+            const int ready = ::poll(&descriptor, 1, 0);
+            if (ready <= 0) {
+                return;
+            }
+            char buffer[4096];
+            const ssize_t received = ::read(pipe_fds[0], buffer, sizeof(buffer));
+            if (received > 0) {
+                if (outcome.output.size() < 16384) {
+                    const auto room = 16384 - outcome.output.size();
+                    outcome.output.append(
+                        buffer, std::min<std::size_t>(room, static_cast<std::size_t>(received)));
+                }
+                continue;
+            }
+            if (received == 0) {
+                pipe_eof = true;
+                return;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            return;
+        }
+    };
+
     int status = 0;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     for (;;) {
+        drain_output();
         const pid_t waited = ::waitpid(pid, &status, WNOHANG);
         if (waited == pid) {
             break;
@@ -186,20 +218,10 @@ CommandOutcome run_command(const std::vector<std::string>& arguments, int timeou
 
     outcome.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 
-    char buffer[4096];
-    for (;;) {
-        const ssize_t received = ::read(pipe_fds[0], buffer, sizeof(buffer));
-        if (received > 0) {
-            outcome.output.append(buffer, static_cast<std::size_t>(received));
-            if (outcome.output.size() >= 16384) {
-                break;
-            }
-        } else if (received == 0) {
-            break;
-        } else if (errno == EINTR) {
-            continue;
-        } else {
-            break;
+    for (int attempt = 0; attempt < 100 && !pipe_eof; ++attempt) {
+        drain_output();
+        if (!pipe_eof) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
     ::close(pipe_fds[0]);
