@@ -742,6 +742,38 @@ void test_veth_status_is_structured() {
     }
 }
 
+// 只有一端存在：不重建、不删除、不改动，该路降级。
+void test_single_end_present_is_not_rebuilt() {
+    Harness harness;
+    // 只装本端，对端不存在且 iflink 不可解析。
+    FakeLink only_local;
+    only_local.exists = true;
+    only_local.admin_up = true;
+    only_local.carrier = false;
+    only_local.peer_resolved = false;
+    only_local.mtu = 1500;
+    harness.network.links["ndpi-out"] = only_local;
+
+    probe::DispatchConfig config = base_config();
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+
+    // 不重建任何 pair，不改 MTU/up，也不删除。
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(2));  // 仅另两路
+    for (const std::string& call : harness.network.create_calls) {
+        CHECK_TRUE(call.find("ndpi") == std::string::npos);
+    }
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(0));
+    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(0));
+    CHECK_TRUE(harness.network.links.find("ndpi-in") == harness.network.links.end());
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    CHECK_FALSE(status.available());
+    CHECK_FALSE(status.created_by_program);
+}
+
 }  // namespace
 
 int main() {
@@ -761,6 +793,7 @@ int main() {
     test_explicit_mtu_disables_recovery();
     test_invalid_config_rejected();
     test_veth_status_is_structured();
+    test_single_end_present_is_not_rebuilt();
 
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);
