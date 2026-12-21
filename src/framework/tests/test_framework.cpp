@@ -309,7 +309,7 @@ void test_config_file() {
     CHECK(probe::load_config(options, config, error));
     CHECK(config.capture.interface_name == "any");
     CHECK(config.dispatch.endpoints[probe::engine_index(probe::Engine::kZeek)].veth == "vzek0");
-    CHECK(config.dispatch.endpoints[probe::engine_index(probe::Engine::kDpi)].veth == "tcap-dpi0");
+    CHECK(config.dispatch.endpoints[probe::engine_index(probe::Engine::kDpi)].veth == "ndpi-out");
     CHECK(config.dispatch.health_interval_ms == 250);
     CHECK(config.dispatch.veth_mtu == 9000);
     CHECK(config.api.port == 9001);
