@@ -1,6 +1,6 @@
 #pragma once
 
-// HTTP/JSON API 模块契约（contract-v1.2）。
+// HTTP/JSON API 模块契约（contract-v1.2.1）。
 // 端点与报文格式见 docs/interfaces/03-http-api.md。
 
 #include <cstddef>
