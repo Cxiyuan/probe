@@ -404,6 +404,7 @@ void test_admin_down_and_carrier_loss() {
     if (!dispatch) {
         return;
     }
+    dispatch->check_once();  // 先建链，再让链路 up
     harness.network.set_carrier("ndpi-out", true);
     dispatch->check_once();
     CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
@@ -556,8 +557,8 @@ void test_all_down_and_queue_limits() {
     CHECK_EQ(snapshot.accepted.packets, static_cast<std::uint64_t>(0));
 
     // 队列满：不启动 worker（不 start），只有 dpi 可用，容量 1 → 1 条入队，其余丢弃。
-    harness.network.set_carrier("ndpi-out", true);
     harness.network.preinstall_pair("ndpi-out", "ndpi-in", 1500);
+    harness.network.set_carrier("ndpi-out", true);
     dispatch->check_once();
     CHECK_TRUE(dispatch->any_available());
     dispatch->submit(view_of(frame));
