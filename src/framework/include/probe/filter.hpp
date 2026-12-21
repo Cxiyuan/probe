@@ -1,6 +1,6 @@
 #pragma once
 
-// 过滤模块契约（contract-v1）。
+// 过滤模块契约（contract-v1.1）。
 // 规范化与匹配语义见 docs/interfaces/01-rule-model.md。
 
 #include <cstddef>
