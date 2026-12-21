@@ -140,6 +140,8 @@ public:
     //   ip link add <local> type veth peer name <peer>
     //   ip link set dev <ifname> mtu <mtu>
     //   ip link set dev <ifname> up
+    // 注意：veth 由内核成对创建，create_veth_pair 成功后对端设备名也会出现；
+    // 这是内核限制，不代表调用方管理对端。dispatch 只允许对本地端调用 set_mtu/set_up。
     // 均为幂等失败安全的单步动作；是否存在/复用/冲突判断由 dispatch 负责。
     virtual VethOpResult create_veth_pair(const std::string& local, const std::string& peer) = 0;
     virtual VethOpResult set_mtu(const std::string& ifname, std::uint32_t mtu) = 0;

@@ -220,7 +220,7 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
         }
         if (!only_keys(section,
                        {"engines", "queue_capacity", "health_interval_ms",
-                        "send_error_degrade_threshold", "veth_mtu"},
+                        "send_error_degrade_threshold", "veth_mtu", "create_veth"},
                        "config.dispatch", error)) {
             return false;
         }
@@ -253,6 +253,10 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
             return false;
         }
         config.dispatch.veth_mtu = static_cast<std::uint32_t>(veth_mtu);
+        if (!get_bool(section, "create_veth", config.dispatch.create_veth, "config.dispatch",
+                      error)) {
+            return false;
+        }
     }
 
     if (root.contains("api")) {
@@ -579,6 +583,7 @@ bool config_to_json(const AppConfig& config, std::string& out, std::string& erro
         root["dispatch"]["send_error_degrade_threshold"] =
             config.dispatch.send_error_degrade_threshold;
         root["dispatch"]["veth_mtu"] = config.dispatch.veth_mtu;
+        root["dispatch"]["create_veth"] = config.dispatch.create_veth;
         root["api"]["host"] = config.api.host;
         root["api"]["port"] = config.api.port;
         root["api"]["max_body_bytes"] = config.api.max_body_bytes;
