@@ -19,6 +19,8 @@ struct CaptureConfig {
     // 这些接口上的帧一律不交付，用于避免把注入 veth 的帧再次捕获形成回环。
     // 由框架根据 dispatch 三路端点自动填充；接口名必须在 open 时解析。
     std::vector<std::string> exclude_interfaces;
+    // 单帧缓冲上限。open 时校验：具体接口要求 snaplen >= 该接口 MTU；"any" 要求 >= 65536。
+    // 仍发生内核截断的帧由 capture 丢弃（记日志），不交付、不转发。
     std::uint32_t snaplen = 65536;
     bool promiscuous = true;
 };

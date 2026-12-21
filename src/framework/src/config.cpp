@@ -220,7 +220,7 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
         }
         if (!only_keys(section,
                        {"engines", "queue_capacity", "health_interval_ms",
-                        "send_error_degrade_threshold"},
+                        "send_error_degrade_threshold", "veth_mtu"},
                        "config.dispatch", error)) {
             return false;
         }
@@ -248,6 +248,11 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
             return false;
         }
         config.dispatch.send_error_degrade_threshold = static_cast<std::int32_t>(degrade_threshold);
+        std::uint64_t veth_mtu = config.dispatch.veth_mtu;
+        if (!get_uint(section, "veth_mtu", 0, 65535, veth_mtu, "config.dispatch", error)) {
+            return false;
+        }
+        config.dispatch.veth_mtu = static_cast<std::uint32_t>(veth_mtu);
     }
 
     if (root.contains("api")) {
@@ -346,6 +351,10 @@ bool validate_config(const AppConfig& config, std::string& error) {
     if (config.dispatch.send_error_degrade_threshold < 1 ||
         config.dispatch.send_error_degrade_threshold > 1000) {
         error = "dispatch.send_error_degrade_threshold is out of range [1, 1000]";
+        return false;
+    }
+    if (config.dispatch.veth_mtu > 65535) {
+        error = "dispatch.veth_mtu is out of range [0, 65535]";
         return false;
     }
     for (std::size_t i = 0; i < kEngineCount; ++i) {
@@ -569,6 +578,7 @@ bool config_to_json(const AppConfig& config, std::string& out, std::string& erro
         root["dispatch"]["health_interval_ms"] = config.dispatch.health_interval_ms;
         root["dispatch"]["send_error_degrade_threshold"] =
             config.dispatch.send_error_degrade_threshold;
+        root["dispatch"]["veth_mtu"] = config.dispatch.veth_mtu;
         root["api"]["host"] = config.api.host;
         root["api"]["port"] = config.api.port;
         root["api"]["max_body_bytes"] = config.api.max_body_bytes;

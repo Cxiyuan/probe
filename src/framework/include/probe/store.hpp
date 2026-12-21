@@ -35,7 +35,8 @@ public:
     // 首版允许重复规则（不做唯一约束）。
     virtual OpResult insert_rule(Rule& rule) = 0;
 
-    // 按 id 更新规则（四元素可改）。成功时回填 updated_at；id 不存在返回 kNotFound。
+    // 按 id 更新规则（四元素可改）。成功时回填库内的 created_at 与新的 updated_at；
+    // id 不存在返回 kNotFound。
     virtual OpResult update_rule(Rule& rule) = 0;
 
     // 按 id 批量删除，deleted 为实际删除行数；不存在的 id 忽略。

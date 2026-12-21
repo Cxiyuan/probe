@@ -46,7 +46,8 @@ public:
     // 校验并规范化单条规则。失败返回错误，output 未定义。
     virtual OpResult normalize(const RuleInput& input, Rule& output) = 0;
 
-    // 用一组已规范化的规则构建不可变快照（不校验，调用方保证已 normalize）。
+    // 用一组已规范化的规则构建不可变快照（不校验四元素格式，调用方保证已 normalize）。
+    // rules.size() > config.max_rules 时返回 kLimitExceeded（RuleService 也会预检）。
     // 失败时 result 置错误并返回 nullptr。
     virtual std::shared_ptr<const FilterSnapshot> build(const std::vector<Rule>& rules,
                                                        OpResult& result) = 0;
