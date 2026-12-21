@@ -56,7 +56,8 @@ void Logger::log(LogLevel level, const std::string& message) {
     gmtime_r(&when, &utc);
     const auto millis = duration_cast<milliseconds>(now - whole_seconds).count();
 
-    char stamp[40];
+    // 缓冲区需覆盖 GCC 对 %d 最坏情况（任意 int）的估算，避免 -Wformat-truncation。
+    char stamp[96];
     std::snprintf(stamp, sizeof(stamp), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
                   utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min,
                   utc.tm_sec, static_cast<int>(millis));
