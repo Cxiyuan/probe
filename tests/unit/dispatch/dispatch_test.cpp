@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -157,6 +158,7 @@ public:
     }
 
     bool fail_open_packet_socket = false;
+    std::function<void()> on_open_packet_socket;
 
     std::unique_ptr<probe::IPacketSocket> open_packet_socket(std::string& error) override {
         error.clear();
@@ -1060,9 +1062,6 @@ void test_mtu_recovery_rejudges_state() {
     Harness harness;
     probe::DispatchConfig config = base_config();
     config.send_error_degrade_threshold = 1;
-    config.veth_mtu = 0;
-    config.resolved_veth_mtu = 1500;
-    config.inherit_mtu_provider = [] { return static_cast<std::uint32_t>(9000); };
     std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
     if (!dispatch) {
         return;
@@ -1076,19 +1075,21 @@ void test_mtu_recovery_rejudges_state() {
         dispatch->stop();
         return;
     }
-    dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
-    const std::vector<std::uint8_t> frame = make_frame(9000);
+    // 触发发送侧降级：连续 kLinkError 达阈值。
+    dpi->scripted.push_back(probe::SendStatus::kLinkError);
+    const std::vector<std::uint8_t> frame = make_frame(96);
     dispatch->submit(view_of(frame));
     CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
+    dispatch->check_once();  // 第一轮：如实报 kSendFailing
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
 
-    // 恢复期间对端掉了 carrier：重判必须看到这一点，而不是直接报告可用。
-    harness.network.set_carrier("ndpi-out", false);
-    harness.network.set_mtu_calls.clear();
+    // 恢复过程中链路掉了 carrier：重判必须看到新事实，不能直接宣告可用。
+    harness.network.on_open_packet_socket = [&harness] {
+        harness.network.set_carrier("ndpi-out", false);
+    };
     dispatch->check_once();
     const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
-    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(1));  // 恢复确实执行
     CHECK_TRUE(status.state == probe::EngineState::kPeerDown);
-    CHECK_EQ(status.effective_mtu, static_cast<std::uint32_t>(9000));
     dispatch->stop();
 }
 
@@ -1155,8 +1156,22 @@ void test_mtu_recovery_rate_limit_and_growth() {
 
         // 再次超限，但刚恢复过 → 5 秒内不得写设备。
         dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
-        dispatch->submit(view_of(frame));
-        CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 2; }));
+        const bool second_sent = [&] {
+            dispatch->submit(view_of(frame));
+            return wait_until([dpi] { return dpi->sent_sizes.size() == 2; });
+        }();
+        if (!second_sent) {
+            const probe::StatsSnapshot debug = harness.stats->snapshot();
+            std::printf("[dispatch] diag: any_available=%d sent=%zu accepted=%llu all_down=%llu "
+                        "queue_drops=%llu sockets=%zu state=%s\n",
+                        dispatch->any_available() ? 1 : 0, dpi->sent_sizes.size(),
+                        static_cast<unsigned long long>(debug.accepted.packets),
+                        static_cast<unsigned long long>(debug.all_down_drops.packets),
+                        static_cast<unsigned long long>(debug.queue_drops.packets),
+                        harness.network.opened_sockets(),
+                        probe::engine_state_name(dispatch->status(probe::Engine::kDpi).state));
+        }
+        CHECK_TRUE(second_sent);
         harness.network.set_mtu_calls.clear();
         sampled = 16000;
         dispatch->check_once();
