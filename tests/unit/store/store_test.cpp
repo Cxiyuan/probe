@@ -297,13 +297,14 @@ void test_corrupted_row_rejected() {
         sqlite3_close(raw);
     }
 
-    // 重新打开（close 后 list 会返回 kInternal，这里要测的是库损坏）。
-    CHECK_TRUE(store->open().ok());
-    std::vector<probe::Rule> rules;
-    const probe::OpResult listed = store->list_rules(rules);
-    CHECK_FALSE(listed.ok());
-    CHECK_EQ(std::string(probe::op_status_name(listed.status)),
+    // A32：open 自身就要校验库中已有行，不能等到 list 才发现损坏。
+    const probe::OpResult reopened = store->open();
+    CHECK_FALSE(reopened.ok());
+    CHECK_EQ(std::string(probe::op_status_name(reopened.status)),
              std::string(probe::op_status_name(probe::OpStatus::kStorageError)));
+    // 同时 list 在未打开状态下也不会误报为成功。
+    std::vector<probe::Rule> rules;
+    CHECK_FALSE(store->list_rules(rules).ok());
 }
 
 void test_concurrent_access() {

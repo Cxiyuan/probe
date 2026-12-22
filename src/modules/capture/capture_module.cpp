@@ -146,7 +146,13 @@ private:
         }
         if (!is_any_interface()) {
             const std::uint32_t mtu = network_.interface_mtu(config_.interface_name);
-            if (mtu != 0 && config_.snaplen < mtu) {
+            if (mtu == 0) {
+                // A59：读不到 MTU 就无法保证不截断，宁可拒绝启动也不静默放行。
+                return failure(OpStatus::kInvalidArgument,
+                               "capture: cannot read MTU of " + config_.interface_name +
+                                   "; refusing to start without the snaplen/MTU check");
+            }
+            if (config_.snaplen < mtu) {
                 return failure(OpStatus::kInvalidArgument,
                                "capture: snaplen " + std::to_string(config_.snaplen) +
                                    " is smaller than MTU " + std::to_string(mtu) + " of " +

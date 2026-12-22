@@ -110,6 +110,11 @@ public:
         if (result.ok()) {
             result = migrate_locked();
         }
+        if (result.ok()) {
+            // A32：open 也要校验库中已有行，不能只在 list 时才发现损坏，否则带着坏库启动。
+            std::vector<Rule> existing;
+            result = read_all_locked(existing);
+        }
         if (!result.ok()) {
             close_locked();
             logger_.log(LogLevel::kError, "store: open failed: " + result.message);
@@ -126,42 +131,10 @@ public:
 
     OpResult list_rules(std::vector<Rule>& out) override {
         std::lock_guard<std::mutex> guard(mutex_);
-        out.clear();
         if (db_ == nullptr) {
             return failure(OpStatus::kInternal, "store is not open");
         }
-        Statement statement(db_,
-                            "SELECT id, src_cidr, dst_cidr, dst_port, proto, created_at, updated_at"
-                            " FROM filter_rules ORDER BY id ASC;");
-        if (!statement.ok()) {
-            return db_failure("cannot read rules");
-        }
-        while (true) {
-            const int rc = sqlite3_step(statement.get());
-            if (rc == SQLITE_DONE) {
-                break;
-            }
-            if (rc != SQLITE_ROW) {
-                return db_failure("cannot read rules");
-            }
-            Rule rule;
-            rule.id = sqlite3_column_int64(statement.get(), 0);
-            rule.src_cidr = text_column(statement.get(), 1);
-            rule.dst_cidr = text_column(statement.get(), 2);
-            rule.dst_port = static_cast<std::uint16_t>(sqlite3_column_int(statement.get(), 3));
-            rule.proto = static_cast<std::uint8_t>(sqlite3_column_int(statement.get(), 4));
-            rule.created_at = text_column(statement.get(), 5);
-            rule.updated_at = text_column(statement.get(), 6);
-            if (!store_internal::is_canonical_rule(rule)) {
-                logger_.log(LogLevel::kError, "store: rule id " + std::to_string(rule.id) +
-                                                 " is not in canonical form");
-                return failure(OpStatus::kStorageError,
-                               "stored rule id " + std::to_string(rule.id) +
-                                   " is not in canonical form (database corrupted)");
-            }
-            out.push_back(std::move(rule));
-        }
-        return OpResult::success();
+        return read_all_locked(out);
     }
 
     OpResult insert_rule(Rule& rule) override {
@@ -291,6 +264,43 @@ public:
     }
 
 private:
+    // 读取全部规则并做规范形式校验；非法行视为库损坏（A32：open 与 list 共用同一条路径）。
+    OpResult read_all_locked(std::vector<Rule>& out) {
+        out.clear();
+        Statement statement(db_,
+                            "SELECT id, src_cidr, dst_cidr, dst_port, proto, created_at, updated_at"
+                            " FROM filter_rules ORDER BY id ASC;");
+        if (!statement.ok()) {
+            return db_failure("cannot read rules");
+        }
+        while (true) {
+            const int rc = sqlite3_step(statement.get());
+            if (rc == SQLITE_DONE) {
+                break;
+            }
+            if (rc != SQLITE_ROW) {
+                return db_failure("cannot read rules");
+            }
+            Rule rule;
+            rule.id = sqlite3_column_int64(statement.get(), 0);
+            rule.src_cidr = text_column(statement.get(), 1);
+            rule.dst_cidr = text_column(statement.get(), 2);
+            rule.dst_port = static_cast<std::uint16_t>(sqlite3_column_int(statement.get(), 3));
+            rule.proto = static_cast<std::uint8_t>(sqlite3_column_int(statement.get(), 4));
+            rule.created_at = text_column(statement.get(), 5);
+            rule.updated_at = text_column(statement.get(), 6);
+            if (!store_internal::is_canonical_rule(rule)) {
+                logger_.log(LogLevel::kError, "store: rule id " + std::to_string(rule.id) +
+                                                 " is not in canonical form");
+                return failure(OpStatus::kStorageError,
+                               "stored rule id " + std::to_string(rule.id) +
+                                   " is not in canonical form (database corrupted)");
+            }
+            out.push_back(std::move(rule));
+        }
+        return OpResult::success();
+    }
+
     OpResult failure(OpStatus status, std::string message) const {
         return OpResult::failure(status, std::move(message));
     }

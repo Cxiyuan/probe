@@ -327,9 +327,29 @@ private:
         return true;
     }
 
+    // A67：媒体类型必须精确匹配，`application/jsonx` 不是 JSON。
+    // 允许大小写差异、首尾空白与 `;` 之后的参数（charset 等）。
     static bool content_type_is_json(const Request& request) {
-        const std::string type = request.get_header_value("Content-Type");
-        return type.compare(0, std::strlen(kJsonContentType), kJsonContentType) == 0;
+        std::string type = request.get_header_value("Content-Type");
+        std::size_t begin = 0;
+        std::size_t end = type.size();
+        while (begin < end && (type[begin] == ' ' || type[begin] == '\t')) {
+            ++begin;
+        }
+        while (end > begin && (type[end - 1] == ' ' || type[end - 1] == '\t')) {
+            --end;
+        }
+        type = type.substr(begin, end - begin);
+        for (char& ch : type) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        if (type == kJsonContentType) {
+            return true;
+        }
+        const std::string with_parameters = std::string(kJsonContentType) + ";";
+        return type.compare(0, with_parameters.size(), with_parameters) == 0;
     }
 
     bool require_json_body(const Request& request, Response& response) {
