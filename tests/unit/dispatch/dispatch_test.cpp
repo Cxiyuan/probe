@@ -1084,11 +1084,21 @@ void test_mtu_recovery_rejudges_state() {
     CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
 
     // 恢复过程中链路掉了 carrier：重判必须看到新事实，不能直接宣告可用。
-    harness.network.on_open_packet_socket = [&harness] {
+    int hook_calls = 0;
+    harness.network.on_open_packet_socket = [&harness, &hook_calls] {
+        ++hook_calls;
         harness.network.set_carrier("ndpi-out", false);
     };
     dispatch->check_once();
     const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    if (status.state != probe::EngineState::kPeerDown) {
+        std::printf("[dispatch] diag A50: state=%s hook=%d carrier=%d admin_up=%d sockets=%zu "
+                    "detail=%s\n",
+                    probe::engine_state_name(status.state), hook_calls,
+                    harness.network.links["ndpi-out"].carrier ? 1 : 0,
+                    harness.network.links["ndpi-out"].admin_up ? 1 : 0,
+                    harness.network.opened_sockets(), status.detail.c_str());
+    }
     CHECK_TRUE(status.state == probe::EngineState::kPeerDown);
     dispatch->stop();
 }
