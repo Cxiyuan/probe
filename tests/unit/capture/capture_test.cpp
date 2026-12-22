@@ -416,6 +416,18 @@ void test_bind_failure_and_invalid_snaplen() {
         CHECK_TRUE(result.message.find("bind") != std::string::npos);
     }
     {
+        // A59：具体接口 MTU 读不到（0）时不得放行 snaplen 校验
+        Harness harness;
+        harness.network.add_link("eth0", 1, 0);
+        std::unique_ptr<probe::ICapture> capture = harness.make(base_config());
+        if (!capture) {
+            return;
+        }
+        const probe::OpResult result = capture->open();
+        CHECK_FALSE(result.ok());
+        CHECK_TRUE(result.message.find("MTU") != std::string::npos);
+    }
+    {
         // snaplen 为 0 视为非法
         Harness harness;
         harness.network.add_link("eth0", 1, 1500);

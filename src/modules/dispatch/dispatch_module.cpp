@@ -204,6 +204,96 @@ private:
         any_available_.store(any);
     }
 
+    // 判定 §9.2 各步。返回 true 表示本轮执行了恢复动作，调用方需重读链路并重判。
+    bool compute_state(EngineSlot& slot, const InterfaceLink& link, EngineState& state,
+                       std::string& detail) {
+        // 每轮从干净状态开始：本函数会被调用两次（恢复后重判），不能沿用上一轮的结论。
+        state = EngineState::kAvailable;
+        detail.clear();
+        if (!link.exists) {
+        state = EngineState::kLocalMissing;
+        detail = slot.pending_detail.empty() ? "local veth does not exist" : slot.pending_detail;
+    } else {
+        const bool peer_name_mismatch =
+            link.peer_resolved && link.peer_name != slot.peer;
+        const bool peer_unresolved_and_down = !link.peer_resolved && !link.carrier;
+        if (peer_name_mismatch || peer_unresolved_and_down) {
+            // §9.2 第 2 步：名字不符，或 peer 不可解析（跨 netns）且 carrier=0。
+            state = EngineState::kPeerMissing;
+            detail = peer_name_mismatch
+                         ? "iflink points to " + link.peer_name + ", configured peer is " +
+                               slot.peer
+                         : "peer is not resolvable in this netns and carrier is down";
+        } else if (!link.admin_up) {
+            state = EngineState::kPeerDown;
+            detail = "local interface is administratively down";
+        } else if (link.carrier) {
+            std::lock_guard<std::mutex> guard(slot.status_mutex);
+            slot.peer_up_seen = true;
+        } else if (slot.created_by_program && !slot.peer_up_seen) {
+            state = EngineState::kPeerWaitUp;
+            detail = "local veth created by program, waiting for peer";
+        } else {
+            state = EngineState::kPeerDown;
+            detail = "carrier is down";
+        }
+    }
+
+    if (state == EngineState::kAvailable) {
+        const std::uint32_t ifindex = network_.interface_index(slot.local);
+        bool socket_ready = false;
+        {
+            std::lock_guard<std::mutex> guard(slot.socket_mutex);
+            if (slot.socket && slot.bound_ifindex == ifindex && ifindex != 0) {
+                socket_ready = true;
+            } else {
+                // 本端被删除后重建导致 ifindex 变化：旧 socket 绑的是失效 ifindex。
+                slot.socket.reset();
+                slot.bound_ifindex = 0;
+            }
+        }
+        if (!socket_ready && ifindex != 0) {
+            open_socket(slot);
+            std::lock_guard<std::mutex> guard(slot.socket_mutex);
+            socket_ready = slot.socket != nullptr;
+        }
+        const int threshold = std::max(1, static_cast<int>(config_.send_error_degrade_threshold));
+        // A44：契约 §9.2 第 4 步的顺序是"先连续 EMSGSIZE 阈值 → 再 socket / 其它发送失败"。
+        if (slot.consecutive_mtu_errors.load() >= threshold) {
+            state = EngineState::kMtuMismatch;
+            detail = "consecutive EMSGSIZE reached threshold; veth MTU is too small";
+            if (recover_mtu(slot)) {
+                return true;  // 调用方重读链路并从第 1 步重判（A50）
+            }
+        } else if (!socket_ready) {
+            state = EngineState::kSendFailing;
+            detail = "cannot open send socket: " + slot.socket_error;
+        } else if (slot.consecutive_send_errors.load() >= threshold) {
+            // 恢复路径（产品负责 A48 裁定）：进入 kSendFailing 后 available=false，
+            // worker 不再发送，连续计数就永远清不了，只能靠本端消失兜底。
+            // 因此：第一轮先如实报 kSendFailing（让运维看得见），下一轮重开 socket
+            // 并清零连续计数，再按 §9.2 第 4 步重新判定。
+            if (!slot.send_recovery_attempted.load()) {
+                slot.send_recovery_attempted.store(true);
+                state = EngineState::kSendFailing;
+                detail = "consecutive send failures reached threshold; will retry send socket "
+                         "on next health check";
+            } else if (recover_send_side(slot)) {
+                slot.send_recovery_attempted.store(false);
+                logger_.log(LogLevel::kInfo,
+                            "dispatch: send side recovered on " + slot.local +
+                                " (socket reopened, consecutive error counter cleared)");
+                return true;  // 恢复后同样从第 1 步重判
+            } else {
+                state = EngineState::kSendFailing;
+                detail = "consecutive send failures reached threshold; socket reopen failed: " +
+                         slot.socket_error;
+            }
+        }
+    }
+        return false;
+    }
+
     void evaluate(std::size_t index) {
         EngineSlot& slot = slots_[index];
         InterfaceLink link = network_.query_link(slot.local);
@@ -228,86 +318,12 @@ private:
         EngineState state = EngineState::kAvailable;
         std::string detail;
 
-        if (!link.exists) {
-            state = EngineState::kLocalMissing;
-            detail = slot.pending_detail.empty() ? "local veth does not exist" : slot.pending_detail;
-        } else {
-            const bool peer_name_mismatch =
-                link.peer_resolved && link.peer_name != slot.peer;
-            const bool peer_unresolved_and_down = !link.peer_resolved && !link.carrier;
-            if (peer_name_mismatch || peer_unresolved_and_down) {
-                // §9.2 第 2 步：名字不符，或 peer 不可解析（跨 netns）且 carrier=0。
-                state = EngineState::kPeerMissing;
-                detail = peer_name_mismatch
-                             ? "iflink points to " + link.peer_name + ", configured peer is " +
-                                   slot.peer
-                             : "peer is not resolvable in this netns and carrier is down";
-            } else if (!link.admin_up) {
-                state = EngineState::kPeerDown;
-                detail = "local interface is administratively down";
-            } else if (link.carrier) {
-                std::lock_guard<std::mutex> guard(slot.status_mutex);
-                slot.peer_up_seen = true;
-            } else if (slot.created_by_program && !slot.peer_up_seen) {
-                state = EngineState::kPeerWaitUp;
-                detail = "local veth created by program, waiting for peer";
-            } else {
-                state = EngineState::kPeerDown;
-                detail = "carrier is down";
-            }
-        }
-
-        if (state == EngineState::kAvailable) {
-            const std::uint32_t ifindex = network_.interface_index(slot.local);
-            bool socket_ready = false;
-            {
-                std::lock_guard<std::mutex> guard(slot.socket_mutex);
-                if (slot.socket && slot.bound_ifindex == ifindex && ifindex != 0) {
-                    socket_ready = true;
-                } else {
-                    // 本端被删除后重建导致 ifindex 变化：旧 socket 绑的是失效 ifindex。
-                    slot.socket.reset();
-                    slot.bound_ifindex = 0;
-                }
-            }
-            if (!socket_ready && ifindex != 0) {
-                open_socket(slot);
-                std::lock_guard<std::mutex> guard(slot.socket_mutex);
-                socket_ready = slot.socket != nullptr;
-            }
-            const int threshold = std::max(1, static_cast<int>(config_.send_error_degrade_threshold));
-            if (!socket_ready) {
-                state = EngineState::kSendFailing;
-                detail = "cannot open send socket: " + slot.socket_error;
-            } else if (slot.consecutive_mtu_errors.load() >= threshold) {
-                state = EngineState::kMtuMismatch;
-                detail = "consecutive EMSGSIZE reached threshold; veth MTU is too small";
-                if (recover_mtu(slot)) {
-                    state = EngineState::kAvailable;
-                    detail.clear();
-                }
-            } else if (slot.consecutive_send_errors.load() >= threshold) {
-                // 恢复路径（产品负责 A48 裁定）：进入 kSendFailing 后 available=false，
-                // worker 不再发送，连续计数就永远清不了，只能靠本端消失兜底。
-                // 因此：第一轮先如实报 kSendFailing（让运维看得见），下一轮重开 socket
-                // 并清零连续计数，再按 §9.2 第 4 步重新判定。
-                if (!slot.send_recovery_attempted.load()) {
-                    slot.send_recovery_attempted.store(true);
-                    state = EngineState::kSendFailing;
-                    detail = "consecutive send failures reached threshold; will retry send socket "
-                             "on next health check";
-                } else if (recover_send_side(slot)) {
-                    slot.send_recovery_attempted.store(false);
-                    state = EngineState::kAvailable;
-                    detail.clear();
-                    logger_.log(LogLevel::kInfo,
-                                "dispatch: send side recovered on " + slot.local +
-                                    " (socket reopened, consecutive error counter cleared)");
-                } else {
-                    state = EngineState::kSendFailing;
-                    detail = "consecutive send failures reached threshold; socket reopen failed: " +
-                             slot.socket_error;
-                }
+        // A50：恢复（MTU 恢复 / 发送侧恢复）成功后必须从判定第 1 步重判，
+        // 不能直接假定可用——重判要用恢复后的链路事实。
+        if (compute_state(slot, link, state, detail)) {
+            link = network_.query_link(slot.local);
+            if (!compute_state(slot, link, state, detail)) {
+                // 第二次不再恢复（限频），沿用本轮结果。
             }
         }
 

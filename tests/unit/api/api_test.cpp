@@ -380,6 +380,17 @@ void test_validation_and_limits(Fixture& fixture) {
         R"({"src_ip":"any","dst_ip":"any","dst_port":1,"proto":"tcp"})", "text/plain");
     CHECK_EQ(wrong_type.status, 415);
 
+    // A67：只有精确的 application/json（可带参数）才算 JSON。
+    const Response suffix_type = request(
+        fixture, "POST", "/api/v1/filters",
+        R"({"src_ip":"any","dst_ip":"any","dst_port":1,"proto":"tcp"})", "application/jsonx");
+    CHECK_EQ(suffix_type.status, 415);
+    const Response charset_type = request(
+        fixture, "POST", "/api/v1/filters",
+        R"({"src_ip":"any","dst_ip":"any","dst_port":1,"proto":"tcp"})",
+        "Application/JSON; charset=utf-8");
+    CHECK_EQ(charset_type.status, 201);
+
     // 批量删除参数校验。
     const Response empty_ids = request(fixture, "POST", "/api/v1/filters/delete",
                                        R"({"ids":[]})");
