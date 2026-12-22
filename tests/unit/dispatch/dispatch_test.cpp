@@ -1280,6 +1280,64 @@ void test_mtu_recovery_rejudges_state() {
     dispatch->stop();
 }
 
+// 需求基线 §9.3：状态枚举不变，detail 必须能区分三种情况，不许一律写 carrier is down。
+void test_detail_wording_distinguishes_three_cases() {
+    // 1) 本次建链、对端从未 up → kPeerWaitUp（等待，不是"断过"）
+    {
+        Harness harness;
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make(base_config());
+        if (!dispatch) {
+            return;
+        }
+        dispatch->check_once();
+        const probe::EngineStatus waiting = dispatch->status(probe::Engine::kDpi);
+        CHECK_TRUE(waiting.state == probe::EngineState::kPeerWaitUp);
+        CHECK_TRUE(waiting.created_by_program);
+        CHECK_FALSE(waiting.peer_up_seen);
+        CHECK_TRUE(waiting.detail.find("waiting for peer") != std::string::npos);
+        CHECK_TRUE(waiting.detail.find("had been up") == std::string::npos);
+        CHECK_TRUE(waiting.detail.find("unknown") == std::string::npos);
+    }
+    // 2) 复用已有链路、本进程从未见过 up → kPeerDown，但文案说明"无法判断"
+    {
+        Harness harness;
+        harness.network.preinstall_pair("ndpi-out", "ndpi-in", 1500);
+        probe::DispatchConfig config = base_config();
+        config.create_veth = false;
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+        if (!dispatch) {
+            return;
+        }
+        dispatch->check_once();
+        const probe::EngineStatus reused = dispatch->status(probe::Engine::kDpi);
+        CHECK_TRUE(reused.state == probe::EngineState::kPeerDown);
+        CHECK_FALSE(reused.created_by_program);
+        CHECK_FALSE(reused.peer_up_seen);
+        CHECK_TRUE(reused.detail.find("unknown whether the peer was ever up") != std::string::npos);
+        CHECK_TRUE(reused.detail.find("had been up in this process") == std::string::npos);
+    }
+    // 3) 本进程内曾经 up 过、随后 carrier 掉了 → kPeerDown，文案写明"曾经通过"
+    {
+        Harness harness;
+        probe::DispatchConfig config = base_config();
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+        if (!dispatch) {
+            return;
+        }
+        dispatch->check_once();
+        harness.network.set_carrier("ndpi-out", true);
+        dispatch->check_once();
+        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+        harness.network.set_carrier("ndpi-out", false);
+        dispatch->check_once();
+        const probe::EngineStatus dropped = dispatch->status(probe::Engine::kDpi);
+        CHECK_TRUE(dropped.state == probe::EngineState::kPeerDown);
+        CHECK_TRUE(dropped.peer_up_seen);
+        CHECK_TRUE(dropped.detail.find("had been up in this process") != std::string::npos);
+        CHECK_TRUE(dropped.detail.find("unknown") == std::string::npos);
+    }
+}
+
 }  // namespace
 
 void run_case(const char* name, void (*function)()) {
@@ -1323,6 +1381,8 @@ int main() {
     run_case("test_recovery_starts_counting_from_zero", &test_recovery_starts_counting_from_zero);
     run_case("test_mtu_recovery_rejudges_state", &test_mtu_recovery_rejudges_state);
     run_case("test_mtu_recovery_rate_limit_and_growth", &test_mtu_recovery_rate_limit_and_growth);
+    run_case("test_detail_wording_distinguishes_three_cases",
+             &test_detail_wording_distinguishes_three_cases);
 
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);
