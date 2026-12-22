@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "clock_hook.hpp"
+
 #include "probe/dispatch.hpp"
 #include "probe/network.hpp"
 #include "probe/stats.hpp"
@@ -39,6 +41,7 @@ constexpr std::chrono::seconds kMtuResampleInterval{5};
 constexpr std::size_t kMtuWindowSize = 1000;
 constexpr std::size_t kMtuWindowMinSamples = 100;
 constexpr std::uint32_t kMtuWindowPermille = 10;   // 10‰ = 1%
+constexpr std::uint32_t kMtuWindowMinErrors = 3;   // 至少 3 次失败才算"有比例问题"   // 10‰ = 1%
 constexpr std::uint32_t kMtuBurstErrors = 100;
 constexpr std::size_t kMtuBurstBuckets = 10;       // 10 个 1 秒桶 = 10 秒
 
@@ -55,6 +58,17 @@ std::int64_t steady_millis() {
         .count();
 }
 
+std::mutex g_clock_mutex;
+std::function<std::int64_t()> g_clock_override;
+
+std::int64_t monotonic_now_millis() {
+    std::lock_guard<std::mutex> guard(g_clock_mutex);
+    if (g_clock_override) {
+        return g_clock_override();
+    }
+    return steady_millis();
+}
+
 struct MtuWindow {
     std::array<std::uint8_t, kMtuWindowSize> samples{};
     std::size_t head = 0;
@@ -67,6 +81,47 @@ struct MtuWindow {
     bool ratio_alert = false;
     bool burst_alert = false;
 
+    // 按秒桶推进到 now_ms：超过 10 秒的桶整体失效（读取侧也要调用，避免静默后仍报旧的 10 秒告警）。
+    void advance_buckets(std::int64_t now_ms) noexcept {
+        if (!bucket_started) {
+            bucket_started = true;
+            bucket_stamp = now_ms;
+            buckets.fill(0);
+            return;
+        }
+        const std::int64_t elapsed_seconds = (now_ms - bucket_stamp) / 1000;
+        if (elapsed_seconds <= 0) {
+            return;
+        }
+        const std::size_t steps = static_cast<std::size_t>(
+            elapsed_seconds < static_cast<std::int64_t>(kMtuBurstBuckets)
+                ? elapsed_seconds
+                : static_cast<std::int64_t>(kMtuBurstBuckets));
+        for (std::size_t index = 0; index < steps; ++index) {
+            bucket_head = (bucket_head + 1) % kMtuBurstBuckets;
+            buckets[bucket_head] = 0;
+        }
+        bucket_stamp += static_cast<std::int64_t>(steps) * 1000;
+        if (elapsed_seconds >= static_cast<std::int64_t>(kMtuBurstBuckets)) {
+            bucket_stamp = now_ms;
+        }
+    }
+
+    std::uint32_t burst_total() const noexcept {
+        std::uint32_t total = 0;
+        for (const std::uint32_t count : buckets) {
+            total += count;
+        }
+        return total;
+    }
+
+    void update_flags() noexcept {
+        // 三条同时满足才判比例：样本足够多、失败次数不是"偶发单帧"、占比达标。
+        ratio_alert = filled >= kMtuWindowMinSamples && errors >= kMtuWindowMinErrors &&
+                      errors * 1000u >= filled * kMtuWindowPermille;
+        burst_alert = burst_total() >= kMtuBurstErrors;
+    }
+
     void record(bool is_error, std::int64_t now_ms) noexcept {
         if (filled == kMtuWindowSize) {
             errors -= samples[head];
@@ -78,37 +133,17 @@ struct MtuWindow {
         errors += value;
         head = (head + 1) % kMtuWindowSize;
 
-        if (!bucket_started) {
-            bucket_started = true;
-            bucket_stamp = now_ms;
-            buckets.fill(0);
-        }
-        const std::int64_t elapsed_seconds = (now_ms - bucket_stamp) / 1000;
-        if (elapsed_seconds > 0) {
-            const std::size_t steps = static_cast<std::size_t>(
-                elapsed_seconds < static_cast<std::int64_t>(kMtuBurstBuckets)
-                    ? elapsed_seconds
-                    : static_cast<std::int64_t>(kMtuBurstBuckets));
-            for (std::size_t index = 0; index < steps; ++index) {
-                bucket_head = (bucket_head + 1) % kMtuBurstBuckets;
-                buckets[bucket_head] = 0;
-            }
-            bucket_stamp += static_cast<std::int64_t>(steps) * 1000;
-            if (elapsed_seconds >= static_cast<std::int64_t>(kMtuBurstBuckets)) {
-                bucket_stamp = now_ms;
-            }
-        }
+        advance_buckets(now_ms);
         if (is_error) {
             ++buckets[bucket_head];
         }
+        update_flags();
+    }
 
-        ratio_alert = filled >= kMtuWindowMinSamples &&
-                      errors * 1000u >= filled * kMtuWindowPermille;
-        std::uint32_t burst_total = 0;
-        for (const std::uint32_t count : buckets) {
-            burst_total += count;
-        }
-        burst_alert = burst_total >= kMtuBurstErrors;
+    // 读取侧刷新：只推进时间、不产生样本，让过期的 10 秒窗口失效。
+    void refresh(std::int64_t now_ms) noexcept {
+        advance_buckets(now_ms);
+        update_flags();
     }
 
     void reset() noexcept {
@@ -521,11 +556,13 @@ private:
 
     void record_mtu_sample(EngineSlot& slot, bool is_error) {
         std::lock_guard<std::mutex> guard(slot.mtu_window_mutex);
-        slot.mtu_window.record(is_error, steady_millis());
+        slot.mtu_window.record(is_error, monotonic_now_millis());
     }
 
-    MtuWindowFacts read_mtu_window(const EngineSlot& slot) const {
+    MtuWindowFacts read_mtu_window(EngineSlot& slot) const {
         std::lock_guard<std::mutex> guard(slot.mtu_window_mutex);
+        // 按读取时刻淘汰过期桶：静默一段时间后不能再保留"last 10s"告警。
+        slot.mtu_window.refresh(monotonic_now_millis());
         MtuWindowFacts facts;
         facts.samples = slot.mtu_window.filled;
         facts.errors = slot.mtu_window.errors;
@@ -830,5 +867,18 @@ std::unique_ptr<IDispatch> create_dispatch(const DispatchConfig& config, INetwor
     }
     return std::make_unique<Dispatch>(config, network, stats, logger);
 }
+
+namespace dispatch_testing {
+
+void set_monotonic_clock(std::function<std::int64_t()> clock) {
+    std::lock_guard<std::mutex> guard(g_clock_mutex);
+    g_clock_override = std::move(clock);
+}
+
+std::int64_t monotonic_millis() {
+    return monotonic_now_millis();
+}
+
+}  // namespace dispatch_testing
 
 }  // namespace probe
