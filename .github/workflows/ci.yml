@@ -156,3 +156,119 @@ jobs:
             "${sources[@]}"
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure
+
+  runtime-verification:
+    name: runtime-verification (root + /xbits)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Arch guard (linux/amd64)
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev jq
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPROBE_WERROR=ON -DPROBE_BUILD_TESTS=OFF
+          cmake --build build --parallel "$(nproc)"
+      - name: Verify root startup, /xbits initialization, and no fallback
+        run: |
+          set -euo pipefail
+          cleanup() {
+            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo rm -rf /xbits
+          }
+          trap cleanup EXIT
+
+          echo "== 1/4 non-root startup is rejected before /xbits is created =="
+          sudo rm -rf /xbits
+          set +e
+          nonroot_output="$(./build/probe-interface --api 127.0.0.1:18788 2>&1)"
+          nonroot_rc=$?
+          set -e
+          echo "exit=${nonroot_rc} output=${nonroot_output}"
+          test "${nonroot_rc}" -ne 0
+          grep -q 'must run as root' <<<"${nonroot_output}"
+          test ! -e /xbits
+
+          echo "== 2/4 root startup creates /xbits/etc and /xbits/data =="
+          sudo rm -rf /xbits
+          sudo timeout --signal=TERM 20s ./build/probe-interface --api 127.0.0.1:18787 \
+            >"${RUNNER_TEMP}/probe-root.log" 2>&1 &
+          app_pid=$!
+          health_ok=false
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18787/api/v1/health >/dev/null 2>&1; then
+              health_ok=true
+              break
+            fi
+            if ! sudo kill -0 "${app_pid}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "${health_ok}" != "true" ]; then
+            echo "root startup did not become healthy" >&2
+            cat "${RUNNER_TEMP}/probe-root.log" >&2 || true
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:18787/api/v1/health
+          echo
+          test "$(stat -c '%a' /xbits/etc)" = "755"
+          test "$(stat -c '%a' /xbits/data)" = "755"
+          test -f /xbits/etc/probe-interface.json
+          test -f /xbits/data/filters.db
+          for _ in $(seq 1 20); do
+            if grep -q 'capture started on interface=any' "${RUNNER_TEMP}/probe-root.log"; then
+              break
+            fi
+            sleep 0.25
+          done
+          grep -q 'capture started on interface=any' "${RUNNER_TEMP}/probe-root.log"
+          jq -e '
+            .capture.interface == "any" and
+            .store.path == "/xbits/data/filters.db" and
+            .api.host == "127.0.0.1" and
+            .api.port == 8787 and
+            .dispatch.create_veth == true and
+            .dispatch.veth_mtu == 0 and
+            .dispatch.engines.dpi.veth == "ndpi-out" and
+            .dispatch.engines.suricata.veth == "suricata-put" and
+            .dispatch.engines.zeek.veth == "zeek-out"
+          ' /xbits/etc/probe-interface.json >/dev/null
+          sudo kill -TERM "${app_pid}" 2>/dev/null || true
+          wait "${app_pid}" 2>/dev/null || true
+          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+          sleep 0.5
+          sudo rm -rf /xbits
+
+          echo "== 3/4 --db-only still generates the default config file =="
+          sudo ./build/probe-interface --db /xbits/data/custom.db --print-config \
+            >"${RUNNER_TEMP}/probe-db-only.json"
+          test -f /xbits/etc/probe-interface.json
+          jq -e '.store.path == "/xbits/data/filters.db" and .capture.interface == "any"' \
+            /xbits/etc/probe-interface.json >/dev/null
+          jq -e '.store.path == "/xbits/data/custom.db" and .capture.interface == "any"' \
+            "${RUNNER_TEMP}/probe-db-only.json" >/dev/null
+          test ! -e /xbits/data/filters.db
+          sudo rm -rf /xbits
+
+          echo "== 4/4 unwritable DB path fails without fallback =="
+          set +e
+          unwritable_output="$(sudo ./build/probe-interface \
+            --db /proc/probe-interface/filters.db --api 127.0.0.1:18789 2>&1)"
+          unwritable_rc=$?
+          set -e
+          echo "exit=${unwritable_rc} output=${unwritable_output}"
+          test "${unwritable_rc}" -ne 0
+          grep -Eq 'cannot create directory|not writable' <<<"${unwritable_output}"
+          test ! -e /xbits/data/filters.db
+          test ! -e data/filters.db
+          echo "runtime verification passed"

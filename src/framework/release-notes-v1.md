@@ -26,7 +26,7 @@
 - `iproute2` 必须在 PATH；程序启动时探测 `ip -V`。
 - **引擎侧必须执行 `ip link set <peer> up` 并将 MTU 设为不小于本端**；否则该路长期
   `kPeerWaitUp` 并按 FR-4 丢弃流量——程序只检测、不代管对端。
-- API 只监听 `127.0.0.1`，无鉴权；SQLite 默认 `data/filters.db`。
+- API 只监听 `127.0.0.1`，无鉴权；SQLite 默认 `/xbits/data/filters.db`。
 
 ## 校验
 
