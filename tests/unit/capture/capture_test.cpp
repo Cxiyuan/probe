@@ -200,7 +200,7 @@ struct Harness {
     FakeNetwork network;
     NullLogger logger;
 
-    std::unique_ptr<probe::ICapture> make(probe::CaptureConfig config) {
+    std::unique_ptr<probe::ICapture> make(const probe::CaptureConfig& config) {
         std::string error;
         std::unique_ptr<probe::ICapture> capture =
             probe::create_capture(config, network, logger, error);
@@ -301,8 +301,11 @@ void test_open_validation() {
             return;
         }
         CHECK_TRUE(second->open().ok());
-        CHECK_TRUE(harness.network.last_socket != nullptr);
-        CHECK_EQ(harness.network.last_socket->bound_ifindex, static_cast<std::uint32_t>(0));
+    FakeSocket* bound_socket = harness.network.last_socket;
+    CHECK_TRUE(bound_socket != nullptr);
+    if (bound_socket != nullptr) {
+        CHECK_EQ(bound_socket->bound_ifindex, static_cast<std::uint32_t>(0));
+    }
     }
 }
 
@@ -469,8 +472,11 @@ void test_interface_brought_up_when_down() {
     }
     CHECK_TRUE(harness.network.links[0].second.admin_up);
     // 置 up 之后再绑定 socket。
-    CHECK_TRUE(harness.network.last_socket != nullptr);
-    CHECK_EQ(harness.network.last_socket->bound_ifindex, static_cast<std::uint32_t>(1));
+    FakeSocket* bound_socket = harness.network.last_socket;
+    CHECK_TRUE(bound_socket != nullptr);
+    if (bound_socket != nullptr) {
+        CHECK_EQ(bound_socket->bound_ifindex, static_cast<std::uint32_t>(1));
+    }
 }
 
 void test_interface_already_up_is_not_touched() {
@@ -514,8 +520,11 @@ void test_any_interface_skips_up_check() {
     }
     CHECK_TRUE(capture->open().ok());
     CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(0));
-    CHECK_TRUE(harness.network.last_socket != nullptr);
-    CHECK_EQ(harness.network.last_socket->bound_ifindex, static_cast<std::uint32_t>(0));
+    FakeSocket* bound_socket = harness.network.last_socket;
+    CHECK_TRUE(bound_socket != nullptr);
+    if (bound_socket != nullptr) {
+        CHECK_EQ(bound_socket->bound_ifindex, static_cast<std::uint32_t>(0));
+    }
 }
 
 }  // namespace

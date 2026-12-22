@@ -276,7 +276,7 @@ struct Harness {
         stats = probe::create_stats(logger, error);
     }
 
-    std::unique_ptr<probe::IDispatch> make(probe::DispatchConfig config) {
+    std::unique_ptr<probe::IDispatch> make(const probe::DispatchConfig& config) {
         std::string error;
         std::unique_ptr<probe::IDispatch> dispatch =
             probe::create_dispatch(config, network, *stats, logger, error);
@@ -650,7 +650,9 @@ void test_mtu_recovery_grows_local_only() {
     dispatch->check_once();
     // 恢复只升本端，状态回到可用、mtu_errors 清零。
     CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(1));
-    CHECK_EQ(harness.network.set_mtu_calls[0], std::string("ndpi-out=9000"));
+    if (!harness.network.set_mtu_calls.empty()) {
+        CHECK_EQ(harness.network.set_mtu_calls[0], std::string("ndpi-out=9000"));
+    }
     CHECK_EQ(harness.network.links["ndpi-in"].mtu, static_cast<std::uint32_t>(1500));
     const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
     CHECK_TRUE(status.state == probe::EngineState::kAvailable);

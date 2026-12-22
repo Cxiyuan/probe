@@ -242,13 +242,13 @@ Response request(Fixture& fixture, const char* method, const std::string& path,
     httplib::Result result;
     const std::string http_method(method);
     if (http_method == "GET") {
-        result = client.Get(path.c_str(), headers);
+        result = client.Get(path, headers);
     } else if (http_method == "POST") {
-        result = client.Post(path.c_str(), headers, body, content_type);
+        result = client.Post(path, headers, body, content_type);
     } else if (http_method == "PUT") {
-        result = client.Put(path.c_str(), headers, body, content_type);
+        result = client.Put(path, headers, body, content_type);
     } else {
-        result = client.Delete(path.c_str(), headers);
+        result = client.Delete(path, headers);
     }
     Response out;
     if (!result) {
@@ -498,7 +498,9 @@ void test_lifecycle() {
         probe::create_api_server(config, logger, fixture.admin, fixture.dispatch, fixture.stats,
                                  error);
     CHECK_TRUE(server != nullptr);
-    CHECK_FALSE(server->start().ok());
+    if (server != nullptr) {
+        CHECK_FALSE(server->start().ok());
+    }
 
     config.host = "127.0.0.1";
     config.port = 0;
