@@ -42,11 +42,12 @@ constexpr std::uint32_t kMtuWindowPermille = 10;   // 10‰ = 1%
 constexpr std::uint32_t kMtuBurstErrors = 100;
 constexpr std::size_t kMtuBurstBuckets = 10;       // 10 个 1 秒桶 = 10 秒
 
-// 实机（172.16.196.44）确认的首要诱因：抓包口 GRO 聚合出大帧后转投小 MTU veth。
-// 只做提示，程序不代管 offload 开关（与"对端 veth 只检测不代管"同一原则）。
+// 实机（172.16.196.44）确认：GRO 聚合出大帧后转投小 MTU veth 是首要诱因。
+// owner 裁定（item 262 / 需求基线 §8.5）：offload 由程序在启动时自行关闭并复读校验，
+// 所以这里的提示是"已尝试关闭 offload，仍有 EMSGSIZE 就是别的原因"，不再让运维手工 ethtool。
 constexpr const char* kMtuMismatchHint =
-    "capture iface may have GRO/LRO enabled (check: ethtool -K <iface> gro off lro off); "
-    "also verify veth MTU";
+    "the program disables GRO/LRO/TSO/GSO on the capture iface at startup, so persistent "
+    "EMSGSIZE points elsewhere (peer veth MTU, jumbo frames, or driver)";
 
 std::int64_t steady_millis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
