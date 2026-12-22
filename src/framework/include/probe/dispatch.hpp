@@ -72,10 +72,10 @@ struct DispatchConfig {
         std::string peer;
     };
 
-    // 命名按需求基线 §4 逐字定稿：suricata 本端为 suricata-put。
+    // 命名按需求基线 §4：suricata 本端为 suricata-out（原 suricata-put 为笔误，owner 2026-12-22 已裁定）。
     std::array<EngineEndpoint, kEngineCount> endpoints = {{
         EngineEndpoint{"ndpi-out", "ndpi-in"},
-        EngineEndpoint{"suricata-put", "suricata-in"},
+        EngineEndpoint{"suricata-out", "suricata-in"},
         EngineEndpoint{"zeek-out", "zeek-in"},
     }};
 
