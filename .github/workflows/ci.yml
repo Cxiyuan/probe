@@ -157,7 +157,10 @@ jobs:
           if [ -d tests ]; then
             sources+=(tests)
           fi
-          cppcheck --enable=warning,performance,portability --std=c++17 \
+          # tests/unit/api/api_test.cpp 直接 include httplib；不限配置时 cppcheck 会展开
+          # 大量组合（约 10 分钟）。只取一组配置仍保留 tests/ 静态门，注入 nullPointer
+          # 仍会被拦截（#191 已验证）。
+          cppcheck --enable=warning,performance,portability --std=c++17 --max-configs=1 \
             --error-exitcode=1 --inline-suppr --suppress=missingIncludeSystem \
             --suppress='*:*third_party*' \
             -I src/framework/include -I src/framework/third_party \
