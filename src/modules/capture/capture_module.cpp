@@ -73,6 +73,14 @@ public:
                             "capture: interface " + config_.interface_name +
                                 " was administratively down and has been set up");
             }
+            // 需求基线 §8.5 / item 262：启动时关闭四项 offload 并复读校验，关不掉就不启动。
+            const OpResult offload_result = disable_offloads();
+            if (!offload_result.ok()) {
+                return offload_result;
+            }
+        } else {
+            logger_.log(LogLevel::kInfo,
+                        "capture: interface is \"any\", offload check skipped (no single device)");
         }
 
         refresh_exclusions();
@@ -149,6 +157,78 @@ public:
     }
 
 private:
+    // 关闭 gro/lro/tso/gso 并复读确认全关；有改动写 info，无改动不写（§8.5）。
+    OpResult disable_offloads() {
+        const std::string& ifname = config_.interface_name;
+        OffloadState before;
+        const OpResult queried = network_.query_offload(ifname, before);
+        if (!queried.ok()) {
+            return failure(OpStatus::kInternal,
+                           "capture: cannot query offload of " + ifname + ": " + queried.message);
+        }
+
+        struct Item {
+            OffloadFeature feature;
+            bool enabled;
+        };
+        const Item items[4] = {{OffloadFeature::kGro, before.gro},
+                               {OffloadFeature::kLro, before.lro},
+                               {OffloadFeature::kTso, before.tso},
+                               {OffloadFeature::kGso, before.gso}};
+        std::string changed;
+        for (const Item& item : items) {
+            if (!item.enabled) {
+                continue;
+            }
+            const OpResult disabled = network_.disable_offload(ifname, item.feature);
+            if (!disabled.ok()) {
+                return failure(OpStatus::kInternal,
+                               "capture: cannot disable " + std::string(offload_feature_name(item.feature)) +
+                                   " on " + ifname + ": " + disabled.message);
+            }
+            if (!changed.empty()) {
+                changed += ", ";
+            }
+            changed += std::string(offload_feature_name(item.feature)) + " on";
+        }
+
+        if (changed.empty()) {
+            return OpResult::success();  // 本来就没开，无需复读、不写日志
+        }
+
+        // 复读：四项必须全关，否则启动失败（不许"关过就算"）。
+        OffloadState after;
+        const OpResult rechecked = network_.query_offload(ifname, after);
+        if (!rechecked.ok()) {
+            return failure(OpStatus::kInternal,
+                           "capture: cannot re-check offload of " + ifname + ": " +
+                               rechecked.message);
+        }
+        std::string still_on;
+        if (after.gro) {
+            still_on += "gro";
+        }
+        if (after.lro) {
+            still_on += still_on.empty() ? "lro" : ", lro";
+        }
+        if (after.tso) {
+            still_on += still_on.empty() ? "tso" : ", tso";
+        }
+        if (after.gso) {
+            still_on += still_on.empty() ? "gso" : ", gso";
+        }
+        if (!still_on.empty()) {
+            return failure(OpStatus::kInternal,
+                           "capture: offload still enabled on " + ifname + " after disable: " +
+                               still_on);
+        }
+        if (!changed.empty()) {
+            logger_.log(LogLevel::kInfo,
+                        "capture: disabled offload on " + ifname + " (was on: " + changed + ")");
+        }
+        return OpResult::success();
+    }
+
     OpResult failure(OpStatus status, std::string message) const {
         return OpResult::failure(status, std::move(message));
     }

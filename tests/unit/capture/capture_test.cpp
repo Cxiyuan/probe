@@ -122,6 +122,14 @@ public:
     std::vector<std::string> set_up_calls;
     probe::VethOpStatus set_up_status = probe::VethOpStatus::kOk;
 
+    // 需求基线 §8.5 / item 262：offload 查询与关闭。
+    probe::OffloadState offload;
+    bool offload_query_fails = false;
+    bool ignore_disable_offload = false;  // 模拟"设置了但内核没生效"
+    probe::OpResult next_disable_offload_result = probe::OpResult::success();
+    std::size_t query_offload_calls = 0;
+    std::vector<probe::OffloadFeature> disabled_features;
+
     std::uint32_t interface_index(const std::string& ifname) override {
         for (const auto& entry : links) {
             if (entry.first == ifname) {
@@ -167,6 +175,43 @@ public:
         socket->bind_result = next_bind_result;
         last_socket = socket.get();
         return socket;
+    }
+
+    probe::OpResult query_offload(const std::string& ifname, probe::OffloadState& out) override {
+        ++query_offload_calls;
+        if (offload_query_fails) {
+            return probe::OpResult::failure(probe::OpStatus::kInternal,
+                                            "ethtool query failed: " + ifname + ": EPERM");
+        }
+        out = offload;
+        return probe::OpResult::success();
+    }
+
+    probe::OpResult disable_offload(const std::string& ifname,
+                                    probe::OffloadFeature feature) override {
+        disabled_features.push_back(feature);
+        if (!next_disable_offload_result.ok()) {
+            return probe::OpResult::failure(next_disable_offload_result.status,
+                                            next_disable_offload_result.message + " (" + ifname + ")");
+        }
+        if (ignore_disable_offload) {
+            return probe::OpResult::success();
+        }
+        switch (feature) {
+            case probe::OffloadFeature::kGro:
+                offload.gro = false;
+                break;
+            case probe::OffloadFeature::kLro:
+                offload.lro = false;
+                break;
+            case probe::OffloadFeature::kTso:
+                offload.tso = false;
+                break;
+            case probe::OffloadFeature::kGso:
+                offload.gso = false;
+                break;
+        }
+        return probe::OpResult::success();
     }
 
     probe::VethOpResult create_veth_pair(const std::string&, const std::string&) override {
@@ -527,6 +572,95 @@ void test_any_interface_skips_up_check() {
     }
 }
 
+// 需求基线 §8.5 / item 262：启动时关闭 gro/lro/tso/gso 并复读校验。
+void test_offload_already_off_is_not_written() {
+    Harness harness;
+    harness.network.add_link("eth0", 1, 1500);
+    std::unique_ptr<probe::ICapture> capture = harness.make(base_config());
+    if (!capture) {
+        return;
+    }
+    CHECK_TRUE(capture->open().ok());
+    CHECK_EQ(harness.network.query_offload_calls, static_cast<std::size_t>(1));
+    CHECK_EQ(harness.network.disabled_features.size(), static_cast<std::size_t>(0));
+    CHECK_TRUE(harness.network.last_socket != nullptr);
+}
+
+void test_offload_partial_enabled_disables_only_that() {
+    Harness harness;
+    harness.network.add_link("eth0", 1, 1500);
+    harness.network.offload.gro = true;  // 只开 GRO
+    std::unique_ptr<probe::ICapture> capture = harness.make(base_config());
+    if (!capture) {
+        return;
+    }
+    CHECK_TRUE(capture->open().ok());
+    CHECK_EQ(harness.network.disabled_features.size(), static_cast<std::size_t>(1));
+    if (!harness.network.disabled_features.empty()) {
+        CHECK_TRUE(harness.network.disabled_features[0] == probe::OffloadFeature::kGro);
+    }
+    CHECK_FALSE(harness.network.offload.gro);
+    // 一次查询 + 关闭后一次复读
+    CHECK_EQ(harness.network.query_offload_calls, static_cast<std::size_t>(2));
+    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(0));  // 接口本来就 up
+    CHECK_TRUE(harness.network.last_socket != nullptr);
+}
+
+void test_offload_disable_failure_fails_open() {
+    Harness harness;
+    harness.network.add_link("eth0", 1, 1500);
+    harness.network.offload.gro = true;
+    harness.network.next_disable_offload_result =
+        probe::OpResult::failure(probe::OpStatus::kInternal, "ethtool -K failed: EPERM");
+    std::unique_ptr<probe::ICapture> capture = harness.make(base_config());
+    if (!capture) {
+        return;
+    }
+    const probe::OpResult result = capture->open();
+    CHECK_FALSE(result.ok());
+    CHECK_TRUE(result.message.find("eth0") != std::string::npos);
+    CHECK_TRUE(result.message.find("gro") != std::string::npos);
+    CHECK_TRUE(harness.network.last_socket == nullptr);  // 未 bind
+}
+
+void test_offload_recheck_still_on_fails_open() {
+    Harness harness;
+    harness.network.add_link("eth0", 1, 1500);
+    harness.network.offload.tso = true;
+    harness.network.ignore_disable_offload = true;  // 设置成功但内核未生效
+    std::unique_ptr<probe::ICapture> capture = harness.make(base_config());
+    if (!capture) {
+        return;
+    }
+    const probe::OpResult result = capture->open();
+    CHECK_FALSE(result.ok());
+    CHECK_TRUE(result.message.find("still enabled") != std::string::npos);
+    CHECK_TRUE(result.message.find("tso") != std::string::npos);
+    CHECK_TRUE(harness.network.last_socket == nullptr);
+}
+
+void test_offload_skipped_for_any_interface() {
+    Harness harness;
+    harness.network.add_link("lo", 1, 65536);
+    harness.network.add_link("eth0", 2, 1500);
+    harness.network.offload.gro = true;  // any 时不应被检查/关闭
+    probe::CaptureConfig config = base_config();
+    config.interface_name = "any";
+    std::unique_ptr<probe::ICapture> capture = harness.make(config);
+    if (!capture) {
+        return;
+    }
+    CHECK_TRUE(capture->open().ok());
+    CHECK_EQ(harness.network.query_offload_calls, static_cast<std::size_t>(0));
+    CHECK_EQ(harness.network.disabled_features.size(), static_cast<std::size_t>(0));
+    FakeSocket* bound_socket = harness.network.last_socket;
+    CHECK_TRUE(bound_socket != nullptr);
+    if (bound_socket == nullptr) {
+        return;
+    }
+    CHECK_EQ(bound_socket->bound_ifindex, static_cast<std::uint32_t>(0));
+}
+
 }  // namespace
 
 int main() {
@@ -540,6 +674,11 @@ int main() {
     test_interface_already_up_is_not_touched();
     test_set_up_failure_fails_open();
     test_any_interface_skips_up_check();
+    test_offload_already_off_is_not_written();
+    test_offload_partial_enabled_disables_only_that();
+    test_offload_disable_failure_fails_open();
+    test_offload_recheck_still_on_fails_open();
+    test_offload_skipped_for_any_interface();
 
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);
