@@ -68,8 +68,10 @@ jobs:
           evidence_url="https://github.com/$repo/actions/runs/$EVIDENCE_RUN_ID"
           artifacts_json="$(gh api "repos/$repo/actions/runs/$EVIDENCE_RUN_ID/artifacts?per_page=100" --paginate)"
           artifact_id="$(jq -r --arg n "$EVIDENCE_ARTIFACT" '.artifacts[] | select(.name == $n) | .id' <<<"$artifacts_json" | head -n1)"
-          [ -n "$artifact_id" ] && [ "$artifact_id" != "null" ] \
-            || { echo "::error::artifact '$EVIDENCE_ARTIFACT' not found in run $EVIDENCE_RUN_ID"; exit 1; }
+          if [ -z "$artifact_id" ] || [ "$artifact_id" = "null" ]; then
+            echo "::error::artifact '$EVIDENCE_ARTIFACT' not found in run $EVIDENCE_RUN_ID"
+            exit 1
+          fi
           evidence_tmp="$(mktemp -d)"
           gh api "repos/$repo/actions/artifacts/$artifact_id/zip" >"$evidence_tmp/evidence.zip"
           EVIDENCE_SHA256="$(sha256sum "$evidence_tmp/evidence.zip" | awk '{print $1}')"
