@@ -1,6 +1,6 @@
 #pragma once
 
-// 三路 veth 分发模块契约（contract-v1.3.0）。
+// 三路 veth 分发模块契约（contract-v1.3.1）。
 // 建链职责、MTU 与状态机见 docs/interfaces/02-module-contracts.md 第 4 节与需求基线 §8/§9。
 
 #include <array>
@@ -16,6 +16,9 @@
 
 namespace probe {
 
+// EMSGSIZE 窗口口径（需求基线 §9.2）：最近 1000 次确定性发送（kOk/kPayloadTooLarge）中
+// 样本 ≥100、错误 ≥3 且占比 ≥1%，或 10 秒内累计 ≥100 次才触发 kMtuMismatch。
+// 10 秒桶必须按读取时刻过期；静默后读取不得沿用旧窗口告警。
 enum class EngineState : std::uint8_t {
     kAvailable = 0,   // 链路通 + 发送 socket 正常
     kLocalMissing,    // 本端 veth 不存在（或建链失败）
@@ -23,7 +26,7 @@ enum class EngineState : std::uint8_t {
     kPeerDown,        // 本端 admin down / carrier=0（复用链路或已见过 up）
     kPeerWaitUp,      // 本次建链、对端尚未起（created_by_program && !peer_up_seen）
     kSendFailing,     // 链路通，但 socket 未开或连续其他发送错误达到阈值
-    kMtuMismatch,     // 链路通，但连续 EMSGSIZE 达到阈值（配置错，不重试抖动）
+    kMtuMismatch,     // 链路通，但 EMSGSIZE 快速阈值/窗口触发（窗口读取时过期，见 §9.2）
 };
 
 inline const char* engine_state_name(EngineState state) noexcept {
@@ -58,7 +61,7 @@ struct EngineStatus {
     bool created_by_program = false;  // 本端是否由本次进程 ensure 创建
     bool peer_up_seen = false;        // 本端建立后是否曾观测到 carrier=1（到本端消失/重建为止）
     std::uint32_t effective_mtu = 0;  // 实际生效 MTU（本端）
-    std::uint64_t mtu_errors = 0;     // 连续 EMSGSIZE 计数（成功发送/恢复后清零）
+    std::uint64_t mtu_errors = 0;     // 连续 EMSGSIZE 计数（成功发送/恢复后清零；窗口占比见 detail）
     // 最近一次 ensure 动作（create_veth_pair/set_mtu/set_up）的结果；
     // kPermissionDenied/kNameConflict/kUnsupported 在 API 上可直接区分。
     VethOpStatus veth_status = VethOpStatus::kOk;
@@ -82,7 +85,8 @@ struct DispatchConfig {
     // 待发送队列容量（帧数）。队列满时丢弃并计数，绝不阻塞收包线程。
     std::size_t queue_capacity = 4096;
     std::int32_t health_interval_ms = 1000;
-    // 连续发送失败/连续 EMSGSIZE 达到该阈值后的降级依据。
+    // 连续发送失败/连续 EMSGSIZE 的快速阈值；EMSGSIZE 另受 §9.2 窗口口径约束
+    // （样本/占比/10 秒突发按读取时刻过期）。
     std::int32_t send_error_degrade_threshold = 3;
 
     // 配置值：0 = 继承抓包接口 MTU（由框架解析）。

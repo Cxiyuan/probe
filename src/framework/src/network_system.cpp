@@ -437,48 +437,155 @@ bool ethtool_unsupported(int error_code) {
     return error_code == EOPNOTSUPP || error_code == ENOTSUP;
 }
 
-std::uint32_t offload_get_command(OffloadFeature feature) {
+const char* offload_feature_string(OffloadFeature feature) {
     switch (feature) {
         case OffloadFeature::kGro:
-            return ETHTOOL_GGRO;
+            return "rx-gro";
         case OffloadFeature::kLro:
-            return ETHTOOL_GFLAGS;
+            return nullptr;
         case OffloadFeature::kTso:
-            return ETHTOOL_GTSO;
+            return "tx-tcp-segmentation";
         case OffloadFeature::kGso:
-            return ETHTOOL_GGSO;
+            return "tx-generic-segmentation";
     }
-    return 0;
+    return nullptr;
 }
 
-std::uint32_t offload_set_command(OffloadFeature feature) {
-    switch (feature) {
-        case OffloadFeature::kGro:
-            return ETHTOOL_SGRO;
-        case OffloadFeature::kLro:
-            return ETHTOOL_SFLAGS;
-        case OffloadFeature::kTso:
-            return ETHTOOL_STSO;
-        case OffloadFeature::kGso:
-            return ETHTOOL_SGSO;
+struct FeatureLookup {
+    bool found = false;
+    std::uint32_t index = 0;
+    int error_code = 0;
+};
+
+FeatureLookup lookup_feature(int fd, const std::string& ifname, OffloadFeature feature) {
+    FeatureLookup result;
+    const char* wanted = offload_feature_string(feature);
+    if (wanted == nullptr) {
+        result.error_code = EINVAL;
+        return result;
     }
-    return 0;
+
+    ifreq request{};
+    std::strncpy(request.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
+    std::vector<std::uint32_t> info_storage(sizeof(ethtool_sset_info) / 4 + 1);
+    auto* info = reinterpret_cast<ethtool_sset_info*>(info_storage.data());
+    info->cmd = ETHTOOL_GSSET_INFO;
+    info->sset_mask = 1ULL << ETH_SS_FEATURES;
+    request.ifr_data = reinterpret_cast<char*>(info);
+    if (::ioctl(fd, SIOCETHTOOL, &request) < 0) {
+        result.error_code = errno;
+        return result;
+    }
+    if ((info->sset_mask & (1ULL << ETH_SS_FEATURES)) == 0) {
+        result.error_code = EOPNOTSUPP;
+        return result;
+    }
+    const auto* info_data = reinterpret_cast<const std::uint32_t*>(
+        reinterpret_cast<const std::uint8_t*>(info) + offsetof(ethtool_sset_info, data));
+    const std::uint32_t count = info_data[0];
+    if (count == 0) {
+        result.error_code = EOPNOTSUPP;
+        return result;
+    }
+
+    const std::size_t string_bytes =
+        static_cast<std::size_t>(count) * static_cast<std::size_t>(ETH_GSTRING_LEN);
+    std::vector<std::uint32_t> strings_storage(
+        (sizeof(ethtool_gstrings) + string_bytes + sizeof(std::uint32_t) - 1) /
+        sizeof(std::uint32_t));
+    auto* strings = reinterpret_cast<ethtool_gstrings*>(strings_storage.data());
+    strings->cmd = ETHTOOL_GSTRINGS;
+    strings->string_set = ETH_SS_FEATURES;
+    strings->len = count;
+    request.ifr_data = reinterpret_cast<char*>(strings);
+    if (::ioctl(fd, SIOCETHTOOL, &request) < 0) {
+        result.error_code = errno;
+        return result;
+    }
+    if (strings->len != count) {
+        result.error_code = EINVAL;
+        return result;
+    }
+
+    const auto* names = reinterpret_cast<const char*>(strings) + offsetof(ethtool_gstrings, data);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const char* name = names + static_cast<std::size_t>(index) * ETH_GSTRING_LEN;
+        if (std::strncmp(name, wanted, ETH_GSTRING_LEN) == 0) {
+            result.found = true;
+            result.index = index;
+            return result;
+        }
+    }
+    result.error_code = EOPNOTSUPP;
+    return result;
+}
+
+bool read_feature_bit(int fd, const std::string& ifname, std::uint32_t index, bool& enabled,
+                      int& error_code) {
+    const std::uint32_t blocks = index / 32 + 1;
+    std::vector<std::uint32_t> storage(
+        (sizeof(ethtool_gfeatures) + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t) +
+        blocks * 4);
+    auto* features = reinterpret_cast<ethtool_gfeatures*>(storage.data());
+    features->cmd = ETHTOOL_GFEATURES;
+    features->size = blocks;
+    ifreq request{};
+    std::strncpy(request.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
+    request.ifr_data = reinterpret_cast<char*>(features);
+    if (::ioctl(fd, SIOCETHTOOL, &request) < 0) {
+        error_code = errno;
+        return false;
+    }
+    if (features->size > blocks) {
+        error_code = EINVAL;
+        return false;
+    }
+    const auto* blocks_ptr = reinterpret_cast<const ethtool_get_features_block*>(
+        reinterpret_cast<const std::uint8_t*>(features) + offsetof(ethtool_gfeatures, features));
+    enabled = (blocks_ptr[index / 32].requested & (1u << (index % 32))) != 0;
+    return true;
+}
+
+bool set_feature_bit(int fd, const std::string& ifname, std::uint32_t index, bool enabled,
+                     int& error_code) {
+    const std::uint32_t blocks = index / 32 + 1;
+    std::vector<std::uint32_t> storage(
+        (sizeof(ethtool_sfeatures) + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t) +
+        blocks * 4);
+    auto* features = reinterpret_cast<ethtool_sfeatures*>(storage.data());
+    features->cmd = ETHTOOL_SFEATURES;
+    features->size = blocks;
+    auto* blocks_ptr = reinterpret_cast<ethtool_set_features_block*>(
+        reinterpret_cast<std::uint8_t*>(features) + offsetof(ethtool_sfeatures, features));
+    blocks_ptr[index / 32].valid = 1u << (index % 32);
+    blocks_ptr[index / 32].requested = enabled ? (1u << (index % 32)) : 0;
+    ifreq request{};
+    std::strncpy(request.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
+    request.ifr_data = reinterpret_cast<char*>(features);
+    if (::ioctl(fd, SIOCETHTOOL, &request) < 0) {
+        error_code = errno;
+        return false;
+    }
+    return true;
 }
 
 bool read_offload_feature(int fd, const std::string& ifname, OffloadFeature feature,
                           bool& enabled, int& error_code) {
     enabled = false;
-    const std::uint32_t command = offload_get_command(feature);
-    if (command == 0) {
-        error_code = EINVAL;
+    if (feature == OffloadFeature::kLro) {
+        std::uint32_t flags = 0;
+        if (!ethtool_value_ioctl(fd, ifname, ETHTOOL_GFLAGS, 0, flags, error_code)) {
+            return false;
+        }
+        enabled = (flags & ETH_FLAG_LRO) != 0;
+        return true;
+    }
+    const FeatureLookup lookup = lookup_feature(fd, ifname, feature);
+    if (!lookup.found) {
+        error_code = lookup.error_code;
         return false;
     }
-    std::uint32_t value = 0;
-    if (!ethtool_value_ioctl(fd, ifname, command, 0, value, error_code)) {
-        return false;
-    }
-    enabled = feature == OffloadFeature::kLro ? (value & ETH_FLAG_LRO) != 0 : value != 0;
-    return true;
+    return read_feature_bit(fd, ifname, lookup.index, enabled, error_code);
 }
 
 std::string offload_error_message(const std::string& ifname, const char* action,
@@ -486,6 +593,14 @@ std::string offload_error_message(const std::string& ifname, const char* action,
     return std::string("offload ") + action + ": ifname=" + ifname + " feature=" +
            offload_feature_name(feature) + " ioctl failed: " + std::strerror(error_code) +
            " (errno=" + std::to_string(error_code) + ")";
+}
+
+void log_offload_unsupported(ILogger& logger, const std::string& ifname,
+                             OffloadFeature feature, int error_code) {
+    logger.log(LogLevel::kInfo,
+               "offload: ifname=" + ifname + " feature=" + offload_feature_name(feature) +
+                   " unsupported by kernel/driver; skip (treat as disabled): " +
+                   std::strerror(error_code) + " (errno=" + std::to_string(error_code) + ")");
 }
 
 OpStatus offload_error_status(int error_code) {
@@ -667,6 +782,7 @@ public:
                         offload_error_status(error_code),
                         offload_error_message(ifname, "query", feature, error_code));
                 }
+                log_offload_unsupported(logger_, ifname, feature, error_code);
                 enabled = false;
             }
             store_offload_state(state, feature, enabled);
@@ -696,6 +812,7 @@ public:
         int error_code = 0;
         if (!read_offload_feature(socket_fd.get(), ifname, feature, enabled, error_code)) {
             if (ethtool_unsupported(error_code)) {
+                log_offload_unsupported(logger_, ifname, feature, error_code);
                 return OpResult::success();
             }
             return OpResult::failure(offload_error_status(error_code),
@@ -710,6 +827,10 @@ public:
             std::uint32_t flags = 0;
             if (!ethtool_value_ioctl(socket_fd.get(), ifname, ETHTOOL_GFLAGS, 0, flags,
                                      error_code)) {
+                if (ethtool_unsupported(error_code)) {
+                    log_offload_unsupported(logger_, ifname, feature, error_code);
+                    return OpResult::success();
+                }
                 return OpResult::failure(
                     offload_error_status(error_code),
                     offload_error_message(ifname, "disable", feature, error_code));
@@ -718,14 +839,30 @@ public:
             std::uint32_t ignored = 0;
             if (!ethtool_value_ioctl(socket_fd.get(), ifname, ETHTOOL_SFLAGS, flags, ignored,
                                      error_code)) {
+                if (ethtool_unsupported(error_code)) {
+                    log_offload_unsupported(logger_, ifname, feature, error_code);
+                    return OpResult::success();
+                }
                 return OpResult::failure(
                     offload_error_status(error_code),
                     offload_error_message(ifname, "disable", feature, error_code));
             }
         } else {
-            std::uint32_t ignored = 0;
-            if (!ethtool_value_ioctl(socket_fd.get(), ifname, offload_set_command(feature), 0,
-                                     ignored, error_code)) {
+            const FeatureLookup lookup = lookup_feature(socket_fd.get(), ifname, feature);
+            if (!lookup.found) {
+                if (ethtool_unsupported(lookup.error_code)) {
+                    log_offload_unsupported(logger_, ifname, feature, lookup.error_code);
+                    return OpResult::success();
+                }
+                return OpResult::failure(
+                    offload_error_status(lookup.error_code),
+                    offload_error_message(ifname, "disable", feature, lookup.error_code));
+            }
+            if (!set_feature_bit(socket_fd.get(), ifname, lookup.index, false, error_code)) {
+                if (ethtool_unsupported(error_code)) {
+                    log_offload_unsupported(logger_, ifname, feature, error_code);
+                    return OpResult::success();
+                }
                 return OpResult::failure(
                     offload_error_status(error_code),
                     offload_error_message(ifname, "disable", feature, error_code));
@@ -734,6 +871,7 @@ public:
 
         if (!read_offload_feature(socket_fd.get(), ifname, feature, enabled, error_code)) {
             if (ethtool_unsupported(error_code)) {
+                log_offload_unsupported(logger_, ifname, feature, error_code);
                 return OpResult::success();
             }
             return OpResult::failure(offload_error_status(error_code),

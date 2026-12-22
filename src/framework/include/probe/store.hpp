@@ -1,6 +1,6 @@
 #pragma once
 
-// SQLite 持久化模块契约（contract-v1.3.0）。
+// SQLite 持久化模块契约（contract-v1.3.1）。
 // Schema 与迁移策略见 docs/interfaces/01-rule-model.md 第 4 节。
 
 #include <cstdint>
