@@ -1569,53 +1569,64 @@ void test_mtu_window_ratio_boundary() {
     }
 }
 
-// 3) 淘汰正确性：窗口满后新样本挤掉最老的失败样本，判据随之翻转。
+// 3) 淘汰正确性：窗口满后新样本挤掉最老样本，判据随之翻转。
+//    注意：判定一旦成立，dispatch 会停止向该路发送（available=false），
+//    所以淘汰只能在"尚未 check_once"期间连续发送来验证。
 void test_mtu_window_evicts_old_samples() {
-    Harness harness;
-    probe::DispatchConfig config = base_config();
-    config.send_error_degrade_threshold = 100;
-    config.queue_capacity = 4096;
-    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
-    if (!dispatch) {
-        return;
-    }
-    CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
-    dispatch->check_once();
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
+    struct Case {
+        std::size_t failures;
+        std::size_t successes_after;
+        bool expect_alert;
+        const char* what;
+    };
+    // 10 次失败 + 1990 次成功：失败样本被完全挤出 → 不判；
+    // 10 次失败 + 990 次成功：窗口仍保留那 10 次失败 → 判。
+    const Case cases[] = {{10, 1990, false, "evicted"}, {10, 990, true, "still in window"}};
+    for (const Case& item : cases) {
+        Harness harness;
+        probe::DispatchConfig config = base_config();
+        config.send_error_degrade_threshold = 100;  // 关掉连续快速路径
+        config.queue_capacity = 8192;
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+        if (!dispatch) {
+            return;
+        }
+        CHECK_TRUE(dispatch->start().ok());
+        harness.network.set_carrier("ndpi-out", true);
+        dispatch->check_once();
+        FakeSocket* dpi = harness.network.socket(0);
+        if (dpi == nullptr) {
+            dispatch->stop();
+            return;
+        }
+        const std::vector<std::uint8_t> frame = make_frame(1200);
+        const std::size_t total = item.failures + item.successes_after;
+        const std::size_t target = dpi->sent_sizes.size() + total;
+        for (std::size_t index = 0; index < total; ++index) {
+            dpi->scripted.push_back(index < item.failures ? probe::SendStatus::kPayloadTooLarge
+                                                          : probe::SendStatus::kOk);
+        }
+        for (std::size_t index = 0; index < total; ++index) {
+            dispatch->submit(view_of(frame));
+        }
+        const bool sent = wait_until([dpi, target] { return dpi->sent_sizes.size() >= target; });
+        if (!sent) {
+            std::printf("[dispatch] diag evict: sent=%zu target=%zu map=%s\\n",
+                        dpi->sent_sizes.size(), target, item.what);
+            report_failure(__FILE__, __LINE__, "eviction case did not send all frames");
+            dispatch->stop();
+            continue;
+        }
+        dispatch->check_once();
+        const bool alert =
+            dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kMtuMismatch;
+        if (alert != item.expect_alert) {
+            std::printf("[dispatch] diag evict: map=%s failures=%zu after=%zu alert=%d\\n",
+                        item.what, item.failures, item.successes_after, alert ? 1 : 0);
+            report_failure(__FILE__, __LINE__, "mtu window eviction verdict mismatch");
+        }
         dispatch->stop();
-        return;
     }
-    const std::vector<std::uint8_t> frame = make_frame(1200);
-    // 前 10 个是失败、其余 990 成功 → 1000 样本 / 1.0% → 判。
-    std::size_t target = dpi->sent_sizes.size() + 1000;
-    for (std::size_t index = 0; index < 1000; ++index) {
-        dpi->scripted.push_back(index < 10 ? probe::SendStatus::kPayloadTooLarge
-                                           : probe::SendStatus::kOk);
-    }
-    for (std::size_t index = 0; index < 1000; ++index) {
-        dispatch->submit(view_of(frame));
-    }
-    wait_until([dpi, target] { return dpi->sent_sizes.size() >= target; });
-    dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kMtuMismatch);
-
-    // 再来 1000 个成功 → 失败样本被全部挤出 → 不再判（恢复逻辑不会介入：无 provider）。
-    target = dpi->sent_sizes.size() + 1000;
-    for (std::size_t index = 0; index < 1000; ++index) {
-        dpi->scripted.push_back(probe::SendStatus::kOk);
-    }
-    for (std::size_t index = 0; index < 1000; ++index) {
-        dispatch->submit(view_of(frame));
-    }
-    wait_until([dpi, target] { return dpi->sent_sizes.size() >= target; });
-    dispatch->check_once();
-    const probe::EngineStatus after = dispatch->status(probe::Engine::kDpi);
-    CHECK_TRUE(after.state == probe::EngineState::kAvailable);
-    // detail 里的占比也归零，不能残留旧值。
-    CHECK_TRUE(after.detail.empty() || after.detail.find("100.0%") == std::string::npos);
-    dispatch->stop();
 }
 
 // 4) burst 按读取时刻过期：静默 10.5s / 30s 后，"last 10s" 计数必须归零。
@@ -1698,26 +1709,38 @@ void test_mtu_window_concurrent_read_write() {
     const std::vector<std::uint8_t> frame = make_frame(1200);
     constexpr std::size_t kTotal = 800;
     std::size_t target = dpi->sent_sizes.size() + kTotal;
+    // 失败率 0.5%（低于 1% 阈值且失败次数 4 < 3? 不，4 >= 3 但比例不足）→ 保证全程 available，
+    // 否则一旦判定 kMtuMismatch，worker 会停止发送，后面的断言就失去意义。
     for (std::size_t index = 0; index < kTotal; ++index) {
-        dpi->scripted.push_back(index % 10 == 0 ? probe::SendStatus::kPayloadTooLarge
-                                                : probe::SendStatus::kOk);
+        dpi->scripted.push_back(index % 200 == 0 ? probe::SendStatus::kPayloadTooLarge
+                                                 : probe::SendStatus::kOk);
     }
     for (std::size_t index = 0; index < kTotal; ++index) {
         dispatch->submit(view_of(frame));
     }
     // 同时在前台反复读状态（health 线程也在读）
     std::size_t reads = 0;
-    while (dpi->sent_sizes.size() < target) {
+    bool valid_states = true;
+    // 硬上限 5 秒：卡住就带着诊断失败，绝不让 ctest 被 20 分钟 job timeout 拖死。
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (dpi->sent_sizes.size() < target &&
+           std::chrono::steady_clock::now() < deadline) {
         const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
-        const bool valid = status.state == probe::EngineState::kAvailable ||
-                           status.state == probe::EngineState::kMtuMismatch ||
-                           status.state == probe::EngineState::kSendFailing;
-        CHECK_TRUE(valid);
+        valid_states = valid_states &&
+                       (status.state == probe::EngineState::kAvailable ||
+                        status.state == probe::EngineState::kMtuMismatch ||
+                        status.state == probe::EngineState::kSendFailing);
         ++reads;
-        if (reads > 200000) {
-            break;  // 防御：绝不死循环
-        }
     }
+    const bool finished = dpi->sent_sizes.size() >= target;
+    if (!finished || !valid_states) {
+        std::printf("[dispatch] diag concurrent: sent=%zu/%zu reads=%zu valid_states=%d "
+                    "state=%s\\n",
+                    dpi->sent_sizes.size(), target, reads, valid_states ? 1 : 0,
+                    probe::engine_state_name(dispatch->status(probe::Engine::kDpi).state));
+    }
+    CHECK_TRUE(valid_states);
+    CHECK_TRUE(finished);  // 5 秒内必须完成
     const probe::StatsSnapshot snapshot = harness.stats->snapshot();
     CHECK_TRUE(snapshot.engines[probe::engine_index(probe::Engine::kDpi)].sent.packets >= kTotal);
     dispatch->stop();
