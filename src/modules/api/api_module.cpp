@@ -22,13 +22,10 @@
 #include "probe/rule.hpp"
 #include "probe/stats.hpp"
 #include "probe/types.hpp"
+#include "probe/version.hpp"
 
 namespace probe {
 namespace {
-
-#ifndef PROBE_VERSION
-#define PROBE_VERSION "0.0.0-dev"
-#endif
 
 using Json = nlohmann::json;
 

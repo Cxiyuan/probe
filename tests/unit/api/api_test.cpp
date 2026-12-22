@@ -17,6 +17,7 @@
 #include "probe/rule.hpp"
 #include "probe/stats.hpp"
 #include "probe/types.hpp"
+#include "probe/version.hpp"
 
 namespace {
 
@@ -276,6 +277,9 @@ void test_health_and_unknown_routes(Fixture& fixture) {
     CHECK_EQ(health.status, 200);
     const Json body = parse_body(health);
     CHECK_EQ(body["status"].get<std::string>(), std::string("ok"));
+    // 版本号单一来源（item 223）：health.version 必须等于构建注入的 PROBE_VERSION，
+    // 与 --version 同源同值；若有人再在模块里加 #ifndef 兜底，这里会立刻暴露。
+    CHECK_EQ(body["version"].get<std::string>(), std::string(PROBE_VERSION));
     CHECK_TRUE(body.contains("contract"));
     CHECK_TRUE(body.contains("uptime_ms"));
 
