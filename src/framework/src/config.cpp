@@ -592,7 +592,7 @@ bool parse_cli(int argc, char** argv, CliOptions& options, std::string& error) {
 bool load_config(const CliOptions& options, AppConfig& config, std::string& error) {
     config = AppConfig{};
 
-    const bool explicit_config = !options.config_path.empty();
+    const bool explicit_config = !uses_default_config_file(options);
     const std::string config_path_text =
         explicit_config ? options.config_path : std::string(kDefaultConfigPath);
     const std::filesystem::path config_path(config_path_text);

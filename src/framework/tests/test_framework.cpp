@@ -368,6 +368,16 @@ void test_default_paths_and_root() {
     CHECK(probe::root_privilege_error(0).empty());
     CHECK(!probe::root_privilege_error(1000).empty());
 
+    // 仅 --db 不能改变配置文件路径/生成行为：仍走默认配置文件。
+    probe::CliOptions db_only;
+    db_only.db_path = "/tmp/probe-db-only.db";
+    CHECK(probe::uses_default_config_file(db_only));
+
+    // 只有显式 --config 才关闭默认配置文件的生成。
+    probe::CliOptions explicit_config;
+    explicit_config.config_path = "/tmp/probe-explicit-config.json";
+    CHECK(!probe::uses_default_config_file(explicit_config));
+
     probe::AppConfig defaults;
     CHECK(defaults.capture.interface_name == "any");
     CHECK(defaults.store.path == "/xbits/data/filters.db");

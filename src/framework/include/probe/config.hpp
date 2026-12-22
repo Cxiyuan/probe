@@ -50,6 +50,12 @@ struct CliOptions {
     std::string log_level;
 };
 
+// 仅显式 --config 会改变配置文件路径并跳过默认文件生成；--db 只改变 SQLite 路径，
+// 不影响该判断。返回 true 时使用 kDefaultConfigPath（文件不存在则生成完整默认 JSON）。
+inline bool uses_default_config_file(const CliOptions& options) noexcept {
+    return options.config_path.empty();
+}
+
 // 解析命令行。失败返回 false 并写入 error（含具体选项）。
 bool parse_cli(int argc, char** argv, CliOptions& options, std::string& error);
 
