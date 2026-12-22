@@ -207,7 +207,10 @@ private:
     // 判定 §9.2 各步。返回 true 表示本轮执行了恢复动作，调用方需重读链路并重判。
     bool compute_state(EngineSlot& slot, const InterfaceLink& link, EngineState& state,
                        std::string& detail) {
-    if (!link.exists) {
+        // 每轮从干净状态开始：本函数会被调用两次（恢复后重判），不能沿用上一轮的结论。
+        state = EngineState::kAvailable;
+        detail.clear();
+        if (!link.exists) {
         state = EngineState::kLocalMissing;
         detail = slot.pending_detail.empty() ? "local veth does not exist" : slot.pending_detail;
     } else {
