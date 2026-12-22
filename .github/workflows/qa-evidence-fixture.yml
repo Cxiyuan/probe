@@ -1,0 +1,14 @@
+name: qa-evidence-fixture
+on:
+  workflow_dispatch:
+jobs:
+  upload:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          mkdir -p evidence
+          printf 'qa-evidence-fixture-%s\n' "$GITHUB_RUN_ID" > evidence/evidence.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qa-evidence-fixture
+          path: evidence/evidence.txt
