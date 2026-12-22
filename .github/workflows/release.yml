@@ -20,13 +20,59 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libsqlite3-dev
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev jq
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPROBE_WERROR=ON
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPROBE_WERROR=ON \
+            -DPROBE_VERSION_OVERRIDE="${GITHUB_REF_NAME}"
       - name: Build
         run: cmake --build build --parallel "$(nproc)"
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure
+      - name: Verify health version matches tag
+        run: |
+          set -euo pipefail
+          cleanup() {
+            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo rm -rf /xbits
+          }
+          trap cleanup EXIT
+          cli_version="$(./build/probe-interface --version)"
+          echo "${cli_version}"
+          case "${cli_version}" in
+            "probe-interface ${GITHUB_REF_NAME} (contract "*) ;;
+            *)
+              echo "unexpected --version output: ${cli_version}" >&2
+              exit 1
+              ;;
+          esac
+          sudo rm -rf /xbits
+          # shellcheck disable=SC2024
+          sudo timeout --signal=TERM 20s ./build/probe-interface --api 127.0.0.1:18793 \
+            >"${RUNNER_TEMP}/release-health.log" 2>&1 &
+          app_pid=$!
+          health_ok=false
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18793/api/v1/health >/dev/null 2>&1; then
+              health_ok=true
+              break
+            fi
+            if ! sudo kill -0 "${app_pid}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "${health_ok}" != "true" ]; then
+            echo "release health endpoint did not become ready" >&2
+            cat "${RUNNER_TEMP}/release-health.log" >&2 || true
+            exit 1
+          fi
+          health_version="$(curl -fsS http://127.0.0.1:18793/api/v1/health | jq -r .version)"
+          echo "health version=${health_version} tag=${GITHUB_REF_NAME}"
+          test "${health_version}" = "${GITHUB_REF_NAME}"
+          sudo kill -TERM "${app_pid}" 2>/dev/null || true
+          wait "${app_pid}" 2>/dev/null || true
       - name: Package binary and checksum
         run: |
           set -euo pipefail

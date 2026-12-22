@@ -145,6 +145,13 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPROBE_WERROR=ON
       - name: Build
         run: cmake --build build --parallel "$(nproc)"
+      - name: Verify development version fallback
+        run: |
+          set -euo pipefail
+          version="$(./build/probe-interface --version | awk '{print $2}')"
+          sha="$(git rev-parse --short=12 HEAD)"
+          echo "version=${version} sha=${sha}"
+          test "${version}" = "0.0.0-dev+${sha}"
       - name: Static analysis
         run: |
           set -euo pipefail

@@ -31,4 +31,6 @@
 ## 校验
 
 - 本 tag 的 Actions run 中 `Build` 与 `Unit tests` 均通过；资产附 SHA-256。
+- `--version` 与 `/api/v1/health.version` 由构建注入：tag 构建等于 tag（如 `v1.1.2`），
+  普通 push/本地构建回退为 `0.0.0-dev+<12 位 short sha>`；release job 会真实启动实例校验 health 版本与 tag 一致。
 - 程序只做链路层检测，不得把“链路 up”当成“引擎正常”。
