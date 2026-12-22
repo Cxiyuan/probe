@@ -1,6 +1,6 @@
 #pragma once
 
-// 平台适配契约（contract-v1.2.1）。
+// 平台适配契约（contract-v1.3.0）。
 //
 // 目的：capture / dispatch 不直接触碰 sysfs、AF_PACKET 或 ip 命令，而是依赖本接口。
 // 模块单测注入替身即可在无 veth、无 CAP_NET_RAW/ADMIN 的 CI 中运行；生产实现由框架提供
@@ -42,6 +42,36 @@ struct RxInfo {
     std::uint32_t ifindex = 0; // 帧来源接口
     std::int32_t pkttype = 0;  // sockaddr_ll.sll_pkttype（PACKET_OUTGOING 等）
     bool truncated = false;    // 内核报告的帧长 > buffer 容量
+};
+
+// 抓包接口启动时需要关闭的四项 offload。LRO 走 ethtool private flags，
+// GRO/TSO/GSO 走 ethtool features；差异由 INetworkSystem 实现内部消化。
+enum class OffloadFeature : std::uint8_t {
+    kGro = 0,
+    kLro,
+    kTso,
+    kGso,
+};
+
+inline const char* offload_feature_name(OffloadFeature feature) noexcept {
+    switch (feature) {
+        case OffloadFeature::kGro:
+            return "gro";
+        case OffloadFeature::kLro:
+            return "lro";
+        case OffloadFeature::kTso:
+            return "tso";
+        case OffloadFeature::kGso:
+            return "gso";
+    }
+    return "unknown";
+}
+
+struct OffloadState {
+    bool gro = false;  // true = 开启
+    bool lro = false;
+    bool tso = false;
+    bool gso = false;
 };
 
 enum class SendStatus : std::uint8_t {
@@ -146,6 +176,28 @@ public:
     virtual VethOpResult create_veth_pair(const std::string& local, const std::string& peer) = 0;
     virtual VethOpResult set_mtu(const std::string& ifname, std::uint32_t mtu) = 0;
     virtual VethOpResult set_up(const std::string& ifname) = 0;
+
+    // 查询具体接口的四项 offload。成功时填写 out；失败时 out 内容不变。
+    // 失败 message 必须包含 ifname、可定位时的 feature 名以及系统返回（errno 文本）。
+    // 内核不支持某项时该项按 false（视为已关闭）返回，而不是让整个查询失败；
+    // 权限/设备不存在等错误必须返回失败。接口名 "any" 不是具体接口，由 capture 自行跳过。
+    // 查询与设置均线程安全、不抛异常；实现不得要求调用方区分 LRO private flag 与其它 features。
+    virtual OpResult query_offload(const std::string& ifname, OffloadState&) {
+        return OpResult::failure(
+            OpStatus::kInternal,
+            "offload query is not implemented by this backend: ifname=" + ifname);
+    }
+
+    // 关闭单项 offload；幂等：已关闭/内核不支持该项时返回 success。
+    // 实现内部必须在设置后复读该项，仍为开启则返回失败并带 feature 与系统返回。
+    // 本方法不负责最终四项全关判定；capture 必须在四项 disable 后再次 query_offload，
+    // 确认四项全 false，否则启动失败。LRO 与 GRO/TSO/GSO 的内核差异由实现内部处理。
+    virtual OpResult disable_offload(const std::string& ifname, OffloadFeature feature) {
+        return OpResult::failure(
+            OpStatus::kInternal,
+            std::string("offload disable is not implemented by this backend: ifname=") +
+                ifname + " feature=" + offload_feature_name(feature));
+    }
 };
 
 // 生产实现：sysfs_root 默认 /sys；可在配置 platform.sysfs_root 或 CLI --sysfs-root 覆盖。
