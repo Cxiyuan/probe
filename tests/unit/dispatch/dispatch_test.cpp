@@ -1742,7 +1742,11 @@ void test_mtu_window_concurrent_read_write() {
     CHECK_TRUE(valid_states);
     CHECK_TRUE(finished);  // 5 秒内必须完成
     const probe::StatsSnapshot snapshot = harness.stats->snapshot();
-    CHECK_TRUE(snapshot.engines[probe::engine_index(probe::Engine::kDpi)].sent.packets >= kTotal);
+    const std::size_t dpi_index = probe::engine_index(probe::Engine::kDpi);
+    // sent 只统计 kOk；EMSGSIZE 走 mtu_errors，两者之和才是全部发送尝试。
+    CHECK_TRUE(snapshot.engines[dpi_index].sent.packets +
+                   snapshot.engines[dpi_index].mtu_errors.packets >=
+               kTotal);
     dispatch->stop();
 }
 
