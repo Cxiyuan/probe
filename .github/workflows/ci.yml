@@ -149,6 +149,9 @@ jobs:
               sources+=(src/modules)
             fi
           fi
+          if [ -d tests ]; then
+            sources+=(tests)
+          fi
           cppcheck --enable=warning,performance,portability --std=c++17 \
             --error-exitcode=1 --inline-suppr --suppress=missingIncludeSystem \
             --suppress='*:*third_party*' \
