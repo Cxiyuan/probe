@@ -234,15 +234,19 @@ void test_snapshot_lifecycle(probe::IFilter& filter) {
     // 构造后即持有空快照，current() 不会返回 nullptr。
     std::shared_ptr<const probe::FilterSnapshot> initial = filter.current();
     CHECK_TRUE(initial != nullptr);
-    CHECK_EQ(initial->rule_count(), static_cast<std::size_t>(0));
-    CHECK_TRUE(initial->default_allow());
+    if (initial != nullptr) {
+        CHECK_EQ(initial->rule_count(), static_cast<std::size_t>(0));
+        CHECK_TRUE(initial->default_allow());
+    }
 
     std::vector<probe::Rule> rules;
     rules.push_back(make_rule("10.0.0.0/8", "any", 443, probe::kTcpProto, 1));
     rules.push_back(make_rule("any", "any", probe::kAnyPort, probe::kAnyProto, 2));
     std::shared_ptr<const probe::FilterSnapshot> snapshot = build_snapshot(filter, rules);
     CHECK_TRUE(snapshot != nullptr);
-    CHECK_EQ(snapshot->rule_count(), static_cast<std::size_t>(2));
+    if (snapshot != nullptr) {
+        CHECK_EQ(snapshot->rule_count(), static_cast<std::size_t>(2));
+    }
 
     filter.replace(snapshot);
     CHECK_EQ(filter.current()->rule_count(), static_cast<std::size_t>(2));
@@ -252,7 +256,9 @@ void test_snapshot_lifecycle(probe::IFilter& filter) {
     // 空规则集是合法快照，语义回到默认动作。
     std::shared_ptr<const probe::FilterSnapshot> empty = build_snapshot(filter, {});
     CHECK_TRUE(empty != nullptr);
-    CHECK_EQ(empty->rule_count(), static_cast<std::size_t>(0));
+    if (empty != nullptr) {
+        CHECK_EQ(empty->rule_count(), static_cast<std::size_t>(0));
+    }
 }
 
 void test_snapshot_limits() {
@@ -262,6 +268,9 @@ void test_snapshot_limits() {
     std::string error;
     std::unique_ptr<probe::IFilter> filter = probe::create_filter(config, logger, error);
     CHECK_TRUE(filter != nullptr);
+    if (filter == nullptr) {
+        return;
+    }
 
     std::vector<probe::Rule> rules;
     rules.push_back(make_rule("any", "any", probe::kAnyPort, probe::kAnyProto, 1));
@@ -402,6 +411,9 @@ void test_default_allow_configuration() {
     std::string error;
     std::unique_ptr<probe::IFilter> filter = probe::create_filter(config, logger, error);
     CHECK_TRUE(filter != nullptr);
+    if (filter == nullptr) {
+        return;
+    }
     CHECK_FALSE(filter->current()->default_allow());
 
     FrameSpec spec;
