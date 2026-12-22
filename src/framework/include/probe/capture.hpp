@@ -35,7 +35,9 @@ public:
     virtual ~ICapture() = default;
 
     // 打开 AF_PACKET socket（必须经 INetworkSystem::open_packet_socket，不得直接系统调用）。
-    // 失败时返回错误（无权限、接口不存在等）。
+    // 具体接口在 bind 之前读取管理态：admin_up=false 时调用 INetworkSystem::set_up 置 up；
+    // 已 up 不写设备；interface_name=="any" 跳过该步。set_up 失败则 open 失败，错误文本
+    // 带接口名与结构化原因。其余失败（无权限、接口不存在等）同样返回错误。
     virtual OpResult open() = 0;
 
     // 阻塞收包，直到 stop() 被调用。每收到一帧同步调用 sink。
