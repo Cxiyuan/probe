@@ -9,6 +9,11 @@ on:
       - '**'
   pull_request:
   workflow_dispatch:
+    inputs:
+      diagnostics_probe:
+        description: 'Run the controlled runtime diagnostics dump self-test'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -181,6 +186,8 @@ jobs:
             -DPROBE_WERROR=ON -DPROBE_BUILD_TESTS=OFF
           cmake --build build --parallel "$(nproc)"
       - name: Verify root startup, defaults, no-overwrite, and unwritable paths
+        env:
+          DIAGNOSTICS_PROBE: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnostics_probe || 'false' }}
         run: |
           set -euo pipefail
           cleanup() {
@@ -221,10 +228,6 @@ jobs:
                   >"${RUNNER_TEMP}/runtime-diagnostic-expected.sorted.json"
                 diff -u "${RUNNER_TEMP}/runtime-diagnostic-expected.sorted.json" \
                   "${RUNNER_TEMP}/runtime-diagnostic-actual.sorted.json" || true
-                jq -n --argjson expected "${expected_defaults}" \
-                  --slurpfile actual "${RUNNER_TEMP}/runtime-diagnostic-actual.json" \
-                  '{missing_from_actual: ($expected - $actual[0]), extra_in_actual: ($actual[0] - $expected)}' \
-                  || true
               fi
             fi
             echo "::endgroup::"
@@ -437,5 +440,39 @@ jobs:
             "${RUNNER_TEMP}/probe-data-unwritable.log"
           sudo umount /xbits/data
           sudo rm -rf /xbits
+
+          if [ "${DIAGNOSTICS_PROBE:-false}" = "true" ]; then
+            echo "== controlled diagnostics probe (contained failure; job stays green) =="
+            set +e
+            probe_output="$(
+              set -euo pipefail
+              trap on_exit EXIT
+              sudo rm -rf /xbits
+              sudo mkdir -p /xbits/etc /xbits/data
+              printf '%s\n' 'diagnostics-probe stdout' \
+                >"${RUNNER_TEMP}/probe-diagnostics-app.log"
+              printf '%s\n' 'diagnostics-probe stderr' \
+                >>"${RUNNER_TEMP}/probe-diagnostics-app.log"
+              printf '%s\n' '{"probe_field": true}' | \
+                sudo tee /xbits/etc/probe-interface.json >/dev/null
+              expected_defaults='{"probe_field": false}'
+              false
+            )" 2>&1
+            probe_rc=$?
+            set -e
+            printf '%s\n' "${probe_output}"
+            test "${probe_rc}" -eq 1
+            grep -Fq 'runtime-verification diagnostics (exit 1)' <<<"${probe_output}"
+            grep -Fq 'diagnostics-probe stdout' <<<"${probe_output}"
+            grep -Fq 'diagnostics-probe stderr' <<<"${probe_output}"
+            grep -Fq -- '--- /xbits permissions and contents ---' <<<"${probe_output}"
+            grep -Fq -- '--- /xbits/etc/probe-interface.json ---' <<<"${probe_output}"
+            grep -Fq '/xbits/etc/probe-interface.json' <<<"${probe_output}"
+            grep -Fq '"probe_field": true' <<<"${probe_output}"
+            grep -Fq '"probe_field": false' <<<"${probe_output}"
+            grep -Fq 'runtime-diagnostic-expected.sorted.json' <<<"${probe_output}"
+            grep -Fq 'runtime-diagnostic-actual.sorted.json' <<<"${probe_output}"
+            echo "diagnostics probe assertions passed"
+          fi
 
           echo "runtime verification passed"
