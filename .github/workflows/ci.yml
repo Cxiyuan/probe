@@ -177,28 +177,68 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DPROBE_WERROR=ON -DPROBE_BUILD_TESTS=OFF
           cmake --build build --parallel "$(nproc)"
-      - name: Verify root startup, /xbits initialization, and no fallback
+      - name: Verify root startup, defaults, no-overwrite, and unwritable paths
         run: |
           set -euo pipefail
           cleanup() {
             sudo pkill -TERM -x probe-interface 2>/dev/null || true
             sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo umount /xbits/etc 2>/dev/null || true
+            sudo umount /xbits/data 2>/dev/null || true
             sudo rm -rf /xbits
           }
           trap cleanup EXIT
 
-          echo "== 1/4 non-root startup is rejected before /xbits is created =="
+          expect_startup_failure() {
+            local label="$1"
+            local log="$2"
+            local expected_rc="${3:-}"
+            set +e
+            local output
+            output="$(sudo timeout --signal=TERM 5s ./build/probe-interface \
+              --api 127.0.0.1:18792 2>&1)"
+            local rc=$?
+            set -e
+            printf '%s\n' "${output}" >"${log}"
+            echo "${label}: exit=${rc} output=${output}"
+            case "${rc}" in
+              1|2) ;;
+              *)
+                echo "${label}: expected exit 1 or 2, got ${rc}" >&2
+                return 1
+                ;;
+            esac
+            if [ -n "${expected_rc}" ]; then
+              test "${rc}" -eq "${expected_rc}"
+            fi
+            if grep -q 'capture started' "${log}"; then
+              echo "${label}: unexpected successful startup" >&2
+              cat "${log}" >&2 || true
+              return 1
+            fi
+            if ! grep -Eq 'not writable|cannot write file|failed writing file' "${log}" &&
+              ! grep -Eq 'cannot create directory|store open failed|startup failed' "${log}" &&
+              ! grep -q 'unable to open database' "${log}"; then
+              echo "${label}: expected a filesystem/store startup error" >&2
+              cat "${log}" >&2 || true
+              return 1
+            fi
+            test ! -e /xbits/data/filters.db
+            test ! -e data/filters.db
+          }
+
+          echo "== non-root startup is rejected before /xbits is created =="
           sudo rm -rf /xbits
           set +e
           nonroot_output="$(./build/probe-interface --api 127.0.0.1:18788 2>&1)"
           nonroot_rc=$?
           set -e
           echo "exit=${nonroot_rc} output=${nonroot_output}"
-          test "${nonroot_rc}" -ne 0
+          test "${nonroot_rc}" -eq 1
           grep -q 'must run as root' <<<"${nonroot_output}"
           test ! -e /xbits
 
-          echo "== 2/4 root startup creates /xbits/etc and /xbits/data =="
+          echo "== root startup generates config equal to built-in defaults =="
           sudo rm -rf /xbits
           # 日志重定向由 runner 创建，root 进程写入；无需让 sudo 影响重定向。
           # shellcheck disable=SC2024
@@ -234,44 +274,117 @@ jobs:
             sleep 0.25
           done
           grep -q 'capture started on interface=any' "${RUNNER_TEMP}/probe-root.log"
-          jq -e '
-            .capture.interface == "any" and
-            .store.path == "/xbits/data/filters.db" and
-            .api.host == "127.0.0.1" and
-            .api.port == 8787 and
-            .dispatch.create_veth == true and
-            .dispatch.veth_mtu == 0 and
-            .dispatch.engines.dpi.veth == "ndpi-out" and
-            .dispatch.engines.suricata.veth == "suricata-put" and
-            .dispatch.engines.zeek.veth == "zeek-out"
-          ' /xbits/etc/probe-interface.json >/dev/null
+          # 全量对象相等：缺失字段、额外字段、任一默认值错误都会失败。
+          expected_defaults='{
+            "api": {"host": "127.0.0.1", "max_body_bytes": 1048576, "port": 8787},
+            "capture": {"interface": "any", "promiscuous": true, "snaplen": 65536},
+            "dispatch": {
+              "create_veth": true,
+              "engines": {
+                "dpi": {"peer": "ndpi-in", "veth": "ndpi-out"},
+                "suricata": {"peer": "suricata-in", "veth": "suricata-put"},
+                "zeek": {"peer": "zeek-in", "veth": "zeek-out"}
+              },
+              "health_interval_ms": 1000,
+              "queue_capacity": 4096,
+              "send_error_degrade_threshold": 3,
+              "veth_mtu": 0
+            },
+            "filter": {"default_allow_when_empty": true, "max_rules": 10000},
+            "log": {"level": "info"},
+            "platform": {"sysfs_root": "/sys"},
+            "store": {"path": "/xbits/data/filters.db"}
+          }'
+          jq -e --argjson expected "${expected_defaults}" '. == $expected' \
+            /xbits/etc/probe-interface.json >/dev/null
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
           sudo pkill -TERM -x probe-interface 2>/dev/null || true
           sleep 0.5
           sudo rm -rf /xbits
 
-          echo "== 3/4 --db-only still generates the default config file =="
+          echo "== existing default config is not overwritten =="
+          sudo rm -rf /xbits
+          sudo mkdir -p /xbits/etc /xbits/data
+          printf '%s\n' '{"api":{"port":18790}}' | \
+            sudo tee /xbits/etc/probe-interface.json >/dev/null
+          sudo cp /xbits/etc/probe-interface.json \
+            "${RUNNER_TEMP}/probe-existing-before.json"
+          # shellcheck disable=SC2024
+          sudo timeout --signal=TERM 20s ./build/probe-interface \
+            >"${RUNNER_TEMP}/probe-existing.log" 2>&1 &
+          existing_pid=$!
+          existing_health=false
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18790/api/v1/health >/dev/null 2>&1; then
+              existing_health=true
+              break
+            fi
+            if ! sudo kill -0 "${existing_pid}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "${existing_health}" != "true" ]; then
+            echo "existing-config startup did not become healthy" >&2
+            cat "${RUNNER_TEMP}/probe-existing.log" >&2 || true
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:18790/api/v1/health >/dev/null
+          for _ in $(seq 1 20); do
+            if grep -q 'capture started on interface=any' "${RUNNER_TEMP}/probe-existing.log"; then
+              break
+            fi
+            sleep 0.25
+          done
+          grep -q 'capture started on interface=any' "${RUNNER_TEMP}/probe-existing.log"
+          sudo cmp -s /xbits/etc/probe-interface.json \
+            "${RUNNER_TEMP}/probe-existing-before.json"
+          jq -e '. == {"api":{"port":18790}}' \
+            /xbits/etc/probe-interface.json >/dev/null
+          sudo kill -TERM "${existing_pid}" 2>/dev/null || true
+          wait "${existing_pid}" 2>/dev/null || true
+          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+          sleep 0.5
+          sudo rm -rf /xbits
+
+          echo "== --db-only still generates the exact default config =="
           # shellcheck disable=SC2024
           sudo ./build/probe-interface --db /xbits/data/custom.db --print-config \
             >"${RUNNER_TEMP}/probe-db-only.json"
           test -f /xbits/etc/probe-interface.json
-          jq -e '.store.path == "/xbits/data/filters.db" and .capture.interface == "any"' \
+          jq -e --argjson expected "${expected_defaults}" '. == $expected' \
             /xbits/etc/probe-interface.json >/dev/null
           jq -e '.store.path == "/xbits/data/custom.db" and .capture.interface == "any"' \
             "${RUNNER_TEMP}/probe-db-only.json" >/dev/null
           test ! -e /xbits/data/filters.db
           sudo rm -rf /xbits
 
-          echo "== 4/4 unwritable DB path fails without fallback =="
-          set +e
-          unwritable_output="$(sudo ./build/probe-interface \
-            --db /proc/probe-interface/filters.db --api 127.0.0.1:18789 2>&1)"
-          unwritable_rc=$?
-          set -e
-          echo "exit=${unwritable_rc} output=${unwritable_output}"
-          test "${unwritable_rc}" -ne 0
-          grep -Eq 'cannot create directory|not writable' <<<"${unwritable_output}"
-          test ! -e /xbits/data/filters.db
-          test ! -e data/filters.db
+          echo "== /xbits/etc directory unwritable fails without fallback =="
+          sudo rm -rf /xbits
+          sudo mkdir -p /xbits/etc
+          sudo mount -t tmpfs -o ro tmpfs /xbits/etc
+          expect_startup_failure "etc-dir-unwritable" \
+            "${RUNNER_TEMP}/probe-etc-unwritable.log" 2
+          sudo umount /xbits/etc
+          sudo rm -rf /xbits
+
+          echo "== default config file unwritable fails without fallback =="
+          sudo rm -rf /xbits
+          sudo mkdir -p /xbits/etc
+          sudo ln -s /proc/probe-interface-unwritable-config.json \
+            /xbits/etc/probe-interface.json
+          expect_startup_failure "config-file-unwritable" \
+            "${RUNNER_TEMP}/probe-config-unwritable.log" 2
+          sudo rm -rf /xbits
+
+          echo "== /xbits/data directory unwritable fails without fallback =="
+          sudo rm -rf /xbits
+          sudo mkdir -p /xbits/data
+          sudo mount -t tmpfs -o ro tmpfs /xbits/data
+          expect_startup_failure "data-dir-unwritable" \
+            "${RUNNER_TEMP}/probe-data-unwritable.log"
+          sudo umount /xbits/data
+          sudo rm -rf /xbits
+
           echo "runtime verification passed"
