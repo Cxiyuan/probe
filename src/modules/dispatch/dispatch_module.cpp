@@ -231,11 +231,20 @@ private:
             std::lock_guard<std::mutex> guard(slot.status_mutex);
             slot.peer_up_seen = true;
         } else if (slot.created_by_program && !slot.peer_up_seen) {
+            // §9.3 第 1 种：本次建链、对端从未 up —— 是"在等"，不是"断过"。
             state = EngineState::kPeerWaitUp;
             detail = "local veth created by program, waiting for peer";
         } else {
+            // §9.3 第 2/3 种：状态仍是 kPeerDown，但文案必须能区分"曾经通、现在断"与
+            // "本进程没建过这条链路、无法判断对端是否曾起来过"（重启后最常见的误读）。
             state = EngineState::kPeerDown;
-            detail = "carrier is down";
+            if (slot.peer_up_seen) {
+                detail = "carrier is down after the link had been up in this process";
+            } else {
+                detail =
+                    "carrier is down; this veth was not created by this process, so it is unknown "
+                    "whether the peer was ever up";
+            }
         }
     }
 
