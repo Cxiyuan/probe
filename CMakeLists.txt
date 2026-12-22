@@ -17,6 +17,16 @@ endif()
 find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
 
+# v1.0.1：glibc 保持动态；libstdc++/libgcc/sqlite3 静态链入，降低运行环境要求。
+find_file(PROBE_SQLITE3_STATIC_LIBRARY
+    NAMES libsqlite3.a
+    PATHS "/usr/lib/${CMAKE_LIBRARY_ARCHITECTURE}" /usr/lib /usr/local/lib
+)
+if(NOT PROBE_SQLITE3_STATIC_LIBRARY)
+    message(FATAL_ERROR "libsqlite3.a not found; install libsqlite3-dev (static runtime required)")
+endif()
+message(STATUS "static sqlite3: ${PROBE_SQLITE3_STATIC_LIBRARY}")
+
 enable_testing()
 
 add_subdirectory(src/framework)
@@ -47,6 +57,9 @@ if(PROBE_ALL_MODULES_PRESENT AND TARGET probe_modules)
     add_executable(probe-interface $<TARGET_OBJECTS:probe_main_obj>)
     target_link_libraries(probe-interface
         PRIVATE probe_framework probe_modules probe_warnings Threads::Threads)
+    # 只静态 libstdc++/libgcc；glibc 保持动态，避免全静态 glibc 的 dlopen/getaddrinfo 坑。
+    # -no-pie 兼容 Ubuntu 的 libsqlite3.a（非 PIC 归档）；产物仍是动态链接 glibc 的 ELF。
+    target_link_options(probe-interface PRIVATE -static-libstdc++ -static-libgcc -no-pie)
     message(STATUS "probe-interface executable enabled")
 else()
     message(STATUS
@@ -65,6 +78,8 @@ if(PROBE_BUILD_TESTS)
         if(NOT TARGET ${test_target})
             add_executable(${test_target} "${test_source}")
             target_link_libraries(${test_target} PRIVATE probe_framework probe_warnings)
+            # 与 libsqlite3.a（非 PIC 归档）一起链接，避免 PIE 重定位错误。
+            target_link_options(${test_target} PRIVATE -no-pie)
             if(TARGET probe_modules)
                 target_link_libraries(${test_target} PRIVATE probe_modules)
             endif()

@@ -3,6 +3,14 @@
 本 Release 由 tag 触发的 CI 在 `linux/amd64` 上构建并运行 ctest 后生成；资产为
 `probe-interface` 与 `probe-interface.sha256`。下载后需 `chmod +x probe-interface`。
 
+## v1.0.1 运行时变化
+
+- `libstdc++`、`libgcc`、`sqlite3` 已静态链入；**glibc 保持动态**（不做全静态）。
+- 运行环境要求：`glibc ≥ 2.38`（Ubuntu 24.04+ / Debian 13+ / Anolis OS 23.5+ 等），
+  不再依赖系统 `libstdc++` / `libsqlite3`。
+- 发布 job 增加依赖自检：`ldd` 只允许 `libc.so.6`/`ld-linux`/`linux-vdso`，且不得残留
+  `GLIBCXX_` 动态符号；不满足则失败、不发 Release。
+
 ## v1 交付内容
 
 - C++17 / Linux AF_PACKET 抓包程序，三路 veth 分发（dpi / suricata / zeek）。
