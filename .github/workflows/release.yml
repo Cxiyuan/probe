@@ -5,13 +5,43 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      attestation_probe_only:
+        description: 'Run only the qa-attestation gate (no build, no release)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
+  qa-attestation:
+    name: qa-attestation
+    if: startsWith(github.ref, 'refs/tags/') || inputs.attestation_probe_only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require QA pass attestation for this exact SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROBE_ONLY: ${{ inputs.attestation_probe_only || false }}
+        run: |
+          set -euo pipefail
+          bash scripts/qa-attestation-gate.sh
+
   release:
     name: build-and-release
+    needs: qa-attestation
+    if: startsWith(github.ref, 'refs/tags/') && inputs.attestation_probe_only != true
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

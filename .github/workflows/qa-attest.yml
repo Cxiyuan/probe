@@ -1,0 +1,107 @@
+name: qa-attest
+
+# QA writes an external, SHA-bound pass attestation. It never modifies the
+# tagged commit: the truth lives in the protected qa-ledger branch; the commit
+# status is only a human-facing entry point.
+on:
+  workflow_dispatch:
+    inputs:
+      head_sha:
+        description: 'Target commit SHA (40 hex)'
+        required: true
+        type: string
+      batch:
+        description: 'QA batch id'
+        required: true
+        type: string
+      evidence_sha256:
+        description: 'Evidence bundle sha256 (64 hex)'
+        required: true
+        type: string
+      evidence_url:
+        description: 'Evidence URL (this repo Actions run)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  statuses: write
+
+jobs:
+  attest:
+    name: write qa/pass attestation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: qa-attest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate inputs and target commit
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BATCH: ${{ inputs.batch }}
+          EVIDENCE_SHA256: ${{ inputs.evidence_sha256 }}
+          EVIDENCE_URL: ${{ inputs.evidence_url }}
+        run: |
+          set -euo pipefail
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::head_sha must be 40 hex"; exit 1; }
+          [[ "$EVIDENCE_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::evidence_sha256 must be 64 hex"; exit 1; }
+          [[ "$BATCH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::batch has invalid characters"; exit 1; }
+          [[ "$EVIDENCE_URL" =~ ^https://github\.com/Cxiyuan/probe-interface/actions/runs/[0-9]+$ ]] \
+            || { echo "::error::evidence_url is not an allowed Actions run URL"; exit 1; }
+          git fetch --no-tags origin main
+          git cat-file -e "$HEAD_SHA^{commit}"
+          git merge-base --is-ancestor "$HEAD_SHA" origin/main \
+            || { echo "::error::head_sha is not on origin/main"; exit 1; }
+      - name: Write ledger entry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BATCH: ${{ inputs.batch }}
+          EVIDENCE_SHA256: ${{ inputs.evidence_sha256 }}
+          EVIDENCE_URL: ${{ inputs.evidence_url }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          if ! gh api "repos/$repo/git/ref/heads/qa-ledger" >/dev/null 2>&1; then
+            main_sha="$(gh api "repos/$repo/git/ref/heads/main" --jq '.object.sha')"
+            gh api -X POST "repos/$repo/git/refs" \
+              -f ref=refs/heads/qa-ledger -f sha="$main_sha" >/dev/null
+          fi
+          tmp="$(mktemp)"
+          jq -n \
+            --arg head_sha "$HEAD_SHA" \
+            --arg batch "$BATCH" \
+            --arg evidence_sha256 "$EVIDENCE_SHA256" \
+            --arg evidence_url "$EVIDENCE_URL" \
+            --arg issued_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg qa_run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{head_sha:$head_sha, batch:$batch, conclusion:"pass", evidence_sha256:$evidence_sha256, evidence_url:$evidence_url, issued_at:$issued_at, qa_run_url:$qa_run_url}' \
+            >"$tmp"
+          content="$(base64 -w0 "$tmp")"
+          path="attestations/$HEAD_SHA.json"
+          existing_sha="$(gh api "repos/$repo/contents/$path?ref=qa-ledger" --jq '.sha' 2>/dev/null || true)"
+          if [ -n "$existing_sha" ]; then
+            gh api -X PUT "repos/$repo/contents/$path" \
+              -f message="qa-attest: refresh $HEAD_SHA ($BATCH)" \
+              -f content="$content" -f branch=qa-ledger -f sha="$existing_sha" >/dev/null
+          else
+            gh api -X PUT "repos/$repo/contents/$path" \
+              -f message="qa-attest: add $HEAD_SHA ($BATCH)" \
+              -f content="$content" -f branch=qa-ledger >/dev/null
+          fi
+      - name: Publish qa/pass commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          EVIDENCE_URL: ${{ inputs.evidence_url }}
+        run: |
+          set -euo pipefail
+          short="${HEAD_SHA:0:12}"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f state=success \
+            -f context=qa/pass \
+            -f description="qa/pass head_sha=$short" \
+            -f target_url="$EVIDENCE_URL" >/dev/null
+          echo "qa/pass status written for $HEAD_SHA"
