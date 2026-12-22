@@ -57,6 +57,7 @@ struct FakeLink {
     std::uint32_t index = 0;
     std::uint32_t mtu = 1500;
     bool exists = true;
+    bool admin_up = true;
 };
 
 struct Step {
@@ -118,6 +119,8 @@ public:
     std::vector<std::pair<std::string, FakeLink>> links;
     FakeSocket* last_socket = nullptr;
     probe::OpResult next_bind_result = probe::OpResult::success();
+    std::vector<std::string> set_up_calls;
+    probe::VethOpStatus set_up_status = probe::VethOpStatus::kOk;
 
     std::uint32_t interface_index(const std::string& ifname) override {
         for (const auto& entry : links) {
@@ -133,7 +136,7 @@ public:
         for (const auto& entry : links) {
             if (entry.first == ifname) {
                 out.exists = entry.second.exists;
-                out.admin_up = true;
+                out.admin_up = entry.second.admin_up;
                 out.mtu = entry.second.mtu;
                 return out;
             }
@@ -172,7 +175,16 @@ public:
     probe::VethOpResult set_mtu(const std::string&, std::uint32_t) override {
         return probe::VethOpResult::success();
     }
-    probe::VethOpResult set_up(const std::string&) override {
+    probe::VethOpResult set_up(const std::string& ifname) override {
+        set_up_calls.push_back(ifname);
+        if (set_up_status != probe::VethOpStatus::kOk) {
+            return probe::VethOpResult::failure(set_up_status, "scripted failure");
+        }
+        for (auto& entry : links) {
+            if (entry.first == ifname) {
+                entry.second.admin_up = true;
+            }
+        }
         return probe::VethOpResult::success();
     }
 
@@ -441,6 +453,71 @@ void test_bind_failure_and_invalid_snaplen() {
     }
 }
 
+// 需求基线 §10：抓包接口启动时检测管理态，down 就置 up，已 up 不动设备。
+void test_interface_brought_up_when_down() {
+    Harness harness;
+    harness.network.add_link("eth0", 1, 1500);
+    harness.network.links[0].second.admin_up = false;
+    std::unique_ptr<probe::ICapture> capture = harness.make(base_config());
+    if (!capture) {
+        return;
+    }
+    CHECK_TRUE(capture->open().ok());
+    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(1));
+    if (!harness.network.set_up_calls.empty()) {
+        CHECK_EQ(harness.network.set_up_calls[0], std::string("eth0"));
+    }
+    CHECK_TRUE(harness.network.links[0].second.admin_up);
+    // 置 up 之后再绑定 socket。
+    CHECK_TRUE(harness.network.last_socket != nullptr);
+    CHECK_EQ(harness.network.last_socket->bound_ifindex, static_cast<std::uint32_t>(1));
+}
+
+void test_interface_already_up_is_not_touched() {
+    Harness harness;
+    harness.network.add_link("eth0", 1, 1500);  // 默认 admin_up = true
+    std::unique_ptr<probe::ICapture> capture = harness.make(base_config());
+    if (!capture) {
+        return;
+    }
+    CHECK_TRUE(capture->open().ok());
+    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(0));
+}
+
+void test_set_up_failure_fails_open() {
+    Harness harness;
+    harness.network.add_link("eth0", 1, 1500);
+    harness.network.links[0].second.admin_up = false;
+    harness.network.set_up_status = probe::VethOpStatus::kPermissionDenied;
+    std::unique_ptr<probe::ICapture> capture = harness.make(base_config());
+    if (!capture) {
+        return;
+    }
+    const probe::OpResult result = capture->open();
+    CHECK_FALSE(result.ok());
+    // 错误里必须带接口名与原因。
+    CHECK_TRUE(result.message.find("eth0") != std::string::npos);
+    CHECK_TRUE(result.message.find("permission_denied") != std::string::npos);
+    CHECK_TRUE(harness.network.last_socket == nullptr);  // 没有继续绑定
+}
+
+void test_any_interface_skips_up_check() {
+    Harness harness;
+    harness.network.add_link("lo", 1, 65536);
+    harness.network.add_link("eth0", 2, 1500);
+    harness.network.links[1].second.admin_up = false;  // 即使有接口 down 也不代管
+    probe::CaptureConfig config = base_config();
+    config.interface_name = "any";
+    std::unique_ptr<probe::ICapture> capture = harness.make(config);
+    if (!capture) {
+        return;
+    }
+    CHECK_TRUE(capture->open().ok());
+    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(0));
+    CHECK_TRUE(harness.network.last_socket != nullptr);
+    CHECK_EQ(harness.network.last_socket->bound_ifindex, static_cast<std::uint32_t>(0));
+}
+
 }  // namespace
 
 int main() {
@@ -450,6 +527,10 @@ int main() {
     test_receive_error_stops_run();
     test_run_before_open_returns();
     test_bind_failure_and_invalid_snaplen();
+    test_interface_brought_up_when_down();
+    test_interface_already_up_is_not_touched();
+    test_set_up_failure_fails_open();
+    test_any_interface_skips_up_check();
 
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);

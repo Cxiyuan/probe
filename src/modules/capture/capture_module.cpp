@@ -57,6 +57,24 @@ public:
             return snaplen_result;
         }
 
+        // 需求基线 §10：具体接口在绑定前检查管理态，down 就置 up；已 up 不动设备。
+        // interface_name == "any" 没有单一接口可管，整步跳过。
+        if (!is_any_interface()) {
+            const InterfaceLink link = network_.query_link(config_.interface_name);
+            if (!link.admin_up) {
+                const VethOpResult up_result = network_.set_up(config_.interface_name);
+                if (!up_result.ok()) {
+                    return failure(OpStatus::kInternal,
+                                   "capture: cannot bring interface " + config_.interface_name +
+                                       " up (" + veth_op_status_name(up_result.status) +
+                                       "): " + up_result.message);
+                }
+                logger_.log(LogLevel::kInfo,
+                            "capture: interface " + config_.interface_name +
+                                " was administratively down and has been set up");
+            }
+        }
+
         refresh_exclusions();
 
         std::string error;
