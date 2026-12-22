@@ -1,6 +1,6 @@
 #pragma once
 
-// 收包模块契约（contract-v1.3.0）。
+// 收包模块契约（contract-v1.3.1）。
 
 #include <cstdint>
 #include <functional>

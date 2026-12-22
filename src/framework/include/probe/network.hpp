@@ -1,6 +1,6 @@
 #pragma once
 
-// 平台适配契约（contract-v1.3.0）。
+// 平台适配契约（contract-v1.3.1）。
 //
 // 目的：capture / dispatch 不直接触碰 sysfs、AF_PACKET 或 ip 命令，而是依赖本接口。
 // 模块单测注入替身即可在无 veth、无 CAP_NET_RAW/ADMIN 的 CI 中运行；生产实现由框架提供
@@ -179,8 +179,10 @@ public:
 
     // 查询具体接口的四项 offload。成功时填写 out；失败时 out 内容不变。
     // 失败 message 必须包含 ifname、可定位时的 feature 名以及系统返回（errno 文本）。
-    // 内核不支持某项时该项按 false（视为已关闭）返回，而不是让整个查询失败；
-    // 权限/设备不存在等错误必须返回失败。接口名 "any" 不是具体接口，由 capture 自行跳过。
+    // GRO/TSO/GSO 从 ETHTOOL_GFEATURES 的 features 位读取；LRO 从 private flags 读取。
+    // 内核/驱动不支持某项（EOPNOTSUPP/ENOTSUP）时该项按 false（视为已关闭）返回，
+    // 实现必须写一条 info 说明不支持、跳过；权限/设备不存在等错误必须返回失败。
+    // 接口名 "any" 不是具体接口，由 capture 自行跳过。
     // 查询与设置均线程安全、不抛异常；实现不得要求调用方区分 LRO private flag 与其它 features。
     virtual OpResult query_offload(const std::string& ifname, OffloadState&) {
         return OpResult::failure(
@@ -188,8 +190,11 @@ public:
             "offload query is not implemented by this backend: ifname=" + ifname);
     }
 
-    // 关闭单项 offload；幂等：已关闭/内核不支持该项时返回 success。
-    // 实现内部必须在设置后复读该项，仍为开启则返回失败并带 feature 与系统返回。
+    // 关闭单项 offload；幂等：已关闭/内核不支持该项（EOPNOTSUPP/ENOTSUP）时返回 success，
+    // 不支持必须写 info。GRO/TSO/GSO 走 ETHTOOL_SFEATURES 的对应 features 位
+    // （rx-gro / tx-tcp-segmentation / tx-generic-segmentation）；LRO 走 ETHTOOL_SFLAGS 的
+    // private flag。实现内部必须在设置后复读该项；
+    // 仍为开启、设置失败或无权限（EPERM）必须返回失败并带 feature 与系统返回。
     // 本方法不负责最终四项全关判定；capture 必须在四项 disable 后再次 query_offload，
     // 确认四项全 false，否则启动失败。LRO 与 GRO/TSO/GSO 的内核差异由实现内部处理。
     virtual OpResult disable_offload(const std::string& ifname, OffloadFeature feature) {
