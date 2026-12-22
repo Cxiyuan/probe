@@ -200,6 +200,8 @@ jobs:
 
           echo "== 2/4 root startup creates /xbits/etc and /xbits/data =="
           sudo rm -rf /xbits
+          # 日志重定向由 runner 创建，root 进程写入；无需让 sudo 影响重定向。
+          # shellcheck disable=SC2024
           sudo timeout --signal=TERM 20s ./build/probe-interface --api 127.0.0.1:18787 \
             >"${RUNNER_TEMP}/probe-root.log" 2>&1 &
           app_pid=$!
@@ -250,6 +252,7 @@ jobs:
           sudo rm -rf /xbits
 
           echo "== 3/4 --db-only still generates the default config file =="
+          # shellcheck disable=SC2024
           sudo ./build/probe-interface --db /xbits/data/custom.db --print-config \
             >"${RUNNER_TEMP}/probe-db-only.json"
           test -f /xbits/etc/probe-interface.json
