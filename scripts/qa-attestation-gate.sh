@@ -30,9 +30,10 @@ fi
 
 statuses="$(gh api "repos/$REPO/commits/$SHA/statuses" --paginate 2>/dev/null)" \
     || fail "cannot read commit statuses for $SHA"
-if ! jq -e 'any(.[]; .context == "qa/pass" and .state == "success")' <<<"$statuses" >/dev/null; then
-    fail "no successful qa/pass status for $SHA"
-fi
+# Use the newest qa/pass status, not "any success": a later failure revokes an
+# earlier pass without needing to mutate history.
+latest_state="$(jq -r '[.[] | select(.context == "qa/pass")] | sort_by(.created_at) | last | .state // "missing"' <<<"$statuses")"
+[ "$latest_state" = "success" ] || fail "latest qa/pass status for $SHA is '$latest_state', expected success"
 
 ledger="$(gh api "repos/$REPO/contents/attestations/$SHA.json?ref=$LEDGER_REF" \
     -H 'Accept: application/vnd.github.raw' 2>/dev/null)" \
@@ -57,7 +58,7 @@ now_epoch="$(date -u +%s)"
 [ $((now_epoch - issued_epoch)) -le "$TTL_SECONDS" ] \
     || fail "ledger entry expired: issued_at=$issued_at ttl=${TTL_SECONDS}s"
 
-status_url="$(jq -r '[.[] | select(.context == "qa/pass" and .state == "success")]
+status_url="$(jq -r '[.[] | select(.context == "qa/pass")]
                      | sort_by(.created_at) | last | .target_url // ""' <<<"$statuses")"
 [ "$status_url" = "$evidence_url" ] \
     || fail "qa/pass status target_url does not match ledger evidence_url"
