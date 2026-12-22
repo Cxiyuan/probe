@@ -1175,34 +1175,44 @@ void test_mtu_recovery_rate_limit_and_growth() {
 
 }  // namespace
 
+void run_case(const char* name, void (*function)()) {
+    std::printf("[dispatch] running %s\n", name);
+    std::fflush(stdout);
+    function();
+    std::printf("[dispatch] done %s\n", name);
+    std::fflush(stdout);
+}
+
 int main() {
-    test_ensure_creates_pair_and_configures_local_only();
-    test_carrier_up_becomes_available();
-    test_reused_pair_is_not_touched();
-    test_peer_conflict_detected();
-    test_create_disabled_reports_local_missing();
-    test_peer_name_taken_blocks_creation();
-    test_admin_down_and_carrier_loss();
-    test_create_failure_degrades_only_that_engine();
-    test_send_paths_and_counters();
-    test_link_errors_reach_send_failing();
-    test_unavailable_engines_drop_per_engine();
-    test_all_down_and_queue_limits();
-    test_mtu_recovery_grows_local_only();
-    test_explicit_mtu_disables_recovery();
-    test_invalid_config_rejected();
-    test_veth_status_is_structured();
-    test_single_end_present_is_not_rebuilt();
-    test_unresolvable_peer_down_is_peer_missing();
-    test_peer_up_seen_resets_when_local_disappears();
-    test_socket_reopened_when_ifindex_changes();
-    test_peer_never_receives_mtu_or_up();
-    test_peer_mtu_hint_goes_to_detail_only();
-    test_send_failing_recovers();
-    test_config_retry_after_partial_failure();
-    test_mtu_threshold_precedes_socket_check();
-    test_mtu_recovery_rejudges_state();
-    test_mtu_recovery_rate_limit_and_growth();
+    // 用例卡住时能在 CI 日志里看到最后一条，stdout 不做全缓冲。
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    run_case("test_ensure_creates_pair_and_configures_local_only", &test_ensure_creates_pair_and_configures_local_only);
+    run_case("test_carrier_up_becomes_available", &test_carrier_up_becomes_available);
+    run_case("test_reused_pair_is_not_touched", &test_reused_pair_is_not_touched);
+    run_case("test_peer_conflict_detected", &test_peer_conflict_detected);
+    run_case("test_create_disabled_reports_local_missing", &test_create_disabled_reports_local_missing);
+    run_case("test_peer_name_taken_blocks_creation", &test_peer_name_taken_blocks_creation);
+    run_case("test_admin_down_and_carrier_loss", &test_admin_down_and_carrier_loss);
+    run_case("test_create_failure_degrades_only_that_engine", &test_create_failure_degrades_only_that_engine);
+    run_case("test_send_paths_and_counters", &test_send_paths_and_counters);
+    run_case("test_link_errors_reach_send_failing", &test_link_errors_reach_send_failing);
+    run_case("test_unavailable_engines_drop_per_engine", &test_unavailable_engines_drop_per_engine);
+    run_case("test_all_down_and_queue_limits", &test_all_down_and_queue_limits);
+    run_case("test_mtu_recovery_grows_local_only", &test_mtu_recovery_grows_local_only);
+    run_case("test_explicit_mtu_disables_recovery", &test_explicit_mtu_disables_recovery);
+    run_case("test_invalid_config_rejected", &test_invalid_config_rejected);
+    run_case("test_veth_status_is_structured", &test_veth_status_is_structured);
+    run_case("test_single_end_present_is_not_rebuilt", &test_single_end_present_is_not_rebuilt);
+    run_case("test_unresolvable_peer_down_is_peer_missing", &test_unresolvable_peer_down_is_peer_missing);
+    run_case("test_peer_up_seen_resets_when_local_disappears", &test_peer_up_seen_resets_when_local_disappears);
+    run_case("test_socket_reopened_when_ifindex_changes", &test_socket_reopened_when_ifindex_changes);
+    run_case("test_peer_never_receives_mtu_or_up", &test_peer_never_receives_mtu_or_up);
+    run_case("test_peer_mtu_hint_goes_to_detail_only", &test_peer_mtu_hint_goes_to_detail_only);
+    run_case("test_send_failing_recovers", &test_send_failing_recovers);
+    run_case("test_config_retry_after_partial_failure", &test_config_retry_after_partial_failure);
+    run_case("test_mtu_threshold_precedes_socket_check", &test_mtu_threshold_precedes_socket_check);
+    run_case("test_mtu_recovery_rejudges_state", &test_mtu_recovery_rejudges_state);
+    run_case("test_mtu_recovery_rate_limit_and_growth", &test_mtu_recovery_rate_limit_and_growth);
 
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);
