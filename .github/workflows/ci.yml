@@ -69,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           # IFNAMSIZ=16（含 NUL），名字必须 <= 15 字符；使用本次 run 唯一短前缀，
-          # 禁止使用固定产品名 ndpi-out/suricata-put/zeek-out 及对端名。
+          # 禁止使用固定产品名 ndpi-out/suricata-out/zeek-out 及对端名。
           suffix="${GITHUB_RUN_ID: -6}"
           local_if="ci${suffix}o"
           peer_if="ci${suffix}i"

@@ -332,7 +332,7 @@ void test_ensure_creates_pair_and_configures_local_only() {
 
     CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(3));
     CHECK_EQ(harness.network.create_calls[0], std::string("ndpi-out|ndpi-in"));
-    CHECK_EQ(harness.network.create_calls[1], std::string("suricata-put|suricata-in"));
+    CHECK_EQ(harness.network.create_calls[1], std::string("suricata-out|suricata-in"));
     CHECK_EQ(harness.network.create_calls[2], std::string("zeek-out|zeek-in"));
     // 需求基线 §8 / item 58：创建成对，管理只到本端（每路 1 次 set_mtu、1 次 set_up）。
     CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(3));
@@ -492,7 +492,7 @@ void test_send_paths_and_counters() {
     }
     CHECK_TRUE(dispatch->start().ok());
     harness.network.set_carrier("ndpi-out", true);
-    harness.network.set_carrier("suricata-put", true);
+    harness.network.set_carrier("suricata-out", true);
     harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
 
