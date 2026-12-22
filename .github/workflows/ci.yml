@@ -187,7 +187,55 @@ jobs:
             sudo umount /xbits/data 2>/dev/null || true
             sudo rm -rf /xbits
           }
-          trap cleanup EXIT
+          dump_diagnostics() {
+            local rc="$1"
+            echo "::group::runtime-verification diagnostics (exit ${rc})"
+            echo "--- git / host ---"
+            git rev-parse HEAD || true
+            git log -1 --oneline || true
+            uname -a || true
+            ip -br link 2>&1 || true
+            echo "--- app logs ---"
+            for log in "${RUNNER_TEMP}"/probe-*.log; do
+              [ -e "${log}" ] || continue
+              echo "--- ${log} ---"
+              cat "${log}" || true
+            done
+            echo "--- /xbits permissions and contents ---"
+            sudo stat -c '%a %U:%G %s %n' /xbits /xbits/etc /xbits/data 2>&1 || true
+            sudo find /xbits -maxdepth 2 -printf '%M %u:%g %s %p\n' 2>&1 || true
+            sudo ls -la /xbits /xbits/etc /xbits/data 2>&1 || true
+            if sudo test -f /xbits/etc/probe-interface.json; then
+              echo "--- /xbits/etc/probe-interface.json ---"
+              sudo cat /xbits/etc/probe-interface.json 2>&1 || true
+              sudo cp /xbits/etc/probe-interface.json \
+                "${RUNNER_TEMP}/runtime-diagnostic-actual.json" 2>/dev/null || true
+              if [ -n "${expected_defaults:-}" ] &&
+                jq empty "${RUNNER_TEMP}/runtime-diagnostic-actual.json" 2>/dev/null; then
+                jq -S . "${RUNNER_TEMP}/runtime-diagnostic-actual.json" \
+                  >"${RUNNER_TEMP}/runtime-diagnostic-actual.sorted.json"
+                jq -n --argjson expected "${expected_defaults}" '$expected' | jq -S . \
+                  >"${RUNNER_TEMP}/runtime-diagnostic-expected.sorted.json"
+                diff -u "${RUNNER_TEMP}/runtime-diagnostic-expected.sorted.json" \
+                  "${RUNNER_TEMP}/runtime-diagnostic-actual.sorted.json" || true
+                jq -n --argjson expected "${expected_defaults}" \
+                  --slurpfile actual "${RUNNER_TEMP}/runtime-diagnostic-actual.json" \
+                  '{missing_from_actual: ($expected - $actual[0]), extra_in_actual: ($actual[0] - $expected)}' \
+                  || true
+              fi
+            fi
+            echo "::endgroup::"
+          }
+          on_exit() {
+            local rc=$?
+            trap - EXIT
+            if [ "${rc}" -ne 0 ]; then
+              dump_diagnostics "${rc}" || true
+            fi
+            cleanup || true
+            exit "${rc}"
+          }
+          trap on_exit EXIT
 
           expect_startup_failure() {
             local label="$1"
