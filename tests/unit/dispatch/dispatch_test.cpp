@@ -1374,9 +1374,11 @@ void test_mtu_window_detects_interleaved_loss() {
     CHECK_TRUE(status.detail.find("EMSGSIZE") != std::string::npos);
     CHECK_TRUE(status.detail.find("%") != std::string::npos);
     CHECK_TRUE(status.detail.find("in last") != std::string::npos);
-    // 需求补充：detail 必须能指向 GRO/LRO 这个实机确认的诱因，且只提示不代管。
-    CHECK_TRUE(status.detail.find("GRO") != std::string::npos);
-    CHECK_TRUE(status.detail.find("ethtool -K") != std::string::npos);
+    // 需求补充（含 owner 对 item 262 的裁定）：detail 要指向 offload 诱因，但表述必须是
+    // "程序已自行关闭 offload，仍有 EMSGSIZE 就是别的原因"，不能引导运维手工 ethtool。
+    CHECK_TRUE(status.detail.find("disables GRO/LRO") != std::string::npos);
+    CHECK_TRUE(status.detail.find("peer veth MTU") != std::string::npos);
+    CHECK_TRUE(status.detail.find("ethtool") == std::string::npos);
     dispatch->stop();
 }
 
