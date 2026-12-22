@@ -4,11 +4,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <string>
 #include <system_error>
 #include <vector>
+
+#include <unistd.h>
 
 #include <nlohmann/json.hpp>
 
@@ -18,6 +21,54 @@ namespace probe {
 namespace {
 
 using nlohmann::json;
+
+bool ensure_directory(const std::filesystem::path& directory, std::string& error) {
+    if (directory.empty()) {
+        return true;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(directory, ec)) {
+        if (!std::filesystem::create_directories(directory, ec) || ec) {
+            error = "cannot create directory " + directory.string() + ": " + ec.message();
+            return false;
+        }
+        std::filesystem::permissions(
+            directory,
+            std::filesystem::perms::owner_all | std::filesystem::perms::group_read |
+                std::filesystem::perms::group_exec | std::filesystem::perms::others_read |
+                std::filesystem::perms::others_exec,
+            std::filesystem::perm_options::replace, ec);
+        if (ec) {
+            error = "cannot set permissions on " + directory.string() + ": " + ec.message();
+            return false;
+        }
+    }
+    if (!std::filesystem::is_directory(directory, ec)) {
+        error = "path is not a directory: " + directory.string();
+        return false;
+    }
+    if (::access(directory.c_str(), W_OK | X_OK) != 0) {
+        error = "directory is not writable: " + directory.string();
+        return false;
+    }
+    return true;
+}
+
+bool write_text_file(const std::filesystem::path& path, const std::string& content,
+                     std::string& error) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        error = "cannot write file: " + path.string();
+        return false;
+    }
+    output.write(content.data(), static_cast<std::streamsize>(content.size()));
+    output.close();
+    if (!output) {
+        error = "failed writing file: " + path.string();
+        return false;
+    }
+    return true;
+}
 
 bool parse_u64(const std::string& text, std::uint64_t& out) {
     if (text.empty()) {
@@ -427,6 +478,13 @@ bool validate_config(const AppConfig& config, std::string& error) {
 
 }  // namespace
 
+std::string root_privilege_error(std::uint64_t euid) {
+    if (euid == 0) {
+        return {};
+    }
+    return "probe-interface must run as root (euid=0); current euid=" + std::to_string(euid);
+}
+
 bool parse_cli(int argc, char** argv, CliOptions& options, std::string& error) {
     for (int i = 1; i < argc; ++i) {
         std::string option = argv[i];
@@ -534,10 +592,26 @@ bool parse_cli(int argc, char** argv, CliOptions& options, std::string& error) {
 bool load_config(const CliOptions& options, AppConfig& config, std::string& error) {
     config = AppConfig{};
 
-    if (!options.config_path.empty()) {
-        std::ifstream input(options.config_path);
+    const bool explicit_config = !options.config_path.empty();
+    const std::string config_path_text =
+        explicit_config ? options.config_path : std::string(kDefaultConfigPath);
+    const std::filesystem::path config_path(config_path_text);
+
+    if (!ensure_directory(config_path.parent_path(), error)) {
+        return false;
+    }
+
+    std::error_code ec;
+    const bool config_exists = std::filesystem::exists(config_path, ec);
+    if (ec) {
+        error = "cannot stat config file " + config_path_text + ": " + ec.message();
+        return false;
+    }
+
+    if (config_exists) {
+        std::ifstream input(config_path);
         if (!input) {
-            error = "cannot open config file: " + options.config_path;
+            error = "cannot open config file: " + config_path_text;
             return false;
         }
         json root;
@@ -550,6 +624,23 @@ bool load_config(const CliOptions& options, AppConfig& config, std::string& erro
         if (!apply_json(root, config, error)) {
             return false;
         }
+    } else if (explicit_config) {
+        error = "config file not found: " + config_path_text;
+        return false;
+    } else {
+        // 默认配置不存在：生成一份完整默认 JSON（内容 = 内置默认值），不覆盖已存在文件。
+        std::string generated;
+        if (!config_to_json(config, generated, error)) {
+            return false;
+        }
+        if (!write_text_file(config_path, generated, error)) {
+            return false;
+        }
+        std::filesystem::permissions(
+            config_path,
+            std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+                std::filesystem::perms::group_read | std::filesystem::perms::others_read,
+            std::filesystem::perm_options::replace, ec);  // 权限失败不阻塞启动
     }
 
     if (!options.iface.empty()) {
@@ -576,6 +667,12 @@ bool load_config(const CliOptions& options, AppConfig& config, std::string& erro
         config.log_level = level;
     }
 
+    if (!config.store.path.empty()) {
+        if (!ensure_directory(std::filesystem::path(config.store.path).parent_path(), error)) {
+            return false;
+        }
+    }
+
     return validate_config(config, error);
 }
 
@@ -584,15 +681,17 @@ std::string usage_text() {
         "Usage: probe-interface [options]\n"
         "\n"
         "Options:\n"
-        "  --config <path>        JSON config file (optional)\n"
-        "  --iface <name|any>     Capture interface; 'any' = all interfaces (required unless set in config)\n"
-        "  --db <path>            SQLite path (default: data/filters.db)\n"
+        "  --config <path>        JSON config file (default: /xbits/etc/probe-interface.json)\n"
+        "  --iface <name|any>     Capture interface (default: any = all interfaces)\n"
+        "  --db <path>            SQLite path (default: /xbits/data/filters.db)\n"
         "  --api <host:port>      API endpoint (default: 127.0.0.1:8787; host must be 127.0.0.1)\n"
         "  --sysfs-root <path>    sysfs root used by interface probes (default: /sys)\n"
         "  --log-level <level>    trace|debug|info|warn|error (default: info)\n"
         "  --print-config         Print effective configuration as JSON and exit\n"
         "  --version              Print version and exit\n"
-        "  -h, --help             Show this help and exit\n";
+        "  -h, --help             Show this help and exit\n"
+        "\n"
+        "Must run as root (euid=0); /xbits/etc and /xbits/data are created as needed.\n";
 }
 
 bool config_to_json(const AppConfig& config, std::string& out, std::string& error) {

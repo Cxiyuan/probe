@@ -303,12 +303,19 @@ void test_config_file() {
   "log": {"level": "debug"}
 })json");
 
+    std::error_code ec;
+    const auto data_dir = std::filesystem::current_path() / "probe-framework-test-data";
+    std::filesystem::remove_all(data_dir, ec);
+
     probe::CliOptions options;
     options.config_path = path.string();
+    options.db_path = (data_dir / "filters.db").string();
     probe::AppConfig config;
     std::string error;
     CHECK(probe::load_config(options, config, error));
     CHECK(config.capture.interface_name == "any");
+    CHECK(config.store.path == options.db_path);
+    CHECK(std::filesystem::is_directory(data_dir));
     CHECK(config.dispatch.endpoints[probe::engine_index(probe::Engine::kZeek)].veth == "vzek0");
     CHECK(config.dispatch.endpoints[probe::engine_index(probe::Engine::kDpi)].veth == "ndpi-out");
     CHECK(config.dispatch.health_interval_ms == 250);
@@ -319,11 +326,13 @@ void test_config_file() {
     CHECK(config.log_level == probe::LogLevel::kDebug);
 
     std::filesystem::remove(path);
+    std::filesystem::remove_all(data_dir, ec);
 
-    const auto missing_iface = write_temp_config("probe-framework-test-missing.json",
-                                                 R"json({"capture": {}})json");
+    const auto missing_iface = write_temp_config(
+        "probe-framework-test-missing.json", R"json({"capture": {"interface": ""}})json");
     probe::CliOptions without_iface;
     without_iface.config_path = missing_iface.string();
+    without_iface.db_path = (data_dir / "filters.db").string();
     probe::AppConfig invalid;
     error.clear();
     CHECK(!probe::load_config(without_iface, invalid, error));
@@ -335,9 +344,40 @@ void test_config_file() {
         R"json({"capture": {"interface": "any", "bogus": 1}})json");
     probe::CliOptions with_bad_key;
     with_bad_key.config_path = bad_key.string();
+    with_bad_key.db_path = (data_dir / "filters.db").string();
     error.clear();
     CHECK(!probe::load_config(with_bad_key, invalid, error));
     std::filesystem::remove(bad_key);
+
+    const auto missing_dir = std::filesystem::current_path() / "probe-framework-missing-config";
+    const auto missing_config_path = missing_dir / "probe-interface.json";
+    std::filesystem::remove_all(missing_dir, ec);
+    probe::CliOptions missing_config;
+    missing_config.config_path = missing_config_path.string();
+    missing_config.db_path = (data_dir / "filters.db").string();
+    error.clear();
+    CHECK(!probe::load_config(missing_config, invalid, error));
+    CHECK(std::filesystem::is_directory(missing_dir));  // 显式路径的父目录按需创建
+    std::filesystem::remove_all(missing_dir, ec);
+    std::filesystem::remove_all(data_dir, ec);
+}
+
+void test_default_paths_and_root() {
+    CHECK(std::string(probe::kDefaultConfigPath) == "/xbits/etc/probe-interface.json");
+    CHECK(std::string(probe::kDefaultDbPath) == "/xbits/data/filters.db");
+    CHECK(probe::root_privilege_error(0).empty());
+    CHECK(!probe::root_privilege_error(1000).empty());
+
+    probe::AppConfig defaults;
+    CHECK(defaults.capture.interface_name == "any");
+    CHECK(defaults.store.path == "/xbits/data/filters.db");
+
+    std::string output;
+    std::string error;
+    CHECK(probe::config_to_json(defaults, output, error));
+    const auto parsed = nlohmann::json::parse(output);
+    CHECK(parsed.at("capture").at("interface") == "any");
+    CHECK(parsed.at("store").at("path") == "/xbits/data/filters.db");
 }
 
 void test_config_json_output() {
@@ -557,6 +597,7 @@ int main() {
     test_log_levels();
     test_cli();
     test_config_file();
+    test_default_paths_and_root();
     test_config_json_output();
     test_network_system_sysfs();
     test_veth_mtu_resolution();

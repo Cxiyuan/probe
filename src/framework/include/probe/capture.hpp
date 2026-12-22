@@ -14,8 +14,8 @@
 namespace probe {
 
 struct CaptureConfig {
-    // 必填。"any" 表示所有接口；否则为具体网卡名，如 "eth0"。
-    std::string interface_name;
+    // "any" 表示所有接口；否则为具体网卡名，如 "eth0"。默认抓所有接口。
+    std::string interface_name = "any";
     // 这些接口上的帧一律不交付，用于避免把注入 veth 的帧再次捕获形成回环。
     // 由框架根据 dispatch 三路端点自动填充；接口名必须在 open 时解析。
     std::vector<std::string> exclude_interfaces;
@@ -35,7 +35,9 @@ public:
     virtual ~ICapture() = default;
 
     // 打开 AF_PACKET socket（必须经 INetworkSystem::open_packet_socket，不得直接系统调用）。
-    // 失败时返回错误（无权限、接口不存在等）。
+    // 具体接口在 bind 之前读取管理态：admin_up=false 时调用 INetworkSystem::set_up 置 up；
+    // 已 up 不写设备；interface_name=="any" 跳过该步。set_up 失败则 open 失败，错误文本
+    // 带接口名与结构化原因。其余失败（无权限、接口不存在等）同样返回错误。
     virtual OpResult open() = 0;
 
     // 阻塞收包，直到 stop() 被调用。每收到一帧同步调用 sink。
