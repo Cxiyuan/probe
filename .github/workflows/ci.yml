@@ -282,7 +282,7 @@ jobs:
               "create_veth": true,
               "engines": {
                 "dpi": {"peer": "ndpi-in", "veth": "ndpi-out"},
-                "suricata": {"peer": "suricata-in", "veth": "suricata-put"},
+                "suricata": {"peer": "suricata-in", "veth": "suricata-out"},
                 "zeek": {"peer": "zeek-in", "veth": "zeek-out"}
               },
               "health_interval_ms": 1000,
