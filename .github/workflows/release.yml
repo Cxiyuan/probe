@@ -1,0 +1,44 @@
+name: release
+
+# 仅 tag 触发：v* 标签在 amd64 runner 上构建、跑 ctest，并发布 Release asset。
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: build-and-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPROBE_WERROR=ON
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Package binary and checksum
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp build/probe-interface dist/probe-interface
+          (cd dist && sha256sum probe-interface > probe-interface.sha256)
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/probe-interface \
+            dist/probe-interface.sha256 \
+            --title "统一抓包入口 ${GITHUB_REF_NAME}" \
+            --notes-file src/framework/release-notes-v1.md
