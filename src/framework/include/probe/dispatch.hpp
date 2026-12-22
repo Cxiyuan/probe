@@ -1,6 +1,6 @@
 #pragma once
 
-// 三路 veth 分发模块契约（contract-v1.2.1）。
+// 三路 veth 分发模块契约（contract-v1.3.0）。
 // 建链职责、MTU 与状态机见 docs/interfaces/02-module-contracts.md 第 4 节与需求基线 §8/§9。
 
 #include <array>

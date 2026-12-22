@@ -1,17 +1,21 @@
 #include "probe/network.hpp"
 
 #include <arpa/inet.h>
+#include <linux/ethtool.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
+#include <linux/sockios.h>
 #include <net/if.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -391,6 +395,131 @@ private:
     sockaddr_ll address_{};
 };
 
+class ScopedFd {
+public:
+    explicit ScopedFd(int fd) : fd_(fd) {}
+    ~ScopedFd() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+
+    int get() const noexcept { return fd_; }
+
+private:
+    int fd_;
+};
+
+bool ethtool_value_ioctl(int fd, const std::string& ifname, std::uint32_t command,
+                         std::uint32_t input, std::uint32_t& output, int& error_code) {
+    error_code = 0;
+    if (!valid_ifname(ifname) || ifname == "any" || ifname.size() >= IFNAMSIZ) {
+        error_code = EINVAL;
+        return false;
+    }
+    ifreq request{};
+    std::strncpy(request.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
+    ethtool_value value{};
+    value.cmd = command;
+    value.data = input;
+    request.ifr_data = reinterpret_cast<char*>(&value);
+    if (::ioctl(fd, SIOCETHTOOL, &request) < 0) {
+        error_code = errno;
+        return false;
+    }
+    output = value.data;
+    return true;
+}
+
+bool ethtool_unsupported(int error_code) {
+    return error_code == EOPNOTSUPP || error_code == ENOTSUP;
+}
+
+std::uint32_t offload_get_command(OffloadFeature feature) {
+    switch (feature) {
+        case OffloadFeature::kGro:
+            return ETHTOOL_GGRO;
+        case OffloadFeature::kLro:
+            return ETHTOOL_GFLAGS;
+        case OffloadFeature::kTso:
+            return ETHTOOL_GTSO;
+        case OffloadFeature::kGso:
+            return ETHTOOL_GGSO;
+    }
+    return 0;
+}
+
+std::uint32_t offload_set_command(OffloadFeature feature) {
+    switch (feature) {
+        case OffloadFeature::kGro:
+            return ETHTOOL_SGRO;
+        case OffloadFeature::kLro:
+            return ETHTOOL_SFLAGS;
+        case OffloadFeature::kTso:
+            return ETHTOOL_STSO;
+        case OffloadFeature::kGso:
+            return ETHTOOL_SGSO;
+    }
+    return 0;
+}
+
+bool read_offload_feature(int fd, const std::string& ifname, OffloadFeature feature,
+                          bool& enabled, int& error_code) {
+    enabled = false;
+    const std::uint32_t command = offload_get_command(feature);
+    if (command == 0) {
+        error_code = EINVAL;
+        return false;
+    }
+    std::uint32_t value = 0;
+    if (!ethtool_value_ioctl(fd, ifname, command, 0, value, error_code)) {
+        return false;
+    }
+    enabled = feature == OffloadFeature::kLro ? (value & ETH_FLAG_LRO) != 0 : value != 0;
+    return true;
+}
+
+std::string offload_error_message(const std::string& ifname, const char* action,
+                                  OffloadFeature feature, int error_code) {
+    return std::string("offload ") + action + ": ifname=" + ifname + " feature=" +
+           offload_feature_name(feature) + " ioctl failed: " + std::strerror(error_code) +
+           " (errno=" + std::to_string(error_code) + ")";
+}
+
+OpStatus offload_error_status(int error_code) {
+    return error_code == ENODEV ? OpStatus::kNotFound : OpStatus::kInternal;
+}
+
+void store_offload_state(OffloadState& state, OffloadFeature feature, bool enabled) {
+    switch (feature) {
+        case OffloadFeature::kGro:
+            state.gro = enabled;
+            break;
+        case OffloadFeature::kLro:
+            state.lro = enabled;
+            break;
+        case OffloadFeature::kTso:
+            state.tso = enabled;
+            break;
+        case OffloadFeature::kGso:
+            state.gso = enabled;
+            break;
+    }
+}
+
+bool valid_offload_feature(OffloadFeature feature) {
+    switch (feature) {
+        case OffloadFeature::kGro:
+        case OffloadFeature::kLro:
+        case OffloadFeature::kTso:
+        case OffloadFeature::kGso:
+            return true;
+    }
+    return false;
+}
+
 class NetworkSystem final : public INetworkSystem {
 public:
     NetworkSystem(std::string sysfs_root, ILogger& logger)
@@ -511,6 +640,113 @@ public:
         return classify_ip_result(
             run_command({"ip", "link", "set", "dev", ifname, "up"}, kIpCommandTimeoutMs),
             "set interface up");
+    }
+
+    OpResult query_offload(const std::string& ifname, OffloadState& out) override {
+        if (!valid_ifname(ifname) || ifname == "any" || ifname.size() >= IFNAMSIZ) {
+            return OpResult::failure(OpStatus::kInvalidArgument,
+                                     "offload query: ifname must name a concrete interface");
+        }
+        ScopedFd socket_fd(::socket(AF_INET, SOCK_DGRAM, 0));
+        if (socket_fd.get() < 0) {
+            return OpResult::failure(
+                OpStatus::kInternal,
+                std::string("offload query: socket(AF_INET/SOCK_DGRAM) failed: ") +
+                    std::strerror(errno));
+        }
+        OffloadState state;
+        const std::array<OffloadFeature, 4> features = {
+            OffloadFeature::kGro, OffloadFeature::kLro, OffloadFeature::kTso,
+            OffloadFeature::kGso};
+        for (const auto feature : features) {
+            bool enabled = false;
+            int error_code = 0;
+            if (!read_offload_feature(socket_fd.get(), ifname, feature, enabled, error_code)) {
+                if (!ethtool_unsupported(error_code)) {
+                    return OpResult::failure(
+                        offload_error_status(error_code),
+                        offload_error_message(ifname, "query", feature, error_code));
+                }
+                enabled = false;
+            }
+            store_offload_state(state, feature, enabled);
+        }
+        out = state;
+        return OpResult::success();
+    }
+
+    OpResult disable_offload(const std::string& ifname, OffloadFeature feature) override {
+        if (!valid_ifname(ifname) || ifname == "any" || ifname.size() >= IFNAMSIZ) {
+            return OpResult::failure(OpStatus::kInvalidArgument,
+                                     "offload disable: ifname must name a concrete interface");
+        }
+        if (!valid_offload_feature(feature)) {
+            return OpResult::failure(OpStatus::kInvalidArgument,
+                                     "offload disable: unknown offload feature");
+        }
+        ScopedFd socket_fd(::socket(AF_INET, SOCK_DGRAM, 0));
+        if (socket_fd.get() < 0) {
+            return OpResult::failure(
+                OpStatus::kInternal,
+                std::string("offload disable: socket(AF_INET/SOCK_DGRAM) failed: ") +
+                    std::strerror(errno));
+        }
+
+        bool enabled = false;
+        int error_code = 0;
+        if (!read_offload_feature(socket_fd.get(), ifname, feature, enabled, error_code)) {
+            if (ethtool_unsupported(error_code)) {
+                return OpResult::success();
+            }
+            return OpResult::failure(offload_error_status(error_code),
+                                     offload_error_message(ifname, "disable", feature,
+                                                           error_code));
+        }
+        if (!enabled) {
+            return OpResult::success();
+        }
+
+        if (feature == OffloadFeature::kLro) {
+            std::uint32_t flags = 0;
+            if (!ethtool_value_ioctl(socket_fd.get(), ifname, ETHTOOL_GFLAGS, 0, flags,
+                                     error_code)) {
+                return OpResult::failure(
+                    offload_error_status(error_code),
+                    offload_error_message(ifname, "disable", feature, error_code));
+            }
+            flags &= ~static_cast<std::uint32_t>(ETH_FLAG_LRO);
+            std::uint32_t ignored = 0;
+            if (!ethtool_value_ioctl(socket_fd.get(), ifname, ETHTOOL_SFLAGS, flags, ignored,
+                                     error_code)) {
+                return OpResult::failure(
+                    offload_error_status(error_code),
+                    offload_error_message(ifname, "disable", feature, error_code));
+            }
+        } else {
+            std::uint32_t ignored = 0;
+            if (!ethtool_value_ioctl(socket_fd.get(), ifname, offload_set_command(feature), 0,
+                                     ignored, error_code)) {
+                return OpResult::failure(
+                    offload_error_status(error_code),
+                    offload_error_message(ifname, "disable", feature, error_code));
+            }
+        }
+
+        if (!read_offload_feature(socket_fd.get(), ifname, feature, enabled, error_code)) {
+            if (ethtool_unsupported(error_code)) {
+                return OpResult::success();
+            }
+            return OpResult::failure(offload_error_status(error_code),
+                                     offload_error_message(ifname, "re-read", feature,
+                                                           error_code));
+        }
+        if (enabled) {
+            return OpResult::failure(
+                OpStatus::kInternal,
+                std::string("offload disable: ifname=") + ifname + " feature=" +
+                    offload_feature_name(feature) + " is still enabled after set");
+        }
+        return OpResult::success();
     }
 
 private:
