@@ -77,7 +77,15 @@ jobs:
             --arg evidence_url "$EVIDENCE_URL" \
             --arg issued_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg qa_run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-            '{head_sha:$head_sha, batch:$batch, conclusion:"pass", evidence_sha256:$evidence_sha256, evidence_url:$evidence_url, issued_at:$issued_at, qa_run_url:$qa_run_url}' \
+            '{
+              head_sha: $head_sha,
+              batch: $batch,
+              conclusion: "pass",
+              evidence_sha256: $evidence_sha256,
+              evidence_url: $evidence_url,
+              issued_at: $issued_at,
+              qa_run_url: $qa_run_url
+            }' \
             >"$tmp"
           content="$(base64 -w0 "$tmp")"
           path="attestations/$HEAD_SHA.json"
