@@ -42,6 +42,12 @@ constexpr std::uint32_t kMtuWindowPermille = 10;   // 10‰ = 1%
 constexpr std::uint32_t kMtuBurstErrors = 100;
 constexpr std::size_t kMtuBurstBuckets = 10;       // 10 个 1 秒桶 = 10 秒
 
+// 实机（172.16.196.44）确认的首要诱因：抓包口 GRO 聚合出大帧后转投小 MTU veth。
+// 只做提示，程序不代管 offload 开关（与"对端 veth 只检测不代管"同一原则）。
+constexpr const char* kMtuMismatchHint =
+    "capture iface may have GRO/LRO enabled (check: ethtool -K <iface> gro off lro off); "
+    "also verify veth MTU";
+
 std::int64_t steady_millis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -371,7 +377,9 @@ private:
         if (slot.consecutive_mtu_errors.load() >= threshold) {
             // 快速路径：连续失败达到阈值。
             state = EngineState::kMtuMismatch;
-            detail = "consecutive EMSGSIZE reached threshold; veth MTU is too small";
+            detail = "consecutive EMSGSIZE reached threshold; " + mtu_window_detail(mtu_facts) +
+                     " (" + std::to_string(slot.consecutive_mtu_errors.load()) +
+                     " consecutive)";
             if (recover_mtu(slot)) {
                 return true;  // 调用方重读链路并从第 1 步重判（A50）
             }
@@ -542,7 +550,8 @@ private:
                            std::to_string(facts.samples) + " sends (" +
                            std::to_string(facts.errors) + "/" +
                            std::to_string(facts.samples) + "), " +
-                           std::to_string(facts.burst) + " in last 10s; veth MTU is too small";
+                           std::to_string(facts.burst) + " in last 10s; " +
+                           kMtuMismatchHint;
         return text;
     }
 

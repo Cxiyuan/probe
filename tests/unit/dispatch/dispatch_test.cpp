@@ -1374,6 +1374,9 @@ void test_mtu_window_detects_interleaved_loss() {
     CHECK_TRUE(status.detail.find("EMSGSIZE") != std::string::npos);
     CHECK_TRUE(status.detail.find("%") != std::string::npos);
     CHECK_TRUE(status.detail.find("in last") != std::string::npos);
+    // 需求补充：detail 必须能指向 GRO/LRO 这个实机确认的诱因，且只提示不代管。
+    CHECK_TRUE(status.detail.find("GRO") != std::string::npos);
+    CHECK_TRUE(status.detail.find("ethtool -K") != std::string::npos);
     dispatch->stop();
 }
 
