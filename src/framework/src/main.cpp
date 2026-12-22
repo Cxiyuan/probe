@@ -11,10 +11,7 @@
 #include "app.hpp"
 #include "probe/config.hpp"
 #include "probe/types.hpp"
-
-#ifndef PROBE_VERSION
-#define PROBE_VERSION "0.0.0-dev"
-#endif
+#include "probe/version.hpp"
 
 int main(int argc, char** argv) {
     probe::CliOptions cli;
