@@ -14,12 +14,12 @@ on:
         description: 'QA batch id'
         required: true
         type: string
-      evidence_sha256:
-        description: 'Evidence bundle sha256 (64 hex)'
+      evidence_run_id:
+        description: 'Actions run id whose artifact is the evidence'
         required: true
         type: string
-      evidence_url:
-        description: 'Evidence URL (this repo Actions run)'
+      evidence_artifact_name:
+        description: 'Artifact name inside that run'
         required: true
         type: string
 
@@ -41,15 +41,16 @@ jobs:
         env:
           HEAD_SHA: ${{ inputs.head_sha }}
           BATCH: ${{ inputs.batch }}
-          EVIDENCE_SHA256: ${{ inputs.evidence_sha256 }}
-          EVIDENCE_URL: ${{ inputs.evidence_url }}
+          EVIDENCE_RUN_ID: ${{ inputs.evidence_run_id }}
+          EVIDENCE_ARTIFACT: ${{ inputs.evidence_artifact_name }}
         run: |
           set -euo pipefail
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::head_sha must be 40 hex"; exit 1; }
-          [[ "$EVIDENCE_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::evidence_sha256 must be 64 hex"; exit 1; }
+          [[ "$EVIDENCE_RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::evidence_run_id must be numeric"; exit 1; }
+          [[ "$EVIDENCE_ARTIFACT" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::evidence_artifact_name has invalid characters"; exit 1; }
           [[ "$BATCH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::batch has invalid characters"; exit 1; }
-          [[ "$EVIDENCE_URL" =~ ^https://github\.com/Cxiyuan/probe-interface/actions/runs/[0-9]+$ ]] \
-            || { echo "::error::evidence_url is not an allowed Actions run URL"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$EVIDENCE_RUN_ID" >/dev/null \
+            || { echo "::error::evidence_run_id not found"; exit 1; }
           git fetch --no-tags origin main
           git cat-file -e "$HEAD_SHA^{commit}"
           git merge-base --is-ancestor "$HEAD_SHA" origin/main \
@@ -59,11 +60,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ inputs.head_sha }}
           BATCH: ${{ inputs.batch }}
-          EVIDENCE_SHA256: ${{ inputs.evidence_sha256 }}
-          EVIDENCE_URL: ${{ inputs.evidence_url }}
+          EVIDENCE_RUN_ID: ${{ inputs.evidence_run_id }}
+          EVIDENCE_ARTIFACT: ${{ inputs.evidence_artifact_name }}
         run: |
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
+          evidence_url="https://github.com/$repo/actions/runs/$EVIDENCE_RUN_ID"
+          artifacts_json="$(gh api "repos/$repo/actions/runs/$EVIDENCE_RUN_ID/artifacts?per_page=100" --paginate)"
+          artifact_id="$(jq -r --arg n "$EVIDENCE_ARTIFACT" '.artifacts[] | select(.name == $n) | .id' <<<"$artifacts_json" | head -n1)"
+          [ -n "$artifact_id" ] && [ "$artifact_id" != "null" ] \
+            || { echo "::error::artifact '$EVIDENCE_ARTIFACT' not found in run $EVIDENCE_RUN_ID"; exit 1; }
+          evidence_tmp="$(mktemp -d)"
+          gh api "repos/$repo/actions/artifacts/$artifact_id/zip" >"$evidence_tmp/evidence.zip"
+          EVIDENCE_SHA256="$(sha256sum "$evidence_tmp/evidence.zip" | awk '{print $1}')"
+          rm -rf "$evidence_tmp"
           if ! gh api "repos/$repo/git/ref/heads/qa-ledger" >/dev/null 2>&1; then
             main_sha="$(gh api "repos/$repo/git/ref/heads/main" --jq '.object.sha')"
             gh api -X POST "repos/$repo/git/refs" \
@@ -74,7 +84,9 @@ jobs:
             --arg head_sha "$HEAD_SHA" \
             --arg batch "$BATCH" \
             --arg evidence_sha256 "$EVIDENCE_SHA256" \
-            --arg evidence_url "$EVIDENCE_URL" \
+            --arg evidence_run_id "$EVIDENCE_RUN_ID" \
+            --arg evidence_artifact_name "$EVIDENCE_ARTIFACT" \
+            --arg evidence_url "$evidence_url" \
             --arg issued_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg qa_run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             '{
@@ -82,6 +94,8 @@ jobs:
               batch: $batch,
               conclusion: "pass",
               evidence_sha256: $evidence_sha256,
+              evidence_run_id: $evidence_run_id,
+              evidence_artifact_name: $evidence_artifact_name,
               evidence_url: $evidence_url,
               issued_at: $issued_at,
               qa_run_url: $qa_run_url
@@ -103,7 +117,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ inputs.head_sha }}
-          EVIDENCE_URL: ${{ inputs.evidence_url }}
+          EVIDENCE_RUN_ID: ${{ inputs.evidence_run_id }}
         run: |
           set -euo pipefail
           short="${HEAD_SHA:0:12}"
@@ -111,5 +125,5 @@ jobs:
             -f state=success \
             -f context=qa/pass \
             -f description="qa/pass head_sha=$short" \
-            -f target_url="$EVIDENCE_URL" >/dev/null
+            -f target_url="https://github.com/$GITHUB_REPOSITORY/actions/runs/$EVIDENCE_RUN_ID" >/dev/null
           echo "qa/pass status written for $HEAD_SHA"

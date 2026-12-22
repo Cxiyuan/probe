@@ -15,6 +15,18 @@ fail() {
     exit 1
 }
 
+artifact_sha256() {
+    local run_id="$1" name="$2" tmp="$3"
+    gh api "repos/$REPO/actions/runs/$run_id/artifacts?per_page=100" --paginate         >"$tmp.artifacts" 2>/dev/null || fail "cannot list artifacts for run $run_id"
+    local artifact_id
+    artifact_id="$(jq -r --arg n "$name" '.artifacts[] | select(.name == $n) | .id' "$tmp.artifacts" | head -n1)"
+    [ -n "$artifact_id" ] && [ "$artifact_id" != "null" ] \
+        || fail "artifact '$name' not found in run $run_id"
+    gh api "repos/$REPO/actions/artifacts/$artifact_id/zip" >"$tmp.zip" 2>/dev/null \
+        || fail "cannot download artifact '$name' from run $run_id"
+    sha256sum "$tmp.zip" | awk '{print $1}'
+}
+
 [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || fail "GITHUB_SHA is not a full 40-hex commit: '$SHA'"
 
 # A real release must be a tag whose commit is exactly GITHUB_SHA. Probe-only
@@ -45,17 +57,32 @@ jq -e --arg sha "$SHA" '
   (.conclusion == "pass") and
   (.batch | type == "string" and length > 0) and
   (.evidence_sha256 | test("^[0-9a-f]{64}$")) and
-  (.evidence_url | test("^https://github\\.com/Cxiyuan/probe-interface/actions/runs/[0-9]+$"))
+  (.evidence_run_id | type == "string" and test("^[0-9]+$")) and
+  (.evidence_artifact_name | type == "string" and length > 0) and
+  (.evidence_url == ("https://github.com/Cxiyuan/probe-interface/actions/runs/" + .evidence_run_id))
 ' <<<"$ledger" >/dev/null \
     || fail "ledger entry for $SHA failed schema/head_sha/conclusion/evidence checks"
 
 evidence_sha="$(jq -r '.evidence_sha256' <<<"$ledger")"
 evidence_url="$(jq -r '.evidence_url' <<<"$ledger")"
+evidence_run_id="$(jq -r '.evidence_run_id' <<<"$ledger")"
+evidence_artifact="$(jq -r '.evidence_artifact_name' <<<"$ledger")"
+[ "$evidence_run_id" != "null" ] && [[ "$evidence_run_id" =~ ^[0-9]+$ ]] \
+    || fail "ledger evidence_run_id is missing or not numeric"
+[ "$evidence_artifact" != "null" ] && [ -n "$evidence_artifact" ] \
+    || fail "ledger evidence_artifact_name is missing"
+tmp="$(mktemp -d)"
+actual_evidence="$(artifact_sha256 "$evidence_run_id" "$evidence_artifact" "$tmp")"
+rm -rf "$tmp"
+[ "$actual_evidence" = "$evidence_sha" ] \
+    || fail "evidence_sha256 mismatch: ledger=$evidence_sha actual=$actual_evidence"
 issued_at="$(jq -r '.issued_at' <<<"$ledger")"
 issued_epoch="$(date -u -d "$issued_at" +%s 2>/dev/null || true)"
 [ -n "$issued_epoch" ] || fail "ledger issued_at is not a parseable timestamp: '$issued_at'"
 now_epoch="$(date -u +%s)"
-[ $((now_epoch - issued_epoch)) -le "$TTL_SECONDS" ] \
+age=$((now_epoch - issued_epoch))
+[ "$age" -ge 0 ] || fail "ledger issued_at is in the future: issued_at=$issued_at now=$now_epoch"
+[ "$age" -le "$TTL_SECONDS" ] \
     || fail "ledger entry expired: issued_at=$issued_at ttl=${TTL_SECONDS}s"
 
 status_url="$(jq -r '[.[] | select(.context == "qa/pass")]
