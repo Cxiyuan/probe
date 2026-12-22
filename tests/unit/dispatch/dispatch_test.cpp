@@ -166,6 +166,11 @@ public:
             error = "open_packet_socket: Operation not permitted";
             return nullptr;
         }
+        if (on_open_packet_socket) {
+            std::function<void()> hook = std::move(on_open_packet_socket);
+            on_open_packet_socket = nullptr;
+            hook();
+        }
         auto socket = std::make_unique<FakeSocket>();
         sockets.push_back(socket.get());
         return socket;
