@@ -31,6 +31,101 @@ namespace {
 constexpr std::uint16_t kEtherTypeAll = 0x0003;
 constexpr std::chrono::seconds kMtuResampleInterval{5};
 
+// EMSGSIZE 窗口口径（需求基线 §9.2，实机 172.16.196.44 暴露）：
+// 连续计数在"成功与失败交错"时永不触发，所以除快速路径外还要看比例与突发。
+//  - 滑动窗口 1000 次"确定性发送结果"（kOk / kPayloadTooLarge）里 EMSGSIZE 占比 ≥ 1%；
+//  - 或 10 秒内累计 EMSGSIZE ≥ 100 次；
+//  - 至少积累 100 个样本才判定，避免启动瞬间 1 次失败就误报。
+constexpr std::size_t kMtuWindowSize = 1000;
+constexpr std::size_t kMtuWindowMinSamples = 100;
+constexpr std::uint32_t kMtuWindowPermille = 10;   // 10‰ = 1%
+constexpr std::uint32_t kMtuBurstErrors = 100;
+constexpr std::size_t kMtuBurstBuckets = 10;       // 10 个 1 秒桶 = 10 秒
+
+std::int64_t steady_millis() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+struct MtuWindow {
+    std::array<std::uint8_t, kMtuWindowSize> samples{};
+    std::size_t head = 0;
+    std::size_t filled = 0;
+    std::uint32_t errors = 0;
+    std::array<std::uint32_t, kMtuBurstBuckets> buckets{};
+    std::size_t bucket_head = 0;
+    std::int64_t bucket_stamp = 0;
+    bool bucket_started = false;
+    bool ratio_alert = false;
+    bool burst_alert = false;
+
+    void record(bool is_error, std::int64_t now_ms) noexcept {
+        if (filled == kMtuWindowSize) {
+            errors -= samples[head];
+        } else {
+            ++filled;
+        }
+        const std::uint8_t value = is_error ? 1u : 0u;
+        samples[head] = value;
+        errors += value;
+        head = (head + 1) % kMtuWindowSize;
+
+        if (!bucket_started) {
+            bucket_started = true;
+            bucket_stamp = now_ms;
+            buckets.fill(0);
+        }
+        const std::int64_t elapsed_seconds = (now_ms - bucket_stamp) / 1000;
+        if (elapsed_seconds > 0) {
+            const std::size_t steps = static_cast<std::size_t>(
+                elapsed_seconds < static_cast<std::int64_t>(kMtuBurstBuckets)
+                    ? elapsed_seconds
+                    : static_cast<std::int64_t>(kMtuBurstBuckets));
+            for (std::size_t index = 0; index < steps; ++index) {
+                bucket_head = (bucket_head + 1) % kMtuBurstBuckets;
+                buckets[bucket_head] = 0;
+            }
+            bucket_stamp += static_cast<std::int64_t>(steps) * 1000;
+            if (elapsed_seconds >= static_cast<std::int64_t>(kMtuBurstBuckets)) {
+                bucket_stamp = now_ms;
+            }
+        }
+        if (is_error) {
+            ++buckets[bucket_head];
+        }
+
+        ratio_alert = filled >= kMtuWindowMinSamples &&
+                      errors * 1000u >= filled * kMtuWindowPermille;
+        std::uint32_t burst_total = 0;
+        for (const std::uint32_t count : buckets) {
+            burst_total += count;
+        }
+        burst_alert = burst_total >= kMtuBurstErrors;
+    }
+
+    void reset() noexcept {
+        samples.fill(0);
+        head = 0;
+        filled = 0;
+        errors = 0;
+        buckets.fill(0);
+        bucket_head = 0;
+        bucket_stamp = 0;
+        bucket_started = false;
+        ratio_alert = false;
+        burst_alert = false;
+    }
+};
+
+// 供 detail 文案使用的只读快照。
+struct MtuWindowFacts {
+    std::size_t samples = 0;
+    std::size_t errors = 0;
+    std::uint32_t burst = 0;
+    bool alert = false;
+};
+
 std::int64_t epoch_millis() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -58,6 +153,10 @@ struct EngineSlot {
     std::unique_ptr<IPacketSocket> socket;
     std::uint32_t bound_ifindex = 0;
     std::string socket_error;
+
+    // EMSGSIZE 窗口（worker 线程写，health 线程读；由 mtu_window_mutex 保护）。
+    mutable std::mutex mtu_window_mutex;
+    MtuWindow mtu_window;
 
     // 连续错误计数与累计计数（worker 线程写，health 线程读）。
     std::atomic<int> consecutive_send_errors{0};
@@ -268,11 +367,21 @@ private:
         }
         const int threshold = std::max(1, static_cast<int>(config_.send_error_degrade_threshold));
         // A44：契约 §9.2 第 4 步的顺序是"先连续 EMSGSIZE 阈值 → 再 socket / 其它发送失败"。
+        const MtuWindowFacts mtu_facts = read_mtu_window(slot);
         if (slot.consecutive_mtu_errors.load() >= threshold) {
+            // 快速路径：连续失败达到阈值。
             state = EngineState::kMtuMismatch;
             detail = "consecutive EMSGSIZE reached threshold; veth MTU is too small";
             if (recover_mtu(slot)) {
                 return true;  // 调用方重读链路并从第 1 步重判（A50）
+            }
+        } else if (mtu_facts.alert) {
+            // 窗口路径（§9.2）：成功与失败交错时连续计数永远清不到阈值，
+            // 这里靠"近 1000 次占比 ≥1%"或"10 秒内 ≥100 次"暴露。
+            state = EngineState::kMtuMismatch;
+            detail = mtu_window_detail(mtu_facts);
+            if (recover_mtu(slot)) {
+                return true;
             }
         } else if (!socket_ready) {
             state = EngineState::kSendFailing;
@@ -387,6 +496,7 @@ private:
             slot.socket.reset();
             slot.bound_ifindex = 0;
         }
+        reset_mtu_window(slot);
         std::lock_guard<std::mutex> guard(slot.status_mutex);
         slot.peer_up_seen = false;
         slot.created_by_program = false;
@@ -398,6 +508,42 @@ private:
         slot.last_mtu_resample = std::chrono::steady_clock::time_point{};
         logger_.log(LogLevel::kInfo, "dispatch: local veth " + slot.local +
                                          " disappeared; state and send socket reset");
+    }
+
+    void record_mtu_sample(EngineSlot& slot, bool is_error) {
+        std::lock_guard<std::mutex> guard(slot.mtu_window_mutex);
+        slot.mtu_window.record(is_error, steady_millis());
+    }
+
+    MtuWindowFacts read_mtu_window(const EngineSlot& slot) const {
+        std::lock_guard<std::mutex> guard(slot.mtu_window_mutex);
+        MtuWindowFacts facts;
+        facts.samples = slot.mtu_window.filled;
+        facts.errors = slot.mtu_window.errors;
+        std::uint32_t burst_total = 0;
+        for (const std::uint32_t count : slot.mtu_window.buckets) {
+            burst_total += count;
+        }
+        facts.burst = burst_total;
+        facts.alert = slot.mtu_window.ratio_alert || slot.mtu_window.burst_alert;
+        return facts;
+    }
+
+    void reset_mtu_window(EngineSlot& slot) {
+        std::lock_guard<std::mutex> guard(slot.mtu_window_mutex);
+        slot.mtu_window.reset();
+    }
+
+    static std::string mtu_window_detail(const MtuWindowFacts& facts) {
+        const std::size_t permille =
+            facts.samples == 0 ? 0 : (facts.errors * 1000) / facts.samples;
+        std::string text = "EMSGSIZE " + std::to_string(permille / 10) + "." +
+                           std::to_string(permille % 10) + "% in last " +
+                           std::to_string(facts.samples) + " sends (" +
+                           std::to_string(facts.errors) + "/" +
+                           std::to_string(facts.samples) + "), " +
+                           std::to_string(facts.burst) + " in last 10s; veth MTU is too small";
+        return text;
     }
 
     void set_veth_status(EngineSlot& slot, VethOpStatus status) {
@@ -556,6 +702,8 @@ private:
         std::lock_guard<std::mutex> guard(slot.status_mutex);
         slot.effective_mtu = candidate;
         slot.consecutive_mtu_errors.store(0);
+        // 恢复后清空窗口：让新 MTU 重新积累样本，避免用旧样本立刻再判一次。
+        reset_mtu_window(slot);
         logger_.log(LogLevel::kInfo, "dispatch: mtu recovered on " + slot.local + " to " +
                                          std::to_string(candidate));
         return true;
@@ -618,6 +766,7 @@ private:
                 slot.consecutive_send_errors.store(0);
                 slot.consecutive_mtu_errors.store(0);
                 slot.send_recovery_attempted.store(false);
+                record_mtu_sample(slot, false);
                 break;
             case SendStatus::kWouldBlock:
                 // 该路本帧丢弃，不降级（契约 §4.3）。
@@ -627,6 +776,7 @@ private:
                 // EMSGSIZE 单列，不计入 send_errors（需求基线 §8.3.4）。
                 stats_.on_mtu_error(engine, frame.size());
                 slot.consecutive_mtu_errors.fetch_add(1);
+                record_mtu_sample(slot, true);
                 break;
             case SendStatus::kLinkError:
                 stats_.on_send_error(engine, frame.size());
