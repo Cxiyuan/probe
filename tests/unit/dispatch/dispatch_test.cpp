@@ -159,6 +159,7 @@ public:
 
     bool fail_open_packet_socket = false;
     std::function<void()> on_open_packet_socket;
+    std::function<void()> on_set_mtu;
 
     std::unique_ptr<probe::IPacketSocket> open_packet_socket(std::string& error) override {
         error.clear();
@@ -205,6 +206,11 @@ public:
         const auto iterator = links.find(ifname);
         if (iterator != links.end()) {
             iterator->second.mtu = mtu;
+        }
+        if (on_set_mtu) {
+            std::function<void()> hook = std::move(on_set_mtu);
+            on_set_mtu = nullptr;
+            hook();
         }
         return probe::VethOpResult::success();
     }
@@ -1063,50 +1069,6 @@ void test_mtu_threshold_precedes_socket_check() {
 }
 
 // A50：MTU 恢复成功后必须从判定第 1 步重判，不能直接假定可用。
-void test_mtu_recovery_rejudges_state() {
-    Harness harness;
-    probe::DispatchConfig config = base_config();
-    config.send_error_degrade_threshold = 1;
-    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
-    if (!dispatch) {
-        return;
-    }
-    CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
-    dispatch->check_once();
-
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
-        dispatch->stop();
-        return;
-    }
-    // 触发发送侧降级：连续 kLinkError 达阈值。
-    dpi->scripted.push_back(probe::SendStatus::kLinkError);
-    const std::vector<std::uint8_t> frame = make_frame(96);
-    dispatch->submit(view_of(frame));
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
-    dispatch->check_once();  // 第一轮：如实报 kSendFailing
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
-
-    // 恢复过程中链路掉了 carrier：重判必须看到新事实，不能直接宣告可用。
-    int hook_calls = 0;
-    harness.network.on_open_packet_socket = [&harness, &hook_calls] {
-        ++hook_calls;
-        harness.network.set_carrier("ndpi-out", false);
-    };
-    dispatch->check_once();
-    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
-    if (status.state != probe::EngineState::kPeerDown) {
-        std::printf("[dispatch] diag A50: state=%s hook=%d carrier=%d admin_up=%d sockets=%zu "
-                    "detail=%s\n",
-                    probe::engine_state_name(status.state), hook_calls,
-                    harness.network.links["ndpi-out"].carrier ? 1 : 0,
-                    harness.network.links["ndpi-out"].admin_up ? 1 : 0,
-                    harness.network.opened_sockets(), status.detail.c_str());
-    }
-    CHECK_TRUE(status.state == probe::EngineState::kPeerDown);
-    dispatch->stop();
-}
 
 // A56：MTU 恢复的限频（≥5s）与新值必须更大。
 void test_mtu_recovery_rate_limit_and_growth() {
@@ -1203,6 +1165,119 @@ void test_mtu_recovery_rate_limit_and_growth() {
     }
 }
 
+// A42：create 成功、set_up 失败 → 不重建，下一次检查只重试配置，故障清除后本端最终 up。
+void test_set_up_failure_retries_without_rebuilding() {
+    Harness harness;
+    harness.network.set_up_status = probe::VethOpStatus::kIoError;
+    probe::DispatchConfig config = base_config();
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(3));  // 三路各建一次
+    const std::size_t up_calls_before = harness.network.set_up_calls.size();
+    CHECK_TRUE(up_calls_before >= 1);  // 确实尝试过 set_up 并失败
+    CHECK_FALSE(harness.network.links["ndpi-out"].admin_up);
+
+    // 故障清除后：只重试本端配置，绝不能再次 create（否则会撞名/重建链路）。
+    harness.network.set_up_status = probe::VethOpStatus::kOk;
+    dispatch->check_once();
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(3));
+    CHECK_TRUE(harness.network.set_up_calls.size() > up_calls_before);
+    CHECK_TRUE(harness.network.links["ndpi-out"].admin_up);
+}
+
+// A48：用行为证明恢复函数确实把连续计数清零（不是靠恢复后的成功发送顺带清零）。
+void test_recovery_starts_counting_from_zero() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    config.send_error_degrade_threshold = 2;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    CHECK_TRUE(dispatch->start().ok());
+    harness.network.set_carrier("ndpi-out", true);
+    dispatch->check_once();
+
+    FakeSocket* dpi = harness.network.socket(0);
+    if (dpi == nullptr) {
+        dispatch->stop();
+        return;
+    }
+    const std::vector<std::uint8_t> frame = make_frame(96);
+    dpi->scripted.push_back(probe::SendStatus::kLinkError);
+    dpi->scripted.push_back(probe::SendStatus::kLinkError);
+    dispatch->submit(view_of(frame));
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 2; }));
+
+    dispatch->check_once();  // 第一轮：如实报 kSendFailing
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
+    dispatch->check_once();  // 第二轮：恢复（重开 socket + 计数清零）
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+
+    FakeSocket* latest = harness.network.socket(harness.network.opened_sockets() - 1);
+    if (latest == nullptr) {
+        dispatch->stop();
+        return;
+    }
+    // 恢复后再失败 1 次：必须仍可用（计数从 0 起算，1 < 阈值 2）。
+    latest->scripted.push_back(probe::SendStatus::kLinkError);
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([latest] { return latest->sent_sizes.size() >= 1; }));
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+
+    // 第 2 次失败才降级。
+    latest->scripted.push_back(probe::SendStatus::kLinkError);
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([latest] { return latest->sent_sizes.size() >= 2; }));
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
+    dispatch->stop();
+}
+
+// A50：MTU 恢复路径同样要"恢复后重读事实重判"，不能直接假定 kAvailable。
+void test_mtu_recovery_rejudges_state() {
+    Harness harness;
+    probe::DispatchConfig config = base_config();
+    config.send_error_degrade_threshold = 1;
+    config.veth_mtu = 0;              // 继承模式，允许运行期恢复
+    config.resolved_veth_mtu = 1500;
+    config.inherit_mtu_provider = [] { return static_cast<std::uint32_t>(9000); };
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    CHECK_TRUE(dispatch->start().ok());
+    harness.network.set_carrier("ndpi-out", true);
+    dispatch->check_once();
+
+    FakeSocket* dpi = harness.network.socket(0);
+    if (dpi == nullptr) {
+        dispatch->stop();
+        return;
+    }
+    dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+    const std::vector<std::uint8_t> frame = make_frame(9000);
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
+
+    // MTU 恢复（set_mtu）过程中链路掉 carrier：本轮重判必须看到，不能直接报可用。
+    harness.network.on_set_mtu = [&harness] {
+        harness.network.set_carrier("ndpi-out", false);
+    };
+    harness.network.set_mtu_calls.clear();
+    dispatch->check_once();
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(1));  // 恢复确实执行
+    CHECK_EQ(status.effective_mtu, static_cast<std::uint32_t>(9000));
+    CHECK_TRUE(status.state == probe::EngineState::kPeerDown);  // 重判看到 carrier=0
+    dispatch->stop();
+}
+
 }  // namespace
 
 void run_case(const char* name, void (*function)()) {
@@ -1241,6 +1316,9 @@ int main() {
     run_case("test_send_failing_recovers", &test_send_failing_recovers);
     run_case("test_config_retry_after_partial_failure", &test_config_retry_after_partial_failure);
     run_case("test_mtu_threshold_precedes_socket_check", &test_mtu_threshold_precedes_socket_check);
+    run_case("test_set_up_failure_retries_without_rebuilding",
+             &test_set_up_failure_retries_without_rebuilding);
+    run_case("test_recovery_starts_counting_from_zero", &test_recovery_starts_counting_from_zero);
     run_case("test_mtu_recovery_rejudges_state", &test_mtu_recovery_rejudges_state);
     run_case("test_mtu_recovery_rate_limit_and_growth", &test_mtu_recovery_rate_limit_and_growth);
 
