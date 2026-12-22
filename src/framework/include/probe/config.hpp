@@ -14,6 +14,14 @@
 
 namespace probe {
 
+inline constexpr const char* kDefaultConfigDir = "/xbits/etc";
+inline constexpr const char* kDefaultConfigPath = "/xbits/etc/probe-interface.json";
+inline constexpr const char* kDefaultDbDir = "/xbits/data";
+inline constexpr const char* kDefaultDbPath = "/xbits/data/filters.db";
+
+// euid==0 返回空串；否则返回可直接写 stderr 的错误文本。校验点只依赖入参，便于单测。
+std::string root_privilege_error(std::uint64_t euid);
+
 struct PlatformConfig {
     // INetworkSystem 生产实现的 sysfs 根；默认为系统 /sys。测试/隔离环境可覆盖。
     std::string sysfs_root = "/sys";

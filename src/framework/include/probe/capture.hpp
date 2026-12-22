@@ -14,8 +14,8 @@
 namespace probe {
 
 struct CaptureConfig {
-    // 必填。"any" 表示所有接口；否则为具体网卡名，如 "eth0"。
-    std::string interface_name;
+    // "any" 表示所有接口；否则为具体网卡名，如 "eth0"。默认抓所有接口。
+    std::string interface_name = "any";
     // 这些接口上的帧一律不交付，用于避免把注入 veth 的帧再次捕获形成回环。
     // 由框架根据 dispatch 三路端点自动填充；接口名必须在 open 时解析。
     std::vector<std::string> exclude_interfaces;

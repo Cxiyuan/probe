@@ -15,7 +15,7 @@ namespace probe {
 
 struct StoreConfig {
     // 相对路径基于进程工作目录；实现负责创建父目录。
-    std::string path = "data/filters.db";
+    std::string path = "/xbits/data/filters.db";
 };
 
 class IStore {

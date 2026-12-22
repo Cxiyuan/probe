@@ -1,10 +1,12 @@
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <utility>
 
 #include <pthread.h>
 #include <signal.h>
+#include <unistd.h>
 
 #include "app.hpp"
 #include "probe/config.hpp"
@@ -28,6 +30,14 @@ int main(int argc, char** argv) {
     if (cli.version) {
         std::printf("probe-interface %s (contract %s)\n", PROBE_VERSION, probe::kContractVersion);
         return 0;
+    }
+
+    // 必须在创建 /xbits 目录、打开 SQLite 之前校验 root。
+    const std::string root_error =
+        probe::root_privilege_error(static_cast<std::uint64_t>(::geteuid()));
+    if (!root_error.empty()) {
+        std::fprintf(stderr, "error: %s\n", root_error.c_str());
+        return 1;
     }
 
     probe::AppConfig config;
