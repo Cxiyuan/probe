@@ -13,7 +13,7 @@
 #include "probe/types.hpp"
 
 #ifndef PROBE_VERSION
-#define PROBE_VERSION "0.1.0"
+#define PROBE_VERSION "0.0.0-dev"
 #endif
 
 int main(int argc, char** argv) {

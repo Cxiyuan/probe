@@ -21,7 +21,7 @@ target_link_libraries(probe_framework
 )
 
 target_compile_definitions(probe_framework
-    PUBLIC PROBE_VERSION="${PROJECT_VERSION}"
+    PUBLIC PROBE_VERSION="${PROBE_VERSION}"
 )
 
 if(PROBE_BUILD_TESTS)

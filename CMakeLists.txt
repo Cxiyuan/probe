@@ -1,6 +1,29 @@
 cmake_minimum_required(VERSION 3.16)
 project(probe_interface VERSION 0.1.0 LANGUAGES CXX)
 
+# 对外版本字符串：release workflow 用 -DPROBE_VERSION_OVERRIDE=<tag> 注入；
+# 本地/普通 push 无 tag 时回退为 0.0.0-dev+<12 位 short sha>。
+set(PROBE_VERSION_OVERRIDE "" CACHE STRING "Override version reported by --version and /api/v1/health")
+if(PROBE_VERSION_OVERRIDE)
+    set(PROBE_VERSION "${PROBE_VERSION_OVERRIDE}")
+else()
+    set(PROBE_VERSION "0.0.0-dev")
+    find_package(Git QUIET)
+    if(Git_FOUND)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" rev-parse --short=12 HEAD
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE PROBE_GIT_SHA
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(PROBE_GIT_SHA)
+            set(PROBE_VERSION "0.0.0-dev+${PROBE_GIT_SHA}")
+        endif()
+    endif()
+endif()
+message(STATUS "probe version: ${PROBE_VERSION}")
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS ON)

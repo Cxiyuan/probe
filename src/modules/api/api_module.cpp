@@ -27,7 +27,7 @@ namespace probe {
 namespace {
 
 #ifndef PROBE_VERSION
-#define PROBE_VERSION "0.0.0"
+#define PROBE_VERSION "0.0.0-dev"
 #endif
 
 using Json = nlohmann::json;
