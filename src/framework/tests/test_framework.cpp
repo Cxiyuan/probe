@@ -1,6 +1,9 @@
 #include <algorithm>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -9,6 +12,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
 
 #include <nlohmann/json.hpp>
 
@@ -20,6 +28,11 @@
 #include "probe/wire.hpp"
 #include "rule_service.hpp"
 #include "veth_mtu.hpp"
+
+namespace probe {
+using IoctlFn = int (*)(int, unsigned long, void*);
+void set_ioctl_hook_for_tests(IoctlFn fn);
+}  // namespace probe
 
 namespace {
 
@@ -38,6 +51,110 @@ class NullLogger final : public probe::ILogger {
 public:
     void log(probe::LogLevel, const std::string&) override {}
 };
+
+class CapturingLogger final : public probe::ILogger {
+public:
+    void log(probe::LogLevel, const std::string& message) override {
+        messages.push_back(message);
+    }
+
+    bool has(const std::string& needle) const {
+        for (const auto& message : messages) {
+            if (message.find(needle) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::vector<std::string> messages;
+};
+
+enum class IoctlTestMode {
+    kNormal,
+    kGfeaturesUnsupported,
+    kGflagsUnsupported,
+    kSfeaturesUnsupported,
+    kEperm,
+};
+
+IoctlTestMode g_ioctl_mode = IoctlTestMode::kNormal;
+
+int test_ioctl(int, unsigned long request, void* argument) {
+    if (request != SIOCETHTOOL) {
+        errno = ENOTTY;
+        return -1;
+    }
+    auto* request_data = static_cast<ifreq*>(argument);
+    auto* value = reinterpret_cast<ethtool_value*>(request_data->ifr_data);
+    switch (value->cmd) {
+        case ETHTOOL_GSSET_INFO: {
+            auto* info = reinterpret_cast<ethtool_sset_info*>(request_data->ifr_data);
+            info->sset_mask = 1ULL << ETH_SS_FEATURES;
+            auto* data = reinterpret_cast<std::uint32_t*>(
+                reinterpret_cast<std::uint8_t*>(info) + offsetof(ethtool_sset_info, data));
+            data[0] = 64;
+            return 0;
+        }
+        case ETHTOOL_GSTRINGS: {
+            auto* strings = reinterpret_cast<ethtool_gstrings*>(request_data->ifr_data);
+            strings->len = 64;
+            auto* data = reinterpret_cast<char*>(
+                reinterpret_cast<std::uint8_t*>(strings) + offsetof(ethtool_gstrings, data));
+            std::memset(data, 0, 64 * ETH_GSTRING_LEN);
+            const std::pair<std::uint32_t, const char*> features[] = {
+                {11, "tx-generic-segmentation"},
+                {14, "rx-gro"},
+                {16, "tx-tcp-segmentation"},
+                {20, "tx-tcp6-segmentation"},
+            };
+            for (const auto& feature : features) {
+                std::strncpy(data + static_cast<std::size_t>(feature.first) * ETH_GSTRING_LEN,
+                             feature.second, ETH_GSTRING_LEN - 1);
+            }
+            return 0;
+        }
+        case ETHTOOL_GFEATURES: {
+            if (g_ioctl_mode == IoctlTestMode::kGfeaturesUnsupported) {
+                errno = EOPNOTSUPP;
+                return -1;
+            }
+            auto* features = reinterpret_cast<ethtool_gfeatures*>(request_data->ifr_data);
+            auto* blocks = reinterpret_cast<ethtool_get_features_block*>(
+                reinterpret_cast<std::uint8_t*>(features) +
+                offsetof(ethtool_gfeatures, features));
+            for (std::uint32_t i = 0; i < features->size; ++i) {
+                blocks[i].available = 0xFFFFFFFFu;
+                blocks[i].requested = 0xFFFFFFFFu;
+                blocks[i].active = 0xFFFFFFFFu;
+                blocks[i].never_changed = 0;
+            }
+            return 0;
+        }
+        case ETHTOOL_GFLAGS:
+            if (g_ioctl_mode == IoctlTestMode::kGflagsUnsupported) {
+                errno = EOPNOTSUPP;
+                return -1;
+            }
+            value->data = g_ioctl_mode == IoctlTestMode::kNormal ? ETH_FLAG_LRO : 0;
+            return 0;
+        case ETHTOOL_SFEATURES:
+            if (g_ioctl_mode == IoctlTestMode::kSfeaturesUnsupported) {
+                errno = EOPNOTSUPP;
+                return -1;
+            }
+            if (g_ioctl_mode == IoctlTestMode::kEperm) {
+                errno = EPERM;
+                return -1;
+            }
+            return 0;
+        case ETHTOOL_SFLAGS:
+            return 0;
+        default:
+            value->data = 0;
+            return 0;
+    }
+}
 
 class FakeSnapshot final : public probe::FilterSnapshot {
 public:
@@ -608,6 +725,55 @@ void test_shutdown_summary_fields() {
     CHECK(summary.find("send_errors 19580") != std::string::npos);
 }
 
+void test_offload_ioctl_unsupported() {
+    CapturingLogger logger;
+    std::string error;
+    probe::set_ioctl_hook_for_tests(&test_ioctl);
+    auto network = probe::create_network_system("/sys", logger, error);
+    CHECK(network != nullptr);
+    if (!network) {
+        probe::set_ioctl_hook_for_tests(nullptr);
+        return;
+    }
+    probe::OffloadState state;
+
+    g_ioctl_mode = IoctlTestMode::kGfeaturesUnsupported;
+    auto result = network->query_offload("probe-ioctl", state);
+    CHECK(result.ok());
+    CHECK(!state.gro);
+    CHECK(!state.tso);
+    CHECK(!state.gso);
+    CHECK(logger.has("feature=gro"));
+    CHECK(logger.has("unsupported by kernel/driver; skip"));
+
+    logger.messages.clear();
+    g_ioctl_mode = IoctlTestMode::kGflagsUnsupported;
+    result = network->query_offload("probe-ioctl", state);
+    CHECK(result.ok());
+    CHECK(!state.lro);
+    CHECK(state.gro);
+    CHECK(state.tso);
+    CHECK(state.gso);
+    CHECK(logger.has("feature=lro"));
+    CHECK(logger.has("unsupported by kernel/driver; skip"));
+
+    logger.messages.clear();
+    g_ioctl_mode = IoctlTestMode::kSfeaturesUnsupported;
+    result = network->disable_offload("probe-ioctl", probe::OffloadFeature::kGro);
+    CHECK(result.ok());
+    CHECK(logger.has("feature=gro"));
+    CHECK(logger.has("unsupported by kernel/driver; skip"));
+
+    logger.messages.clear();
+    g_ioctl_mode = IoctlTestMode::kEperm;
+    result = network->disable_offload("probe-ioctl", probe::OffloadFeature::kGro);
+    CHECK(!result.ok());
+    CHECK(result.message.find("Operation not permitted") != std::string::npos);
+    CHECK(!logger.has("unsupported by kernel/driver; skip"));
+
+    probe::set_ioctl_hook_for_tests(nullptr);
+}
+
 void test_engine_names() {
     CHECK(std::string(probe::engine_name(probe::Engine::kSuricata)) == "suricata");
     probe::Engine engine = probe::Engine::kDpi;
@@ -633,6 +799,7 @@ int main() {
     test_rule_service();
     test_wire_helpers();
     test_shutdown_summary_fields();
+    test_offload_ioctl_unsupported();
     test_engine_names();
 
     if (g_failures != 0) {

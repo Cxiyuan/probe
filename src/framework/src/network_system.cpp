@@ -36,7 +36,18 @@
 extern char** environ;
 
 namespace probe {
+using IoctlFn = int (*)(int, unsigned long, void*);
+
 namespace {
+
+IoctlFn g_ioctl_hook = nullptr;
+
+int call_ioctl(int fd, unsigned long request, void* argument) {
+    if (g_ioctl_hook != nullptr) {
+        return g_ioctl_hook(fd, request, argument);
+    }
+    return ::ioctl(fd, request, argument);
+}
 
 constexpr int kIpCommandTimeoutMs = 5000;
 
@@ -425,7 +436,7 @@ bool ethtool_value_ioctl(int fd, const std::string& ifname, std::uint32_t comman
     value.cmd = command;
     value.data = input;
     request.ifr_data = reinterpret_cast<char*>(&value);
-    if (::ioctl(fd, SIOCETHTOOL, &request) < 0) {
+    if (call_ioctl(fd, SIOCETHTOOL, &request) < 0) {
         error_code = errno;
         return false;
     }
@@ -476,7 +487,7 @@ FeatureLookup lookup_feature(int fd, const std::string& ifname, const char* want
     info->cmd = ETHTOOL_GSSET_INFO;
     info->sset_mask = 1ULL << ETH_SS_FEATURES;
     request.ifr_data = reinterpret_cast<char*>(info);
-    if (::ioctl(fd, SIOCETHTOOL, &request) < 0) {
+    if (call_ioctl(fd, SIOCETHTOOL, &request) < 0) {
         result.error_code = errno;
         return result;
     }
@@ -503,7 +514,7 @@ FeatureLookup lookup_feature(int fd, const std::string& ifname, const char* want
     strings->string_set = ETH_SS_FEATURES;
     strings->len = count;
     request.ifr_data = reinterpret_cast<char*>(strings);
-    if (::ioctl(fd, SIOCETHTOOL, &request) < 0) {
+    if (call_ioctl(fd, SIOCETHTOOL, &request) < 0) {
         result.error_code = errno;
         return result;
     }
@@ -536,7 +547,7 @@ bool read_feature_bit(int fd, const std::string& ifname, std::uint32_t index,
     ifreq request{};
     std::strncpy(request.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
     request.ifr_data = reinterpret_cast<char*>(features);
-    if (::ioctl(fd, SIOCETHTOOL, &request) < 0) {
+    if (call_ioctl(fd, SIOCETHTOOL, &request) < 0) {
         error_code = errno;
         return false;
     }
@@ -565,7 +576,7 @@ bool set_feature_bit(int fd, const std::string& ifname, std::uint32_t index,
     ifreq request{};
     std::strncpy(request.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
     request.ifr_data = reinterpret_cast<char*>(features);
-    if (::ioctl(fd, SIOCETHTOOL, &request) < 0) {
+    if (call_ioctl(fd, SIOCETHTOOL, &request) < 0) {
         error_code = errno;
         return false;
     }
@@ -933,6 +944,10 @@ private:
 };
 
 }  // namespace
+
+void set_ioctl_hook_for_tests(IoctlFn fn) {
+    g_ioctl_hook = fn;
+}
 
 std::unique_ptr<INetworkSystem> create_network_system(const std::string& sysfs_root,
                                                       ILogger& logger, std::string& error) {
