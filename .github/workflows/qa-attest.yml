@@ -49,8 +49,14 @@ jobs:
           [[ "$EVIDENCE_RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::evidence_run_id must be numeric"; exit 1; }
           [[ "$EVIDENCE_ARTIFACT" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::evidence_artifact_name has invalid characters"; exit 1; }
           [[ "$BATCH" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::batch has invalid characters"; exit 1; }
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$EVIDENCE_RUN_ID" >/dev/null \
+          run_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$EVIDENCE_RUN_ID")" \
             || { echo "::error::evidence_run_id not found"; exit 1; }
+          run_head="$(jq -r '.head_sha // ""' <<<"$run_json")"
+          run_concl="$(jq -r '.conclusion // ""' <<<"$run_json")"
+          [ "$run_head" = "$HEAD_SHA" ] \
+            || { echo "::error::evidence run head_sha=$run_head != target $HEAD_SHA"; exit 1; }
+          [ "$run_concl" = "success" ] \
+            || { echo "::error::evidence run conclusion=$run_concl != success"; exit 1; }
           git fetch --no-tags origin main
           git cat-file -e "$HEAD_SHA^{commit}"
           git merge-base --is-ancestor "$HEAD_SHA" origin/main \

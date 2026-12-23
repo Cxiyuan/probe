@@ -17,6 +17,15 @@ fail() {
 
 artifact_sha256() {
     local run_id="$1" name="$2" tmp="$3"
+    local run_json run_head run_concl
+    run_json="$(gh api "repos/$REPO/actions/runs/$run_id" 2>/dev/null)" \
+        || fail "cannot read evidence run $run_id"
+    run_head="$(jq -r '.head_sha // ""' <<<"$run_json")"
+    run_concl="$(jq -r '.conclusion // ""' <<<"$run_json")"
+    [ "$run_head" = "$SHA" ] \
+        || fail "evidence run $run_id head_sha=$run_head != GITHUB_SHA $SHA"
+    [ "$run_concl" = "success" ] \
+        || fail "evidence run $run_id conclusion=$run_concl != success"
     gh api "repos/$REPO/actions/runs/$run_id/artifacts?per_page=100" --paginate         >"$tmp.artifacts" 2>/dev/null || fail "cannot list artifacts for run $run_id"
     local artifact_id
     artifact_id="$(jq -r --arg n "$name" '.artifacts[] | select(.name == $n) | .id' "$tmp.artifacts" | head -n1)"
