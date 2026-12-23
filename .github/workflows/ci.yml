@@ -1047,3 +1047,232 @@ jobs:
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
           sudo pkill -TERM -x probe-interface 2>/dev/null || true
+      - name: Verify kMtuMismatch auto-raises inherited veth MTU
+        run: |
+          set -euo pipefail
+          engine_veths=(ndpi-out suricata-out zeek-out)
+          cleanup() {
+            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            for name in "${engine_veths[@]}"; do
+              sudo ip link del "${name}" 2>/dev/null || true
+            done
+            sudo ip link del probe-mtu2-a 2>/dev/null || true
+            sudo rm -rf /xbits
+          }
+          trap cleanup EXIT
+
+          for name in "${engine_veths[@]}"; do
+            sudo ip link del "${name}" 2>/dev/null || true
+          done
+          sudo ip link del probe-mtu2-a 2>/dev/null || true
+          sudo ip link add probe-mtu2-a type veth peer name probe-mtu2-b
+          sudo ip link set probe-mtu2-a mtu 1500
+          sudo ip link set probe-mtu2-b mtu 1500
+          sudo ip link set probe-mtu2-a address 02:00:00:00:00:11
+          sudo ip link set probe-mtu2-b address 02:00:00:00:00:12
+          sudo ip link set probe-mtu2-a up
+          sudo ip link set probe-mtu2-b up
+
+          sudo rm -rf /xbits
+          # shellcheck disable=SC2024
+          sudo timeout --signal=TERM 60s ./build/probe-interface --iface probe-mtu2-a \
+            --api 127.0.0.1:18803 >"${RUNNER_TEMP}/probe-mtu-auto.log" 2>&1 &
+          app_pid=$!
+          ready=false
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18803/api/v1/health >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            if ! sudo kill -0 "${app_pid}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          test "${ready}" = "true"
+          for _ in $(seq 1 40); do
+            if sudo ip link show ndpi-in >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          for peer in ndpi-in suricata-in zeek-in; do
+            sudo ip link set "${peer}" up
+          done
+          for _ in $(seq 1 40); do
+            state="$(curl -fsS http://127.0.0.1:18803/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .state')"
+            if [ "${state}" = "available" ]; then
+              break
+            fi
+            sleep 0.25
+          done
+          echo "auto: dpi initial state=${state}"
+          test "${state}" = "available"
+          initial_effective="$(curl -fsS http://127.0.0.1:18803/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .effective_mtu')"
+          echo "auto: initial effective_mtu=${initial_effective}"
+          test "${initial_effective}" -eq 1500
+
+          sudo ip link set ndpi-out mtu 500
+          sudo python3 - <<'PYSEND'
+          import socket
+          import time
+
+          sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+          sock.bind(("probe-mtu2-b", 0))
+          frame = bytes.fromhex("0200000000110200000000120800") + b"E" * 1200
+          for _ in range(1200):
+              sock.send(frame)
+              time.sleep(0.001)
+          PYSEND
+
+          mismatch=false
+          for _ in $(seq 1 60); do
+            engines="$(curl -fsS http://127.0.0.1:18803/api/v1/engines)"
+            state="$(jq -r '.engines[] | select(.engine == "dpi") | .state' <<<"${engines}")"
+            errors="$(jq -r '.engines[] | select(.engine == "dpi") | .mtu_errors' <<<"${engines}")"
+            if [ "${state}" = "mtu_mismatch" ] && [ "${errors}" -gt 0 ]; then
+              mismatch=true
+              break
+            fi
+            sleep 0.25
+          done
+          echo "auto: before-raise state=${state} mtu_errors=${errors}"
+          test "${mismatch}" = "true"
+
+          sudo ip link set probe-mtu2-a mtu 9000
+          sudo ip link set probe-mtu2-b mtu 9000
+          recovered=false
+          for _ in $(seq 1 60); do
+            engines="$(curl -fsS http://127.0.0.1:18803/api/v1/engines)"
+            state="$(jq -r '.engines[] | select(.engine == "dpi") | .state' <<<"${engines}")"
+            effective="$(jq -r '.engines[] | select(.engine == "dpi") | .effective_mtu' <<<"${engines}")"
+            errors="$(jq -r '.engines[] | select(.engine == "dpi") | .mtu_errors' <<<"${engines}")"
+            if [ "${state}" = "available" ] && [ "${effective}" -eq 9000 ] && [ "${errors}" -eq 0 ]; then
+              recovered=true
+              break
+            fi
+            sleep 0.25
+          done
+          cat "${RUNNER_TEMP}/probe-mtu-auto.log"
+          echo "auto: after-raise state=${state} effective_mtu=${effective} mtu_errors=${errors}"
+          test "${recovered}" = "true"
+          grep -q 'dispatch: mtu recovered on ndpi-out to 9000' "${RUNNER_TEMP}/probe-mtu-auto.log"
+
+          sudo kill -TERM "${app_pid}" 2>/dev/null || true
+          wait "${app_pid}" 2>/dev/null || true
+          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+      - name: Verify explicit veth_mtu does not auto-raise
+        run: |
+          set -euo pipefail
+          engine_veths=(ndpi-out suricata-out zeek-out)
+          cleanup() {
+            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            for name in "${engine_veths[@]}"; do
+              sudo ip link del "${name}" 2>/dev/null || true
+            done
+            sudo ip link del probe-mtu3-a 2>/dev/null || true
+            sudo rm -rf /xbits
+          }
+          trap cleanup EXIT
+
+          for name in "${engine_veths[@]}"; do
+            sudo ip link del "${name}" 2>/dev/null || true
+          done
+          sudo ip link del probe-mtu3-a 2>/dev/null || true
+          sudo ip link add probe-mtu3-a type veth peer name probe-mtu3-b
+          sudo ip link set probe-mtu3-a mtu 1500
+          sudo ip link set probe-mtu3-b mtu 1500
+          sudo ip link set probe-mtu3-a address 02:00:00:00:00:21
+          sudo ip link set probe-mtu3-b address 02:00:00:00:00:22
+          sudo ip link set probe-mtu3-a up
+          sudo ip link set probe-mtu3-b up
+          printf '%s\n' '{"dispatch":{"veth_mtu":1500}}' >"${RUNNER_TEMP}/mtu-explicit.json"
+
+          sudo rm -rf /xbits
+          # shellcheck disable=SC2024
+          sudo timeout --signal=TERM 60s ./build/probe-interface \
+            --config "${RUNNER_TEMP}/mtu-explicit.json" --iface probe-mtu3-a \
+            --api 127.0.0.1:18804 >"${RUNNER_TEMP}/probe-mtu-explicit.log" 2>&1 &
+          app_pid=$!
+          ready=false
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18804/api/v1/health >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            if ! sudo kill -0 "${app_pid}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          test "${ready}" = "true"
+          for _ in $(seq 1 40); do
+            if sudo ip link show ndpi-in >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          for peer in ndpi-in suricata-in zeek-in; do
+            sudo ip link set "${peer}" up
+          done
+          state=""
+          for _ in $(seq 1 40); do
+            state="$(curl -fsS http://127.0.0.1:18804/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .state')"
+            if [ "${state}" = "available" ]; then
+              break
+            fi
+            sleep 0.25
+          done
+          echo "explicit: dpi initial state=${state}"
+          test "${state}" = "available"
+          initial_effective="$(curl -fsS http://127.0.0.1:18804/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .effective_mtu')"
+          echo "explicit: initial effective_mtu=${initial_effective}"
+          test "${initial_effective}" -eq 1500
+
+          sudo ip link set ndpi-out mtu 500
+          sudo python3 - <<'PYSEND'
+          import socket
+          import time
+
+          sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+          sock.bind(("probe-mtu3-b", 0))
+          frame = bytes.fromhex("0200000000210200000000220800") + b"E" * 1200
+          for _ in range(1200):
+              sock.send(frame)
+              time.sleep(0.001)
+          PYSEND
+
+          mismatch=false
+          for _ in $(seq 1 60); do
+            engines="$(curl -fsS http://127.0.0.1:18804/api/v1/engines)"
+            state="$(jq -r '.engines[] | select(.engine == "dpi") | .state' <<<"${engines}")"
+            errors="$(jq -r '.engines[] | select(.engine == "dpi") | .mtu_errors' <<<"${engines}")"
+            if [ "${state}" = "mtu_mismatch" ] && [ "${errors}" -gt 0 ]; then
+              mismatch=true
+              break
+            fi
+            sleep 0.25
+          done
+          echo "explicit: before-raise state=${state} mtu_errors=${errors}"
+          test "${mismatch}" = "true"
+
+          sudo ip link set probe-mtu3-a mtu 9000
+          sudo ip link set probe-mtu3-b mtu 9000
+          sleep 7
+          engines="$(curl -fsS http://127.0.0.1:18804/api/v1/engines)"
+          state="$(jq -r '.engines[] | select(.engine == "dpi") | .state' <<<"${engines}")"
+          effective="$(jq -r '.engines[] | select(.engine == "dpi") | .effective_mtu' <<<"${engines}")"
+          echo "explicit: after-raise state=${state} effective_mtu=${effective}"
+          test "${state}" = "mtu_mismatch"
+          test "${effective}" -eq 1500
+          if grep -q 'dispatch: mtu recovered' "${RUNNER_TEMP}/probe-mtu-explicit.log"; then
+            echo "explicit veth_mtu incorrectly auto-raised MTU" >&2
+            exit 1
+          fi
+          cat "${RUNNER_TEMP}/probe-mtu-explicit.log"
+
+          sudo kill -TERM "${app_pid}" 2>/dev/null || true
+          wait "${app_pid}" 2>/dev/null || true
+          sudo pkill -TERM -x probe-interface 2>/dev/null || true
