@@ -680,3 +680,146 @@ jobs:
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
           echo "veth TSO/TSO6 family verification passed"
+      - name: Verify real EMSGSIZE accounting (control + mismatch)
+        run: |
+          set -euo pipefail
+          engine_veths=(ndpi-out suricata-out zeek-out)
+          cleanup() {
+            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            for name in "${engine_veths[@]}"; do
+              sudo ip link del "${name}" 2>/dev/null || true
+            done
+            sudo ip link del probe-mtu-a 2>/dev/null || true
+            sudo rm -rf /xbits
+          }
+          trap cleanup EXIT
+
+          delete_engine_veths() {
+            for name in "${engine_veths[@]}"; do
+              sudo ip link del "${name}" 2>/dev/null || true
+            done
+          }
+          create_engine_veths() {
+            local peer_mtu="$1"
+            delete_engine_veths
+            sudo ip link add ndpi-out type veth peer name ndpi-in
+            sudo ip link add suricata-out type veth peer name suricata-in
+            sudo ip link add zeek-out type veth peer name zeek-in
+            sudo ip link set ndpi-out mtu 1500
+            sudo ip link set ndpi-in mtu "${peer_mtu}"
+            sudo ip link set suricata-out mtu 1500
+            sudo ip link set suricata-in mtu 1500
+            sudo ip link set zeek-out mtu 1500
+            sudo ip link set zeek-in mtu 1500
+            sudo ip link set ndpi-out up
+            sudo ip link set ndpi-in up
+            sudo ip link set suricata-out up
+            sudo ip link set suricata-in up
+            sudo ip link set zeek-out up
+            sudo ip link set zeek-in up
+          }
+
+          sudo ip link del probe-mtu-a 2>/dev/null || true
+          sudo ip link add probe-mtu-a type veth peer name probe-mtu-b
+          sudo ip link set probe-mtu-a mtu 1500
+          sudo ip link set probe-mtu-b mtu 1500
+          sudo ip link set probe-mtu-a address 02:00:00:00:00:01
+          sudo ip link set probe-mtu-b address 02:00:00:00:00:02
+          sudo ip link set probe-mtu-a up
+          sudo ip link set probe-mtu-b up
+
+          run_case() {
+            local expected="$1"
+            local port="$2"
+            local log="${RUNNER_TEMP}/probe-mtu-${expected}.log"
+            echo "${expected}: creating engine veths (peer_mtu=$3)"
+            create_engine_veths "$3"
+            sudo rm -rf /xbits
+            # shellcheck disable=SC2024
+            sudo timeout --signal=TERM 60s ./build/probe-interface --iface probe-mtu-a \
+              --api "127.0.0.1:${port}" >"${log}" 2>&1 &
+            app_pid=$!
+            ready=false
+            for _ in $(seq 1 60); do
+              if curl -fsS "http://127.0.0.1:${port}/api/v1/health" >/dev/null 2>&1; then
+                ready=true
+                break
+              fi
+              if ! sudo kill -0 "${app_pid}" 2>/dev/null; then
+                break
+              fi
+              sleep 0.25
+            done
+            if [ "${ready}" != "true" ]; then
+              echo "${expected}: startup failed" >&2
+              cat "${log}" >&2 || true
+              exit 1
+            fi
+
+            if [ "${expected}" = "positive" ]; then
+              echo "positive: shrink ndpi-out local MTU to 500"
+              sudo ip link set ndpi-out mtu 500
+            fi
+
+            # shellcheck disable=SC2024
+            echo "${expected}: injecting 1200 raw frames from probe-mtu-b"
+            set +e
+            sudo python3 - <<'PYSEND'
+          import socket
+          import time
+
+          sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+          sock.bind(("probe-mtu-b", 0))
+          frame = bytes.fromhex("0200000000010200000000020800") + b"E" * 1200
+          for _ in range(1200):
+              sock.send(frame)
+              time.sleep(0.001)
+          PYSEND
+            inject_rc=$?
+            set -e
+            echo "${expected}: inject_rc=${inject_rc}"
+            test "${inject_rc}" -eq 0
+            stats=""
+            dpi_sent=0
+            dpi_mtu=0
+            for _ in $(seq 1 80); do
+              stats="$(curl -fsS "http://127.0.0.1:${port}/api/v1/stats" || true)"
+              if [ -n "${stats}" ]; then
+                dpi_sent="$(jq -r '.engines[] | select(.engine == "dpi") | .sent.packets' <<<"${stats}")"
+                dpi_mtu="$(jq -r '.engines[] | select(.engine == "dpi") | .mtu_errors.packets' <<<"${stats}")"
+                if [ "${expected}" = "zero" ] && [ "${dpi_sent}" -gt 0 ]; then
+                  break
+                fi
+                if [ "${expected}" = "positive" ] && [ "${dpi_mtu}" -gt 0 ]; then
+                  break
+                fi
+              fi
+              sleep 0.25
+            done
+            echo "${expected}: dpi sent=${dpi_sent} mtu_errors=${dpi_mtu}"
+            if [ "${expected}" = "zero" ]; then
+              test "${dpi_sent}" -gt 0
+              test "${dpi_mtu}" -eq 0
+            else
+              test "${dpi_mtu}" -gt 0
+              test $((dpi_sent + dpi_mtu)) -gt 0
+            fi
+
+            sudo kill -TERM "${app_pid}" 2>/dev/null || true
+            wait "${app_pid}" 2>/dev/null || true
+            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            summary="$(grep -E 'dpi sent [0-9]+/[0-9]+ B, send_errors [0-9]+, mtu_errors [0-9]+' "${log}" | tail -1 || true)"
+            echo "${expected}: summary=${summary}"
+            test -n "${summary}"
+            summary_mtu="$(sed -E 's/.*dpi sent [0-9]+\/[0-9]+ B, send_errors [0-9]+, mtu_errors ([0-9]+).*/\1/' <<<"${summary}")"
+            if [ "${expected}" = "zero" ]; then
+              test "${summary_mtu}" -eq 0
+            else
+              test "${summary_mtu}" -gt 0
+            fi
+          }
+
+          run_case zero 18796 1500
+          run_case positive 18797 500
+          echo "real EMSGSIZE accounting verification passed"
