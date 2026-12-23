@@ -345,6 +345,21 @@ probe::DispatchConfig base_config() {
     return config;
 }
 
+// 发送完成的信号来自假 socket（send() 内部即记账），而 stats 的 on_sent/on_mtu_error
+// 是在 send() 返回之后才调用。直接读 snapshot 会偶发少 1 帧（item: dispatch-repeat 第 4 轮
+// 失败就属于这一类），所以统计类断言前必须先等"某一时刻的快照满足条件"，仍带 2 秒上限。
+template <typename Predicate>
+bool wait_for_stats(Harness& harness, Predicate predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate(harness.stats->snapshot())) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return predicate(harness.stats->snapshot());
+}
+
 template <typename Predicate>
 bool wait_until(Predicate predicate) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
@@ -557,6 +572,12 @@ void test_send_paths_and_counters() {
     const std::vector<std::uint8_t> frame = make_frame(64);
     dispatch->submit(view_of(frame));
     CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
+    // send() 记账早于 on_sent：等 stats 追上再断言，避免偶发少 1（dispatch-repeat 的 flake）。
+    const bool first_settled = wait_for_stats(
+        harness, [](const probe::StatsSnapshot& current) {
+            return current.engines[0].sent.packets >= 1;
+        });
+    CHECK_TRUE(first_settled);
     probe::StatsSnapshot snapshot = harness.stats->snapshot();
     CHECK_EQ(snapshot.engines[0].sent.packets, static_cast<std::uint64_t>(1));
     CHECK_EQ(snapshot.engines[0].sent.bytes, static_cast<std::uint64_t>(64));
@@ -576,6 +597,12 @@ void test_send_paths_and_counters() {
     dispatch->submit(view_of(frame));
     CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 4; }));
     dispatch->check_once();
+    const bool mtu_settled = wait_for_stats(
+        harness, [](const probe::StatsSnapshot& current) {
+            return current.engines[0].mtu_errors.packets >= 2 &&
+                   current.engines[0].send_errors.packets >= 1;
+        });
+    CHECK_TRUE(mtu_settled);
     snapshot = harness.stats->snapshot();
     CHECK_EQ(snapshot.engines[0].mtu_errors.packets, static_cast<std::uint64_t>(2));
     CHECK_EQ(snapshot.engines[0].send_errors.packets, static_cast<std::uint64_t>(1));
@@ -628,6 +655,12 @@ void test_unavailable_engines_drop_per_engine() {
     dispatch->submit(view_of(frame));
     FakeSocket* dpi = harness.network.socket(0);
     CHECK_TRUE(wait_until([dpi] { return dpi != nullptr && dpi->sent_sizes.size() == 1; }));
+    const bool settled = wait_for_stats(harness, [](const probe::StatsSnapshot& current) {
+        return current.engines[0].sent.packets >= 1 &&
+               current.engines[1].unavailable_drops.packets >= 1 &&
+               current.engines[2].unavailable_drops.packets >= 1;
+    });
+    CHECK_TRUE(settled);
     const probe::StatsSnapshot snapshot = harness.stats->snapshot();
     CHECK_EQ(snapshot.engines[0].sent.packets, static_cast<std::uint64_t>(1));
     CHECK_EQ(snapshot.engines[1].unavailable_drops.packets, static_cast<std::uint64_t>(1));
@@ -1790,12 +1823,36 @@ void test_mtu_window_concurrent_read_write() {
     }
     CHECK_TRUE(valid_states);
     CHECK_TRUE(finished);  // 5 秒内必须完成
-    const probe::StatsSnapshot snapshot = harness.stats->snapshot();
     const std::size_t dpi_index = probe::engine_index(probe::Engine::kDpi);
-    // sent 只统计 kOk；EMSGSIZE 走 mtu_errors，两者之和才是全部发送尝试。
-    CHECK_TRUE(snapshot.engines[dpi_index].sent.packets +
-                   snapshot.engines[dpi_index].mtu_errors.packets >=
-               kTotal);
+    // 等 stats 追上（send() 的记录早于 on_sent），然后再做精确断言。
+    const auto attempts_of = [dpi_index](const probe::StatsSnapshot& snapshot) {
+        return snapshot.engines[dpi_index].sent.packets +
+               snapshot.engines[dpi_index].mtu_errors.packets;
+    };
+    const bool stats_settled = wait_for_stats(harness, [&attempts_of, kTotal](
+                                                      const probe::StatsSnapshot& snapshot) {
+        return attempts_of(snapshot) >= kTotal;
+    });
+    const probe::StatsSnapshot snapshot = harness.stats->snapshot();
+    if (!stats_settled || attempts_of(snapshot) != kTotal ||
+        snapshot.engines[dpi_index].unavailable_drops.packets != 0) {
+        std::printf("[dispatch] diag concurrent stats: attempts=%llu sent=%llu mtu_errors=%llu "
+                    "unavailable=%llu queue_drops=%llu settled=%d\n",
+                    static_cast<unsigned long long>(attempts_of(snapshot)),
+                    static_cast<unsigned long long>(snapshot.engines[dpi_index].sent.packets),
+                    static_cast<unsigned long long>(snapshot.engines[dpi_index].mtu_errors.packets),
+                    static_cast<unsigned long long>(
+                        snapshot.engines[dpi_index].unavailable_drops.packets),
+                    static_cast<unsigned long long>(snapshot.queue_drops.packets),
+                    stats_settled ? 1 : 0);
+    }
+    CHECK_TRUE(stats_settled);
+    // 每个发送尝试都必须有归属：kOk 进 sent、EMSGSIZE 进 mtu_errors；总和必须精确等于 kTotal。
+    CHECK_EQ(attempts_of(snapshot), static_cast<std::uint64_t>(kTotal));
+    // 全程应保持 available：任何 unavailable_drops / queue_drops 都说明中途被判为不可用或队列溢出。
+    CHECK_EQ(snapshot.engines[dpi_index].unavailable_drops.packets,
+             static_cast<std::uint64_t>(0));
+    CHECK_EQ(snapshot.queue_drops.packets, static_cast<std::uint64_t>(0));
     dispatch->stop();
 }
 

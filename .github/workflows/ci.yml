@@ -215,9 +215,9 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPROBE_WERROR=ON
       - name: Build
         run: cmake --build build --parallel "$(nproc)"
-      - name: Repeat dispatch test 20 times
+      - name: Repeat dispatch test 50 times
         run: |
-          ctest --test-dir build -R dispatch_dispatch_test --repeat until-fail:20 \
+          ctest --test-dir build -R dispatch_dispatch_test --repeat until-fail:50 \
             --output-on-failure --timeout 120
 
   runtime-verification:
