@@ -41,7 +41,26 @@ constexpr std::chrono::seconds kMtuResampleInterval{5};
 constexpr std::size_t kMtuWindowSize = 1000;
 constexpr std::size_t kMtuWindowMinSamples = 100;
 constexpr std::uint32_t kMtuWindowPermille = 10;   // 10‰ = 1%
-constexpr std::uint32_t kMtuWindowMinErrors = 3;   // 至少 3 次失败才算"有比例问题"   // 10‰ = 1%
+constexpr std::uint32_t kMtuWindowMinErrors = 3;   // 至少 3 次失败才算"有比例问题"
+
+// kSendFailing 进入日志的限频窗口：状态可能每轮健康检查都成立，但日志不能刷屏。
+// 只有日志被限频，状态与 detail 照常每轮更新（需求基线 §9.2"不许静默"）。
+constexpr std::int64_t kSendFailingLogIntervalMs = 30000;
+
+// 通用的"同 key 至少 N 秒一次"限流器。
+struct LogLimiter {
+    std::int64_t last_ms = 0;
+    bool logged = false;
+
+    bool allow(std::int64_t now_ms, std::int64_t min_interval_ms) noexcept {
+        if (logged && now_ms - last_ms < min_interval_ms) {
+            return false;
+        }
+        logged = true;
+        last_ms = now_ms;
+        return true;
+    }
+};   // 10‰ = 1%
 constexpr std::uint32_t kMtuBurstErrors = 100;
 constexpr std::size_t kMtuBurstBuckets = 10;       // 10 个 1 秒桶 = 10 秒
 
@@ -195,6 +214,10 @@ struct EngineSlot {
     std::unique_ptr<IPacketSocket> socket;
     std::uint32_t bound_ifindex = 0;
     std::string socket_error;
+
+    // kSendFailing 进入日志的三条分支各有独立限流器（由 send_log_mutex 保护）。
+    mutable std::mutex send_log_mutex;
+    std::array<LogLimiter, 3> send_failing_logs{};
 
     // EMSGSIZE 窗口（worker 线程写，health 线程读；由 mtu_window_mutex 保护）。
     mutable std::mutex mtu_window_mutex;
@@ -445,6 +468,7 @@ private:
         } else if (!socket_ready) {
             state = EngineState::kSendFailing;
             detail = "cannot open send socket: " + slot.socket_error;
+            log_send_failing(slot, 0, "cannot open send socket (" + slot.socket_error + ")");
         } else if (slot.consecutive_send_errors.load() >= threshold) {
             // 恢复路径（产品负责 A48 裁定）：进入 kSendFailing 后 available=false，
             // worker 不再发送，连续计数就永远清不了，只能靠本端消失兜底。
@@ -455,6 +479,9 @@ private:
                 state = EngineState::kSendFailing;
                 detail = "consecutive send failures reached threshold; will retry send socket "
                          "on next health check";
+                log_send_failing(slot, 1,
+                                 "consecutive send failures reached threshold; will retry send "
+                                 "socket on next health check");
             } else if (recover_send_side(slot)) {
                 slot.send_recovery_attempted.store(false);
                 logger_.log(LogLevel::kInfo,
@@ -465,6 +492,8 @@ private:
                 state = EngineState::kSendFailing;
                 detail = "consecutive send failures reached threshold; socket reopen failed: " +
                          slot.socket_error;
+                log_send_failing(slot, 2,
+                                 "send socket reopen failed (" + slot.socket_error + ")");
             }
         }
     }
@@ -606,6 +635,22 @@ private:
                            std::to_string(facts.burst) + " in last 10s; " +
                            kMtuMismatchHint;
         return text;
+    }
+
+    // 进入 kSendFailing 时的 error 级日志（按分支限频；状态与 detail 不受影响）。
+    void log_send_failing(EngineSlot& slot, std::size_t branch, const std::string& reason) {
+        {
+            std::lock_guard<std::mutex> guard(slot.send_log_mutex);
+            if (!slot.send_failing_logs[branch].allow(monotonic_now_millis(),
+                                                      kSendFailingLogIntervalMs)) {
+                return;
+            }
+        }
+        logger_.log(LogLevel::kError,
+                    "dispatch: engine " + std::string(engine_name(slot.status.engine)) +
+                        " (veth " + slot.local + ") entered send_failing: " + reason +
+                        "; consecutive_send_errors=" +
+                        std::to_string(slot.consecutive_send_errors.load()));
     }
 
     void set_veth_status(EngineSlot& slot, VethOpStatus status) {
