@@ -1109,6 +1109,9 @@ jobs:
           done
           echo "auto: dpi initial state=${state}"
           test "${state}" = "available"
+          initial_effective="$(curl -fsS http://127.0.0.1:18803/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .effective_mtu')"
+          echo "auto: initial effective_mtu=${initial_effective}"
+          test "${initial_effective}" -eq 1500
 
           sudo ip link set ndpi-out mtu 500
           sudo python3 - <<'PYSEND'
@@ -1224,6 +1227,9 @@ jobs:
           done
           echo "explicit: dpi initial state=${state}"
           test "${state}" = "available"
+          initial_effective="$(curl -fsS http://127.0.0.1:18804/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .effective_mtu')"
+          echo "explicit: initial effective_mtu=${initial_effective}"
+          test "${initial_effective}" -eq 1500
 
           sudo ip link set ndpi-out mtu 500
           sudo python3 - <<'PYSEND'
