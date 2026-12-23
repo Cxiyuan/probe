@@ -437,18 +437,22 @@ bool ethtool_unsupported(int error_code) {
     return error_code == EOPNOTSUPP || error_code == ENOTSUP;
 }
 
-const char* offload_feature_string(OffloadFeature feature) {
+std::vector<const char*> offload_feature_strings(OffloadFeature feature) {
     switch (feature) {
         case OffloadFeature::kGro:
-            return "rx-gro";
+            return {"rx-gro"};
         case OffloadFeature::kLro:
-            return nullptr;
+            return {};
         case OffloadFeature::kTso:
-            return "tx-tcp-segmentation";
+            // tcp-segmentation-offload 是 TSO/TSO6 及其 ECN/MangleID/ACCECN 变体的聚合；
+            // 只关 tx-tcp-segmentation 会留下其它位，外部仍显示 on。整族关闭。
+            return {"tx-tcp-segmentation", "tx-tcp6-segmentation",
+                    "tx-tcp-ecn-segmentation", "tx-tcp-mangleid-segmentation",
+                    "tx-tcp-accecn-segmentation"};
         case OffloadFeature::kGso:
-            return "tx-generic-segmentation";
+            return {"tx-generic-segmentation"};
     }
-    return nullptr;
+    return {};
 }
 
 struct FeatureLookup {
@@ -458,9 +462,8 @@ struct FeatureLookup {
     int error_code = 0;
 };
 
-FeatureLookup lookup_feature(int fd, const std::string& ifname, OffloadFeature feature) {
+FeatureLookup lookup_feature(int fd, const std::string& ifname, const char* wanted) {
     FeatureLookup result;
-    const char* wanted = offload_feature_string(feature);
     if (wanted == nullptr) {
         result.error_code = EINVAL;
         return result;
@@ -580,12 +583,29 @@ bool read_offload_feature(int fd, const std::string& ifname, OffloadFeature feat
         enabled = (flags & ETH_FLAG_LRO) != 0;
         return true;
     }
-    const FeatureLookup lookup = lookup_feature(fd, ifname, feature);
-    if (!lookup.found) {
-        error_code = lookup.error_code;
+
+    bool any_found = false;
+    for (const char* name : offload_feature_strings(feature)) {
+        const FeatureLookup lookup = lookup_feature(fd, ifname, name);
+        if (!lookup.found) {
+            if (!ethtool_unsupported(lookup.error_code)) {
+                error_code = lookup.error_code;
+                return false;
+            }
+            continue;
+        }
+        any_found = true;
+        bool bit_enabled = false;
+        if (!read_feature_bit(fd, ifname, lookup.index, lookup.blocks, bit_enabled, error_code)) {
+            return false;
+        }
+        enabled = enabled || bit_enabled;
+    }
+    if (!any_found) {
+        error_code = EOPNOTSUPP;
         return false;
     }
-    return read_feature_bit(fd, ifname, lookup.index, lookup.blocks, enabled, error_code);
+    return true;
 }
 
 std::string offload_error_message(const std::string& ifname, const char* action,
@@ -848,25 +868,43 @@ public:
                     offload_error_message(ifname, "disable", feature, error_code));
             }
         } else {
-            const FeatureLookup lookup = lookup_feature(socket_fd.get(), ifname, feature);
-            if (!lookup.found) {
-                if (ethtool_unsupported(lookup.error_code)) {
-                    log_offload_unsupported(logger_, ifname, feature, lookup.error_code);
-                    return OpResult::success();
+            bool any_found = false;
+            for (const char* name : offload_feature_strings(feature)) {
+                const FeatureLookup lookup = lookup_feature(socket_fd.get(), ifname, name);
+                if (!lookup.found) {
+                    if (!ethtool_unsupported(lookup.error_code)) {
+                        return OpResult::failure(
+                            offload_error_status(lookup.error_code),
+                            offload_error_message(ifname, "disable", feature,
+                                                  lookup.error_code));
+                    }
+                    continue;
                 }
-                return OpResult::failure(
-                    offload_error_status(lookup.error_code),
-                    offload_error_message(ifname, "disable", feature, lookup.error_code));
+                any_found = true;
+                bool bit_enabled = false;
+                if (!read_feature_bit(socket_fd.get(), ifname, lookup.index, lookup.blocks,
+                                      bit_enabled, error_code)) {
+                    return OpResult::failure(
+                        offload_error_status(error_code),
+                        offload_error_message(ifname, "disable", feature, error_code));
+                }
+                if (!bit_enabled) {
+                    continue;
+                }
+                if (!set_feature_bit(socket_fd.get(), ifname, lookup.index, lookup.blocks, false,
+                                     error_code)) {
+                    if (ethtool_unsupported(error_code)) {
+                        log_offload_unsupported(logger_, ifname, feature, error_code);
+                        return OpResult::success();
+                    }
+                    return OpResult::failure(
+                        offload_error_status(error_code),
+                        offload_error_message(ifname, "disable", feature, error_code));
+                }
             }
-            if (!set_feature_bit(socket_fd.get(), ifname, lookup.index, lookup.blocks, false,
-                                 error_code)) {
-                if (ethtool_unsupported(error_code)) {
-                    log_offload_unsupported(logger_, ifname, feature, error_code);
-                    return OpResult::success();
-                }
-                return OpResult::failure(
-                    offload_error_status(error_code),
-                    offload_error_message(ifname, "disable", feature, error_code));
+            if (!any_found) {
+                log_offload_unsupported(logger_, ifname, feature, EOPNOTSUPP);
+                return OpResult::success();
             }
         }
 
