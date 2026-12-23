@@ -1386,7 +1386,10 @@ jobs:
             sudo kill -TERM "${traffic_pid}" 2>/dev/null || true
             sudo pkill -TERM -f "${RUNNER_TEMP}/blast.py" 2>/dev/null || true
             echo "stop-latency round ${round}: elapsed_ms=${elapsed_ms}"
-            test "${elapsed_ms}" -le 2000
+            if [ "${elapsed_ms}" -gt 2000 ]; then
+              echo "stop-latency round ${round}: stop took ${elapsed_ms}ms > 2000ms" >&2
+              exit 1
+            fi
 
             summary="$(grep -E 'summary: .*; dpi sent [0-9]+/' "${log}" | tail -1 || true)"
             echo "stop-latency round ${round}: ${summary}"
