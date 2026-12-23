@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include "shutdown_summary.hpp"
 #include "veth_mtu.hpp"
 
 namespace probe {
@@ -258,20 +259,7 @@ void App::log_summary() {
     if (!stats_) {
         return;
     }
-    const StatsSnapshot snapshot = stats_->snapshot();
-    std::ostringstream out;
-    out << "summary: captured " << snapshot.captured.packets << " pkt/" << snapshot.captured.bytes
-        << " B, matched " << snapshot.matched.packets << ", filtered_out "
-        << snapshot.filtered_out.packets << ", accepted " << snapshot.accepted.packets
-        << ", queue_drops " << snapshot.queue_drops.packets << ", all_down_drops "
-        << snapshot.all_down_drops.packets;
-    for (std::size_t i = 0; i < kEngineCount; ++i) {
-        const auto& counters = snapshot.engines[i];
-        out << "; " << engine_name(static_cast<Engine>(i)) << " sent " << counters.sent.packets
-            << "/" << counters.sent.bytes << " B, errors " << counters.send_errors.packets
-            << ", unavailable_drops " << counters.unavailable_drops.packets;
-    }
-    logger_.log(LogLevel::kInfo, out.str());
+    logger_.log(LogLevel::kInfo, format_shutdown_summary(stats_->snapshot()));
 }
 
 }  // namespace probe
