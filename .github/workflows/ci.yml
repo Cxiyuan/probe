@@ -172,8 +172,26 @@ jobs:
             --suppress='*:*third_party*' \
             -I src/framework/include -I src/framework/third_party \
             "${sources[@]}"
-      - name: Unit tests
-        run: ctest --test-dir build --output-on-failure
+      - name: Unit tests (per-test timeout 120s)
+        run: |
+          set -euo pipefail
+          ctest --test-dir build --output-on-failure --timeout 120 \
+            --output-junit "${GITHUB_WORKSPACE}/junit.xml"
+      - name: Upload JUnit on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-test-junit
+          path: junit.xml
+          if-no-files-found: warn
+      - name: Show JUnit on failure
+        if: failure()
+        run: |
+          if [ -f junit.xml ]; then
+            cat junit.xml
+          else
+            echo "junit.xml missing; ctest may have failed before writing it"
+          fi
 
   runtime-verification:
     name: runtime-verification (root + /xbits)
