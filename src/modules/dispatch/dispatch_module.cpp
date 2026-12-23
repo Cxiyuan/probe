@@ -243,8 +243,14 @@ public:
             worker_thread_ = std::thread(&Dispatch::worker_loop, this);
             health_thread_ = std::thread(&Dispatch::health_loop, this);
         } catch (const std::exception& error) {
-            worker_stop_.store(true);
-            health_stop_.store(true);
+            {
+                std::lock_guard<std::mutex> queue_guard(queue_mutex_);
+                worker_stop_.store(true);
+            }
+            {
+                std::lock_guard<std::mutex> health_guard(health_mutex_);
+                health_stop_.store(true);
+            }
             queue_cv_.notify_all();
             health_cv_.notify_all();
             if (worker_thread_.joinable()) {
@@ -269,12 +275,21 @@ public:
             running_ = false;
             stopped_.store(true);
         }
-        worker_stop_.store(true);
+        // 置标志必须在持锁状态下完成，再在锁外通知：
+        // 否则可能出现"等待方刚检查完谓词、尚未进入等待"时通知丢失，
+        // 工作线程就会永久停在条件变量上，join() 随之永久阻塞（item 305 的挂死形态）。
+        {
+            std::lock_guard<std::mutex> guard(queue_mutex_);
+            worker_stop_.store(true);
+        }
         queue_cv_.notify_all();
         if (worker_thread_.joinable()) {
             worker_thread_.join();
         }
-        health_stop_.store(true);
+        {
+            std::lock_guard<std::mutex> guard(health_mutex_);
+            health_stop_.store(true);
+        }
         health_cv_.notify_all();
         if (health_thread_.joinable()) {
             health_thread_.join();
@@ -758,14 +773,23 @@ private:
 
     void health_loop() {
         const int interval_ms = std::max(1, static_cast<int>(config_.health_interval_ms));
+        // 分片等待：即使通知丢失（谓词已检查、未进入等待），最多滞留 slice 毫秒就重查一次，
+        // 不会出现"要等满整个 health_interval_ms（默认 1s、测试里可到 1 小时）才能退出"。
+        const int slice_ms = std::min(interval_ms, 100);
+        int waited_ms = 0;
         while (true) {
             std::unique_lock<std::mutex> lock(health_mutex_);
             const bool stopping = health_cv_.wait_for(
-                lock, std::chrono::milliseconds(interval_ms), [this] { return health_stop_.load(); });
+                lock, std::chrono::milliseconds(slice_ms), [this] { return health_stop_.load(); });
             lock.unlock();
             if (stopping) {
                 return;
             }
+            waited_ms += slice_ms;
+            if (waited_ms < interval_ms) {
+                continue;
+            }
+            waited_ms = 0;
             check_once_locked();
         }
     }
@@ -775,7 +799,14 @@ private:
             std::vector<std::uint8_t> frame;
             {
                 std::unique_lock<std::mutex> lock(queue_mutex_);
-                queue_cv_.wait(lock, [this] { return !queue_.empty() || worker_stop_.load(); });
+                // 有上限的等待（100ms）：即使 stop() 的通知与 wait 竞争丢失，
+                // 工作线程也会自己醒来看一眼 worker_stop_，不会永久挂住导致 join() 卡死。
+                const bool woke = queue_cv_.wait_for(
+                    lock, std::chrono::milliseconds(100),
+                    [this] { return !queue_.empty() || worker_stop_.load(); });
+                if (!woke) {
+                    continue;  // 超时且无帧：回去重新检查（含 worker_stop_）
+                }
                 if (queue_.empty()) {
                     if (worker_stop_.load()) {
                         return;

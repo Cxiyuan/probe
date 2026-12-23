@@ -2,7 +2,9 @@
 // 全部状态用伪造 INetworkSystem/IPacketSocket + check_once() 确定性触发，不用 sleep 轮询状态；
 // 只有"帧是否真的被发出去"这类跨线程断言才做有上限的短暂轮询。
 
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -1750,9 +1752,49 @@ void test_mtu_window_concurrent_read_write() {
     dispatch->stop();
 }
 
+// item 305：stop() 必须每次都能在有界时间内返回（历史上这里是 20 分钟挂死点）。
+// 用测试里最坏的配置（health_interval_ms = 1 小时）复现当初的丢失唤醒场景，连做 20 轮。
+void test_stop_is_bounded_and_repeatable() {
+    constexpr int kRounds = 20;
+    constexpr auto kDeadline = std::chrono::milliseconds(2000);
+    for (int round = 0; round < kRounds; ++round) {
+        Harness harness;
+        probe::DispatchConfig config = base_config();  // health_interval_ms = 3600000
+        config.queue_capacity = 64;
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+        if (!dispatch) {
+            return;
+        }
+        CHECK_TRUE(dispatch->start().ok());
+        harness.network.set_carrier("ndpi-out", true);
+        dispatch->check_once();
+        dispatch->submit(view_of(make_frame(64)));
+        const auto begin = std::chrono::steady_clock::now();
+        dispatch->stop();
+        const auto elapsed = std::chrono::steady_clock::now() - begin;
+        if (elapsed > kDeadline) {
+            std::printf("[dispatch] diag stop: round=%d elapsed_ms=%lld\n", round,
+                        static_cast<long long>(
+                            std::chrono::duration_cast<std::chrono::milliseconds>(elapsed)
+                                .count()));
+            report_failure(__FILE__, __LINE__, "stop() exceeded its deadline");
+        }
+        // 幂等：再停一次也不许卡。
+        dispatch->stop();
+    }
+}
+
+}  // namespace
+
+// 全局看门狗：任何用例若把进程挂住，宁可 2 分钟内失败并指名用例，
+// 也不要让 ctest/CI job 吃满 20 分钟超时（item 305）。
+namespace {
+std::atomic<const char*> g_current_case{nullptr};
+std::atomic<bool> g_suite_finished{false};
 }  // namespace
 
 void run_case(const char* name, void (*function)()) {
+    g_current_case.store(name);
     std::printf("[dispatch] running %s\n", name);
     std::fflush(stdout);
     function();
@@ -1761,6 +1803,20 @@ void run_case(const char* name, void (*function)()) {
 }
 
 int main() {
+    std::thread watchdog([] {
+        for (int tick = 0; tick < 240; ++tick) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            if (g_suite_finished.load()) {
+                return;
+            }
+        }
+        const char* stuck = g_current_case.load();
+        std::printf("[dispatch] WATCHDOG: suite exceeded 120s, stuck after %s\n",
+                    stuck == nullptr ? "(startup)" : stuck);
+        std::fflush(stdout);
+        std::_Exit(4);
+    });
+    watchdog.detach();
     // 用例卡住时能在 CI 日志里看到最后一条，stdout 不做全缓冲。
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     run_case("test_ensure_creates_pair_and_configures_local_only", &test_ensure_creates_pair_and_configures_local_only);
@@ -1800,10 +1856,12 @@ int main() {
     run_case("test_mtu_window_evicts_old_samples", &test_mtu_window_evicts_old_samples);
     run_case("test_mtu_window_burst_expires_on_read", &test_mtu_window_burst_expires_on_read);
     run_case("test_mtu_window_concurrent_read_write", &test_mtu_window_concurrent_read_write);
+    run_case("test_stop_is_bounded_and_repeatable", &test_stop_is_bounded_and_repeatable);
     run_case("test_mtu_window_detects_interleaved_loss", &test_mtu_window_detects_interleaved_loss);
     run_case("test_mtu_window_ignores_low_loss_rate", &test_mtu_window_ignores_low_loss_rate);
     run_case("test_mtu_window_resets_after_recovery", &test_mtu_window_resets_after_recovery);
 
+    g_suite_finished.store(true);
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);
         return 1;

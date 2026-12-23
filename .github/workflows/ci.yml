@@ -175,6 +175,29 @@ jobs:
       - name: Unit tests
         run: ctest --test-dir build --output-on-failure
 
+  dispatch-repeat:
+    # item 305：dispatch 单测历史上的挂死不可复现，单独压测 20 轮作为证据。
+    # 只跑 dispatch 一个测试；--timeout 120 保证挂起快速失败并指名用例。
+    # 这是新增的独立 job，不改动上面的 build-test 与其它 job。
+    name: dispatch-repeat
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DPROBE_WERROR=ON
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+      - name: Repeat dispatch test 20 times
+        run: |
+          ctest --test-dir build -R dispatch_dispatch_test --repeat until-fail:20 \
+            --output-on-failure --timeout 120
+
   runtime-verification:
     name: runtime-verification (root + /xbits)
     runs-on: ubuntu-24.04
