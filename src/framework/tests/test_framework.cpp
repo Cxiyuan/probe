@@ -14,6 +14,7 @@
 
 #include "logger.hpp"
 #include "probe/config.hpp"
+#include "shutdown_summary.hpp"
 #include "probe/network.hpp"
 #include "probe/types.hpp"
 #include "probe/wire.hpp"
@@ -589,6 +590,24 @@ void test_wire_helpers() {
     CHECK(probe::wire::u8(bytes32) == 0xde);
 }
 
+void test_shutdown_summary_fields() {
+    probe::StatsSnapshot snapshot;
+    auto& suricata = snapshot.engines[probe::engine_index(probe::Engine::kSuricata)];
+    suricata.sent.packets = 2507120;
+    suricata.sent.bytes = 2298664496;
+    suricata.send_errors.packets = 19580;
+    suricata.mtu_errors.packets = 147816;
+    suricata.unavailable_drops.packets = 1257;
+
+    const std::string summary = probe::format_shutdown_summary(snapshot);
+    const std::string expected =
+        "suricata sent 2507120/2298664496 B, send_errors 19580, mtu_errors 147816, "
+        "unavailable_drops 1257";
+    CHECK(summary.find(expected) != std::string::npos);
+    CHECK(summary.find("mtu_errors 147816") != std::string::npos);
+    CHECK(summary.find("send_errors 19580") != std::string::npos);
+}
+
 void test_engine_names() {
     CHECK(std::string(probe::engine_name(probe::Engine::kSuricata)) == "suricata");
     probe::Engine engine = probe::Engine::kDpi;
@@ -613,6 +632,7 @@ int main() {
     test_veth_mtu_resolution();
     test_rule_service();
     test_wire_helpers();
+    test_shutdown_summary_fields();
     test_engine_names();
 
     if (g_failures != 0) {
