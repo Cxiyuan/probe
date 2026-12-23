@@ -454,6 +454,7 @@ const char* offload_feature_string(OffloadFeature feature) {
 struct FeatureLookup {
     bool found = false;
     std::uint32_t index = 0;
+    std::uint32_t blocks = 0;
     int error_code = 0;
 };
 
@@ -487,6 +488,7 @@ FeatureLookup lookup_feature(int fd, const std::string& ifname, OffloadFeature f
         result.error_code = EOPNOTSUPP;
         return result;
     }
+    result.blocks = (count + 31) / 32;
 
     const std::size_t string_bytes =
         static_cast<std::size_t>(count) * static_cast<std::size_t>(ETH_GSTRING_LEN);
@@ -520,9 +522,8 @@ FeatureLookup lookup_feature(int fd, const std::string& ifname, OffloadFeature f
     return result;
 }
 
-bool read_feature_bit(int fd, const std::string& ifname, std::uint32_t index, bool& enabled,
-                      int& error_code) {
-    const std::uint32_t blocks = index / 32 + 1;
+bool read_feature_bit(int fd, const std::string& ifname, std::uint32_t index,
+                      std::uint32_t blocks, bool& enabled, int& error_code) {
     std::vector<std::uint32_t> storage(
         (sizeof(ethtool_gfeatures) + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t) +
         blocks * 4);
@@ -546,9 +547,8 @@ bool read_feature_bit(int fd, const std::string& ifname, std::uint32_t index, bo
     return true;
 }
 
-bool set_feature_bit(int fd, const std::string& ifname, std::uint32_t index, bool enabled,
-                     int& error_code) {
-    const std::uint32_t blocks = index / 32 + 1;
+bool set_feature_bit(int fd, const std::string& ifname, std::uint32_t index,
+                     std::uint32_t blocks, bool enabled, int& error_code) {
     std::vector<std::uint32_t> storage(
         (sizeof(ethtool_sfeatures) + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t) +
         blocks * 4);
@@ -585,7 +585,7 @@ bool read_offload_feature(int fd, const std::string& ifname, OffloadFeature feat
         error_code = lookup.error_code;
         return false;
     }
-    return read_feature_bit(fd, ifname, lookup.index, enabled, error_code);
+    return read_feature_bit(fd, ifname, lookup.index, lookup.blocks, enabled, error_code);
 }
 
 std::string offload_error_message(const std::string& ifname, const char* action,
@@ -858,7 +858,8 @@ public:
                     offload_error_status(lookup.error_code),
                     offload_error_message(ifname, "disable", feature, lookup.error_code));
             }
-            if (!set_feature_bit(socket_fd.get(), ifname, lookup.index, false, error_code)) {
+            if (!set_feature_bit(socket_fd.get(), ifname, lookup.index, lookup.blocks, false,
+                                 error_code)) {
                 if (ethtool_unsupported(error_code)) {
                     log_offload_unsupported(logger_, ifname, feature, error_code);
                     return OpResult::success();
