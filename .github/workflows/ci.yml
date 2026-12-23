@@ -230,7 +230,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libsqlite3-dev jq ethtool
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev jq ethtool util-linux
       - name: Build
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -823,3 +823,227 @@ jobs:
           run_case zero 18796 1500
           run_case positive 18797 500
           echo "real EMSGSIZE accounting verification passed"
+      - name: Verify offload EPERM is a clear startup failure
+        run: |
+          set -euo pipefail
+          cleanup() {
+            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo ip link del probe-perm-a 2>/dev/null || true
+            sudo rm -rf /xbits
+          }
+          trap cleanup EXIT
+
+          sudo ip link del probe-perm-a 2>/dev/null || true
+          sudo ip link add probe-perm-a type veth peer name probe-perm-b
+          sudo ip link set probe-perm-a up
+          sudo ip link set probe-perm-b up
+          sudo ethtool -K probe-perm-a gro on 2>/dev/null || true
+          sudo ethtool -K probe-perm-a tso on 2>/dev/null || true
+          sudo ethtool -K probe-perm-a gso on 2>/dev/null || true
+
+          enabled=false
+          for label in generic-receive-offload tcp-segmentation-offload generic-segmentation-offload; do
+            value="$(sudo ethtool -k probe-perm-a | awk -F': ' -v label="$label" '$1 == label {print $2; exit}')"
+            echo "probe-perm-a ${label}=${value:-<missing>}"
+            if [ "${value%% *}" = "on" ]; then
+              enabled=true
+            fi
+          done
+          test "${enabled}" = "true"
+
+          sudo rm -rf /xbits
+          set +e
+          # shellcheck disable=SC2024
+          sudo setpriv --bounding-set=-net_admin --inh-caps=-net_admin --ambient-caps=-net_admin \
+            ./build/probe-interface --iface probe-perm-a --api 127.0.0.1:18798 \
+            >"${RUNNER_TEMP}/probe-eperm.log" 2>&1
+          rc=$?
+          set -e
+          cat "${RUNNER_TEMP}/probe-eperm.log"
+          echo "offload EPERM: exit=${rc}"
+          test "${rc}" -ne 0
+          grep -q 'ifname=probe-perm-a' "${RUNNER_TEMP}/probe-eperm.log"
+          grep -Eq 'Operation not permitted|permission|errno=1' "${RUNNER_TEMP}/probe-eperm.log"
+
+      - name: Verify veth name conflict is non-fatal and recovers
+        run: |
+          set -euo pipefail
+          engine_veths=(ndpi-out suricata-out zeek-out)
+          cleanup() {
+            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo ip link del ndpi-in 2>/dev/null || true
+            for name in "${engine_veths[@]}"; do
+              sudo ip link del "${name}" 2>/dev/null || true
+            done
+            sudo ip link del probe-name-a 2>/dev/null || true
+            sudo rm -rf /xbits
+          }
+          trap cleanup EXIT
+
+          for name in "${engine_veths[@]}"; do
+            sudo ip link del "${name}" 2>/dev/null || true
+          done
+          sudo ip link del ndpi-in 2>/dev/null || true
+          sudo ip link add probe-name-a type veth peer name probe-name-b
+          sudo ip link set probe-name-a up
+          sudo ip link set probe-name-b up
+          sudo ethtool -K probe-name-a gro off 2>/dev/null || true
+          sudo ethtool -K probe-name-a tso off 2>/dev/null || true
+          sudo ethtool -K probe-name-a gso off 2>/dev/null || true
+          sudo ip link add ndpi-in type dummy
+
+          sudo rm -rf /xbits
+          # shellcheck disable=SC2024
+          # shellcheck disable=SC2024
+          sudo timeout --signal=TERM 30s ./build/probe-interface --iface probe-name-a \
+            --api 127.0.0.1:18799 >"${RUNNER_TEMP}/probe-name.log" 2>&1 &
+          app_pid=$!
+          ready=false
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18799/api/v1/health >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            if ! sudo kill -0 "${app_pid}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          test "${ready}" = "true"
+          status="$(curl -fsS http://127.0.0.1:18799/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .veth_status')"
+          echo "name-conflict dpi veth_status=${status}"
+          test "${status}" = "name_conflict"
+          grep -q 'peer name ndpi-in is taken by another device' "${RUNNER_TEMP}/probe-name.log"
+          sudo kill -0 "${app_pid}" 2>/dev/null
+
+          sudo ip link del ndpi-in
+          recovered=false
+          for _ in $(seq 1 60); do
+            status="$(curl -fsS http://127.0.0.1:18799/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .veth_status')"
+            if [ "${status}" = "ok" ]; then
+              recovered=true
+              break
+            fi
+            sleep 0.25
+          done
+          echo "name-conflict retry dpi veth_status=${status}"
+          test "${recovered}" = "true"
+          grep -q 'created veth pair ndpi-out <-> ndpi-in' "${RUNNER_TEMP}/probe-name.log"
+          sudo kill -0 "${app_pid}" 2>/dev/null
+
+          sudo kill -TERM "${app_pid}" 2>/dev/null || true
+          wait "${app_pid}" 2>/dev/null || true
+          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+
+      - name: Verify missing CAP_NET_ADMIN leaves process alive
+        run: |
+          set -euo pipefail
+          engine_veths=(ndpi-out suricata-out zeek-out)
+          cleanup() {
+            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            for name in "${engine_veths[@]}"; do
+              sudo ip link del "${name}" 2>/dev/null || true
+            done
+            sudo ip link del probe-cap-a 2>/dev/null || true
+            sudo rm -rf /xbits
+          }
+          trap cleanup EXIT
+
+          for name in "${engine_veths[@]}"; do
+            sudo ip link del "${name}" 2>/dev/null || true
+          done
+          sudo ip link add probe-cap-a type veth peer name probe-cap-b
+          sudo ip link set probe-cap-a up
+          sudo ip link set probe-cap-b up
+          sudo ethtool -K probe-cap-a gro off 2>/dev/null || true
+          sudo ethtool -K probe-cap-a tso off 2>/dev/null || true
+          sudo ethtool -K probe-cap-a gso off 2>/dev/null || true
+
+          sudo rm -rf /xbits
+          # shellcheck disable=SC2024
+          # shellcheck disable=SC2024
+          sudo timeout --signal=TERM 30s setpriv --bounding-set=-net_admin \
+            --inh-caps=-net_admin --ambient-caps=-net_admin ./build/probe-interface \
+            --iface probe-cap-a --api 127.0.0.1:18800 \
+            >"${RUNNER_TEMP}/probe-no-cap.log" 2>&1 &
+          app_pid=$!
+          ready=false
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18800/api/v1/health >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            if ! sudo kill -0 "${app_pid}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          test "${ready}" = "true"
+          status="$(curl -fsS http://127.0.0.1:18800/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .veth_status')"
+          echo "no-cap dpi veth_status=${status}"
+          test "${status}" = "permission_denied"
+          grep -q 'permission_denied' "${RUNNER_TEMP}/probe-no-cap.log"
+          grep -q 'Operation not permitted' "${RUNNER_TEMP}/probe-no-cap.log"
+          sudo kill -0 "${app_pid}" 2>/dev/null
+
+          sudo kill -TERM "${app_pid}" 2>/dev/null || true
+          wait "${app_pid}" 2>/dev/null || true
+          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+
+      - name: Verify missing ip keeps process alive as unsupported
+        run: |
+          set -euo pipefail
+          engine_veths=(ndpi-out suricata-out zeek-out)
+          cleanup() {
+            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            for name in "${engine_veths[@]}"; do
+              sudo ip link del "${name}" 2>/dev/null || true
+            done
+            sudo ip link del probe-ip-a 2>/dev/null || true
+            sudo rm -rf /xbits
+          }
+          trap cleanup EXIT
+
+          for name in "${engine_veths[@]}"; do
+            sudo ip link del "${name}" 2>/dev/null || true
+          done
+          sudo ip link add probe-ip-a type veth peer name probe-ip-b
+          sudo ip link set probe-ip-a up
+          sudo ip link set probe-ip-b up
+          sudo ethtool -K probe-ip-a gro off 2>/dev/null || true
+          sudo ethtool -K probe-ip-a tso off 2>/dev/null || true
+          sudo ethtool -K probe-ip-a gso off 2>/dev/null || true
+
+          sudo rm -rf /xbits
+          # shellcheck disable=SC2024
+          # shellcheck disable=SC2024
+          sudo timeout --signal=TERM 30s env PATH=/nonexistent ./build/probe-interface \
+            --iface probe-ip-a --api 127.0.0.1:18801 \
+            >"${RUNNER_TEMP}/probe-no-ip.log" 2>&1 &
+          app_pid=$!
+          ready=false
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18801/api/v1/health >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            if ! sudo kill -0 "${app_pid}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          test "${ready}" = "true"
+          status="$(curl -fsS http://127.0.0.1:18801/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .veth_status')"
+          echo "no-ip dpi veth_status=${status}"
+          test "${status}" = "unsupported"
+          grep -q 'ip command unavailable' "${RUNNER_TEMP}/probe-no-ip.log"
+          grep -q 'create veth pair failed (unsupported)' "${RUNNER_TEMP}/probe-no-ip.log"
+          sudo kill -0 "${app_pid}" 2>/dev/null
+
+          sudo kill -TERM "${app_pid}" 2>/dev/null || true
+          wait "${app_pid}" 2>/dev/null || true
+          sudo pkill -TERM -x probe-interface 2>/dev/null || true
