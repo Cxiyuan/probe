@@ -177,6 +177,10 @@ jobs:
           set -euo pipefail
           ctest --test-dir build --output-on-failure --timeout 120 \
             --output-junit "${GITHUB_WORKSPACE}/junit.xml"
+      - name: Verify kSendFailing seam (IPacketSocket injection)
+        run: |
+          set -euo pipefail
+          ctest --test-dir build -R '^integration_send_failing_test$' -V
       - name: Upload JUnit on failure
         if: failure()
         uses: actions/upload-artifact@v4
