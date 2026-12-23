@@ -499,13 +499,27 @@ jobs:
           iface="$(ip -br link | awk '$1 != "lo" {print $1; exit}')"
           test -n "${iface}"
           echo "offload test interface=${iface}"
-          enabled_any=false
           for feature in gro tso gso; do
             if sudo ethtool -K "${iface}" "${feature}" on 2>/dev/null; then
-              enabled_any=true
+              echo "enabled ${feature} for offload probe"
+            else
+              echo "cannot enable ${feature}; continue (unsupported is allowed)"
             fi
           done
-          test "${enabled_any}" = "true"
+
+          offload_value() {
+            sudo ethtool -k "$1" | awk -F': ' -v label="$2" '$1 == label {print $2; exit}'
+          }
+          labels=(generic-receive-offload large-receive-offload \
+            tcp-segmentation-offload generic-segmentation-offload)
+          any_on_before=false
+          for label in "${labels[@]}"; do
+            value="$(offload_value "${iface}" "${label}")"
+            echo "before ${label}=${value:-<missing>}"
+            if [ "${value%% *}" = "on" ]; then
+              any_on_before=true
+            fi
+          done
 
           sudo rm -rf /xbits
           # shellcheck disable=SC2024
@@ -530,19 +544,98 @@ jobs:
           fi
           curl -fsS http://127.0.0.1:18794/api/v1/health >/dev/null
           cat "${RUNNER_TEMP}/probe-offload.log"
-          grep -q 'capture: disabled offload on' "${RUNNER_TEMP}/probe-offload.log"
+          if [ "${any_on_before}" = "true" ]; then
+            grep -q 'capture: disabled offload on' "${RUNNER_TEMP}/probe-offload.log"
+          else
+            echo "no offload was on before startup; disabled log not required"
+          fi
 
           # capture 在 open 内完成 disable 后还会 query 复读四项全 false，health 成功即
-          # 说明复读通过。ethtool 的人类可读标签再做一次外部确认。
-          for label in generic-receive-offload large-receive-offload \
-            tcp-segmentation-offload generic-segmentation-offload; do
-            line="$(sudo ethtool -k "${iface}" | grep -E "^${label}:" || true)"
-            echo "${line}"
-            test -n "${line}"
-            grep -q 'off' <<<"${line}"
+          # 说明复读通过。ethtool 的人类可读标签按“名字完全相等 + 值 token 完全相等”
+          # 再确认一次；禁止整行子串 grep（tcp-segmentation-offload 名字里就含 off）。
+          for label in "${labels[@]}"; do
+            value="$(offload_value "${iface}" "${label}")"
+            echo "after ${label}=${value:-<missing>}"
+            test -n "${value}"
+            case "${value}" in
+              off|"off [fixed]") ;;
+              *)
+                echo "offload not off: ${label}=${value}" >&2
+                exit 1
+                ;;
+            esac
           done
 
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
           sudo pkill -TERM -x probe-interface 2>/dev/null || true
           echo "real-interface offload verification passed"
+      - name: Verify TSO/TSO6 family on a real veth
+        run: |
+          set -euo pipefail
+          suffix="${GITHUB_RUN_ID: -6}"
+          local_if="of${suffix}l"
+          peer_if="of${suffix}p"
+          cleanup() {
+            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo ip link del "${local_if}" 2>/dev/null || true
+            sudo rm -rf /xbits
+          }
+          trap cleanup EXIT
+
+          sudo ip link add "${local_if}" type veth peer name "${peer_if}"
+          sudo ip link set "${local_if}" up
+          sudo ip link set "${peer_if}" up
+          sudo ethtool -K "${local_if}" tso on 2>/dev/null || true
+          sudo ethtool -K "${local_if}" gso on 2>/dev/null || true
+          sudo ethtool -K "${local_if}" gro on 2>/dev/null || true
+
+          offload_value() {
+            sudo ethtool -k "$1" | awk -F': ' -v label="$2" '$1 == label {print $2; exit}'
+          }
+          before="$(offload_value "${local_if}" tcp-segmentation-offload)"
+          echo "veth ${local_if} before tcp-segmentation-offload=${before:-<missing>}"
+          test "${before%% *}" = "on"
+
+          sudo rm -rf /xbits
+          # shellcheck disable=SC2024
+          sudo timeout --signal=TERM 20s ./build/probe-interface --iface "${local_if}" \
+            --api 127.0.0.1:18795 >"${RUNNER_TEMP}/probe-veth-offload.log" 2>&1 &
+          app_pid=$!
+          ready=false
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18795/api/v1/health >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            if ! sudo kill -0 "${app_pid}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "${ready}" != "true" ]; then
+            echo "veth offload startup failed" >&2
+            cat "${RUNNER_TEMP}/probe-veth-offload.log" >&2 || true
+            exit 1
+          fi
+          cat "${RUNNER_TEMP}/probe-veth-offload.log"
+          grep -q 'capture: disabled offload on' "${RUNNER_TEMP}/probe-veth-offload.log"
+
+          for label in generic-receive-offload large-receive-offload \
+            tcp-segmentation-offload generic-segmentation-offload; do
+            value="$(offload_value "${local_if}" "${label}")"
+            echo "veth after ${label}=${value:-<missing>}"
+            test -n "${value}"
+            case "${value}" in
+              off|"off [fixed]") ;;
+              *)
+                echo "veth offload not off: ${label}=${value}" >&2
+                exit 1
+                ;;
+            esac
+          done
+
+          sudo kill -TERM "${app_pid}" 2>/dev/null || true
+          wait "${app_pid}" 2>/dev/null || true
+          echo "veth TSO/TSO6 family verification passed"
