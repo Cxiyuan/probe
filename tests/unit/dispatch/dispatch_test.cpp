@@ -10,6 +10,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -59,6 +60,41 @@ void report_failure(const char* file, int line, const std::string& message) {
 class NullLogger final : public probe::ILogger {
 public:
     void log(probe::LogLevel, const std::string&) override {}
+};
+
+// 记录日志，用于断言"进入 kSendFailing 必须打 error 日志 + 限频"（item 338）。
+class CapturingLogger final : public probe::ILogger {
+public:
+    void log(probe::LogLevel level, const std::string& message) override {
+        std::lock_guard<std::mutex> guard(mutex_);
+        entries_.emplace_back(level, message);
+    }
+
+    std::size_t count(probe::LogLevel level, const std::string& needle) const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        std::size_t total = 0;
+        for (const auto& entry : entries_) {
+            if (entry.first == level && entry.second.find(needle) != std::string::npos) {
+                ++total;
+            }
+        }
+        return total;
+    }
+
+    std::size_t count_any_level(const std::string& needle) const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        std::size_t total = 0;
+        for (const auto& entry : entries_) {
+            if (entry.second.find(needle) != std::string::npos) {
+                ++total;
+            }
+        }
+        return total;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<std::pair<probe::LogLevel, std::string>> entries_;
 };
 
 struct FakeLink {
@@ -273,11 +309,22 @@ public:
 struct Harness {
     FakeNetwork network;
     NullLogger logger;
+    CapturingLogger capture;
     std::unique_ptr<probe::IStats> stats;
 
     Harness() {
         std::string error;
         stats = probe::create_stats(logger, error);
+    }
+
+    std::unique_ptr<probe::IDispatch> make_logged(const probe::DispatchConfig& config) {
+        std::string error;
+        std::unique_ptr<probe::IDispatch> dispatch =
+            probe::create_dispatch(config, network, *stats, capture, error);
+        if (!dispatch) {
+            report_failure(__FILE__, __LINE__, "create_dispatch failed: " + error);
+        }
+        return dispatch;
     }
 
     std::unique_ptr<probe::IDispatch> make(const probe::DispatchConfig& config) {
@@ -1784,6 +1831,110 @@ void test_stop_is_bounded_and_repeatable() {
     }
 }
 
+// item 338：进入 kSendFailing 的三条分支必须各打一条 error 级日志，并限频。
+void test_send_failing_logs_with_rate_limit() {
+    // 分支 1：打不开 send socket
+    {
+        Harness harness;
+        harness.network.fail_open_packet_socket = true;
+        probe::DispatchConfig config = base_config();
+        config.send_error_degrade_threshold = 2;
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make_logged(config);
+        if (!dispatch) {
+            return;
+        }
+        CHECK_TRUE(dispatch->start().ok());
+        harness.network.set_carrier("ndpi-out", true);
+        dispatch->check_once();
+        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
+        const std::string needle = "entered send_failing: cannot open send socket";
+        CHECK_EQ(harness.capture.count(probe::LogLevel::kError, needle),
+                 static_cast<std::size_t>(1));
+        CHECK_TRUE(harness.capture.count(probe::LogLevel::kError, "engine dpi") >= 1);
+        CHECK_TRUE(harness.capture.count(probe::LogLevel::kError, "veth ndpi-out") >= 1);
+        // 限频：状态照常每轮成立，但日志不刷屏。
+        dispatch->check_once();
+        dispatch->check_once();
+        dispatch->check_once();
+        CHECK_EQ(harness.capture.count(probe::LogLevel::kError, needle),
+                 static_cast<std::size_t>(1));
+        dispatch->stop();
+    }
+    // 分支 2：连续失败达阈值（首次） → 下一轮恢复成功，两条日志可配对
+    {
+        Harness harness;
+        probe::DispatchConfig config = base_config();
+        config.send_error_degrade_threshold = 2;
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make_logged(config);
+        if (!dispatch) {
+            return;
+        }
+        CHECK_TRUE(dispatch->start().ok());
+        harness.network.set_carrier("ndpi-out", true);
+        dispatch->check_once();
+        FakeSocket* dpi = harness.network.socket(0);
+        if (dpi == nullptr) {
+            dispatch->stop();
+            return;
+        }
+        const std::vector<std::uint8_t> frame = make_frame(96);
+        dpi->scripted.push_back(probe::SendStatus::kLinkError);
+        dpi->scripted.push_back(probe::SendStatus::kLinkError);
+        dispatch->submit(view_of(frame));
+        dispatch->submit(view_of(frame));
+        CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 2; }));
+
+        dispatch->check_once();
+        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
+        const std::string needle =
+            "entered send_failing: consecutive send failures reached threshold";
+        CHECK_EQ(harness.capture.count(probe::LogLevel::kError, needle),
+                 static_cast<std::size_t>(1));
+        CHECK_TRUE(harness.capture.count(probe::LogLevel::kError, "consecutive_send_errors=2") >= 1);
+
+        dispatch->check_once();  // 恢复成功
+        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+        CHECK_TRUE(harness.capture.count_any_level("send side recovered on ndpi-out") >= 1);
+        dispatch->stop();
+    }
+    // 分支 3：重开 socket 失败
+    {
+        Harness harness;
+        probe::DispatchConfig config = base_config();
+        config.send_error_degrade_threshold = 2;
+        std::unique_ptr<probe::IDispatch> dispatch = harness.make_logged(config);
+        if (!dispatch) {
+            return;
+        }
+        CHECK_TRUE(dispatch->start().ok());
+        harness.network.set_carrier("ndpi-out", true);
+        dispatch->check_once();
+        FakeSocket* dpi = harness.network.socket(0);
+        if (dpi == nullptr) {
+            dispatch->stop();
+            return;
+        }
+        const std::vector<std::uint8_t> frame = make_frame(96);
+        dpi->scripted.push_back(probe::SendStatus::kLinkError);
+        dpi->scripted.push_back(probe::SendStatus::kLinkError);
+        dispatch->submit(view_of(frame));
+        dispatch->submit(view_of(frame));
+        CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 2; }));
+        dispatch->check_once();  // 首次：分支 2 日志，置"待重试"标记
+        // 让重开必然失败，再判一轮 → 分支 3
+        harness.network.fail_open_packet_socket = true;
+        dispatch->check_once();
+        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
+        const std::string needle = "entered send_failing: send socket reopen failed";
+        CHECK_EQ(harness.capture.count(probe::LogLevel::kError, needle),
+                 static_cast<std::size_t>(1));
+        dispatch->check_once();
+        CHECK_EQ(harness.capture.count(probe::LogLevel::kError, needle),
+                 static_cast<std::size_t>(1));  // 限频
+        dispatch->stop();
+    }
+}
+
 }  // namespace
 
 // 全局看门狗：任何用例若把进程挂住，宁可 2 分钟内失败并指名用例，
@@ -1857,6 +2008,7 @@ int main() {
     run_case("test_mtu_window_burst_expires_on_read", &test_mtu_window_burst_expires_on_read);
     run_case("test_mtu_window_concurrent_read_write", &test_mtu_window_concurrent_read_write);
     run_case("test_stop_is_bounded_and_repeatable", &test_stop_is_bounded_and_repeatable);
+    run_case("test_send_failing_logs_with_rate_limit", &test_send_failing_logs_with_rate_limit);
     run_case("test_mtu_window_detects_interleaved_loss", &test_mtu_window_detects_interleaved_loss);
     run_case("test_mtu_window_ignores_low_loss_rate", &test_mtu_window_ignores_low_loss_rate);
     run_case("test_mtu_window_resets_after_recovery", &test_mtu_window_resets_after_recovery);
