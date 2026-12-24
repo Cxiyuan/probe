@@ -167,7 +167,7 @@ class StatsSampler:
                 break
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=self._interval_s)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
 
     def request_stop(self) -> None:

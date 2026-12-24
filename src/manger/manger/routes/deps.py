@@ -34,9 +34,9 @@ class AppState:
 
 
 def state_of(app: Any) -> AppState:
-    """从 FastAPI 实例取状态；用 getattr 读，避免依赖 State 的动态属性类型推导。"""
+    """从 FastAPI 实例取状态；app 为 Any，属性读取不做静态校验，靠 cast 收口。"""
 
-    return cast(AppState, getattr(app.state, "manger"))
+    return cast(AppState, app.state.manger)
 
 
 def get_state(request: Request) -> AppState:
