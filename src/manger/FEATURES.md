@@ -1,0 +1,98 @@
+# probe-ui 功能点实现表
+
+本目录实现的是**与 probe 同机部署的本机管理后台（BFF）**：给本机 Web UI 用的后端，
+只服务这一台探针。它不是中心管理平台。
+
+## 范围与非目标
+
+范围（做）：
+
+- 单机、单探针、单管理员；绑定 `127.0.0.1`。
+- 把 probe 已有的只读状态（health / engines / stats）和规则 CRUD 包装成 UI 契约。
+- BFF 自己能造的东西：登录会话、概览聚合、stats 采样历史、规则导入导出、
+  运行日志读取、进程/服务状态。
+
+非目标（不做，且不得以"顺手实现"的方式混进来）：
+
+- 多探针注册、资产库、心跳、期望状态下发、告警平台、时序数据库、多租户。
+- BFF 直接打开 probe 的 `/xbits/data/filters.db`（单写者，规则写必须走 probe HTTP API）。
+- BFF 直接执行 `ip`、`tcpdump`、`systemctl restart`、`docker` 等特权命令。
+- 浏览器直连 probe `127.0.0.1:8787`（probe 无鉴权）。
+
+## 架构约束（硬）
+
+| 编号 | 约束 |
+| --- | --- |
+| C-1 | 独立进程，普通用户 `probe-ui` 运行；禁止 root 运行（CI 扫描特权调用）。 |
+| C-2 | 默认绑定 `127.0.0.1`；`Host` 头必须是回环主机名，防 DNS rebinding。 |
+| C-3 | P0 阶段不要求任何 probe 改动；probe API 只当只读 + 规则写使用。 |
+| C-4 | 唯一边界：BFF 的 SQLite 只存会话/草稿/统计样本，不存 probe 规则真身。 |
+| C-5 | 本仓纪律：本地只写代码；构建、测试、镜像全部由 GitHub Actions 执行。 |
+
+## P0（本期实现）
+
+| 编号 | 功能点 | 归属 | 端点 | 数据来源 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| F-01 | 进程骨架与配置校验（`--check` 不建库） | BFF | `python -m manger --check` | 环境变量 | 已实现 |
+| F-02 | 回环绑定 + `Host` 头白名单中间件 | BFF | 全局 | 配置 | 已实现 |
+| F-03 | 管理口令初始化（env 或一次性 bootstrap token） | BFF | `POST /api/ui/v1/auth/bootstrap` | scrypt 哈希 | 已实现 |
+| F-04 | 登录 / 登出 / 会话查询 | BFF | `POST /auth/login`、`POST /auth/logout`、`GET /auth/session` | `sessions` 表 | 已实现 |
+| F-05 | CSRF 双提交校验（`X-CSRF-Token`） | BFF | 所有非 GET 端点 | 会话行 | 已实现 |
+| F-06 | 登录失败限速（5 次 / 300s） | BFF | `POST /auth/login` | 内存滑窗 | 已实现 |
+| F-07 | 探针状态透传 | BFF | `GET /stats`、`GET /engines` | probe `/api/v1/stats`、`/engines` | 已实现 |
+| F-08 | 概览聚合与探针离线降级 | BFF | `GET /overview` | probe health/engines/stats + `/proc` + `systemctl show` | 已实现 |
+| F-09 | stats 采样环形缓冲与历史查询 | BFF | `GET /stats/history?window=` | 采样协程（默认 5s） | 已实现 |
+| F-10 | 规则列表/单条/新增/更新/删除/批量删除 | BFF 透传 | `/api/ui/v1/rules*` | probe `/api/v1/filters*` | 已实现 |
+| F-11 | 规则导出 / 导入（含 `dry_run`） | BFF | `GET /rules/export`、`POST /rules/import` | 逐条调用 probe | 已实现 |
+| F-12 | 运行日志读取（journald） | BFF | `GET /logs` | `journalctl --output=json` | 已实现 |
+| F-13 | 进程 / 服务状态只读 | BFF | `GET /system` | `/proc/<pid>/stat`、`systemctl show` | 已实现 |
+| F-14 | 统一错误封套与上游错误透传 | BFF | 所有端点 | — | 已实现 |
+| F-15 | OpenAPI 契约输出 | BFF | `GET /api/ui/v1/openapi.json` | FastAPI | 已实现 |
+| F-16 | BFF 自检端点（免鉴权） | BFF | `GET /healthz` | 进程内 | 已实现 |
+| F-17 | CI 门禁：ruff / mypy / pytest / 覆盖率 / 特权调用扫描 | CI | `.github/workflows/manger.yml` | — | 已实现 |
+| F-18 | systemd 单元与环境变量样例 | 部署 | `deploy/probe-ui.service`、`deploy/env.example` | — | 已实现 |
+
+## P1（需 probe 配合或 root helper，本期不实现）
+
+| 编号 | 功能点 | 归属 | 依赖 |
+| --- | --- | --- | --- |
+| F-20 | 有效配置只读（脱敏） | probe 新增 | `GET /api/v1/config/effective` |
+| F-21 | 配置草稿 + 校验 | BFF + probe | `probe --check-config <path>` 或 `POST /api/v1/config/validate` |
+| F-22 | 配置应用 / 回滚 / 重启 | root helper | `/run/probe-helper.sock`（`SO_PEERCRED` 校验，固定动作白名单） |
+| F-23 | 引擎安全 `check`（幂等重试建链） | probe 新增 | `POST /api/v1/engines/zeek/check` → `dispatch_->check_once()` |
+| F-24 | 日志 SSE 流 | BFF | journald `--follow` |
+| F-25 | stats 历史落库与保留策略 | BFF | `stats_samples` 表（P0 已建表未写） |
+| F-26 | probe 本地 API 鉴权（Bearer token） | probe 新增 | 现任何本机进程均可改规则 |
+
+## P2（诊断与运维，前置依赖未完成前不做）
+
+| 编号 | 功能点 | 归属 | 依赖 |
+| --- | --- | --- | --- |
+| F-30 | 限时限额 pcap 诊断会话与导出 | probe 新增 | 放 M4 性能基线之后，避免干扰 500M/1G 验证 |
+| F-31 | 版本查询与升级 | root helper | artifact 校验 + 替换 + 重启 |
+| F-32 | 单规则命中统计 | probe 新增 | stats 只有聚合计数 |
+| F-33 | 操作审计日志 | BFF + helper | 谁在什么时候改了什么规则/配置 |
+| F-34 | 多管理员 / RBAC | BFF | 单管理员够用时不做 |
+
+## 与 probe 主线的顺序关系
+
+1. nDPI M1 继续，BFF P0 并行（互不阻塞，P0 零 probe 改动）。
+2. P1 的 probe 小改动（`config/effective`、`--check-config`、`engines/check`、本地 token）独立插入。
+3. M3 前后把 nDPI 插件状态并进 probe `/health` 或 `/engines`，UI 直接展示。
+4. M4 之后再做 pcap 诊断与升级相关 UI。
+
+## 端点到 probe 的映射（白名单）
+
+| BFF | probe | 说明 |
+| --- | --- | --- |
+| `GET /api/ui/v1/stats` | `GET /api/v1/stats` | 原样透传 |
+| `GET /api/ui/v1/engines` | `GET /api/v1/engines` | 原样透传 |
+| `GET /api/ui/v1/rules` | `GET /api/v1/filters` | 只透传 `id/src_ip/dst_ip/dst_port/proto` |
+| `POST /api/ui/v1/rules` | `POST /api/v1/filters` | 201 透传 |
+| `GET/PUT/DELETE /api/ui/v1/rules/{id}` | `/api/v1/filters/{id}` | 语义一致 |
+| `POST /api/ui/v1/rules/delete` | `POST /api/v1/filters/delete` | 本地先校验 ids |
+| `GET /api/ui/v1/rules/export` | `GET /api/v1/filters` | 全量包装 |
+| `POST /api/ui/v1/rules/import` | `POST /api/v1/filters` × N | 逐条，返回每条结果 |
+| `GET /api/ui/v1/overview` | health + engines + stats | 聚合 |
+
+不允许任何形式的通用反向代理：路径与方法必须逐个登记。

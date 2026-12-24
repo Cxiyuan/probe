@@ -1,0 +1,79 @@
+"""统一错误封套。
+
+所有错误响应形如 ``{"error": {"code": "...", "message": "..."}}``，
+与 probe 的 ``/api/v1/*`` 错误封套保持一致，便于前端只写一套错误处理。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi.responses import JSONResponse
+
+# 冻结的错误码表（见 TASKS.md T-51）。新增必须同步文档与测试。
+ERROR_CODES = frozenset(
+    {
+        "unauthenticated",
+        "csrf_invalid",
+        "too_many_attempts",
+        "weak_password",
+        "bootstrap_invalid",
+        "already_initialized",
+        "not_initialized",
+        "probe_unreachable",
+        "probe_timeout",
+        "invalid_window",
+        "invalid_limit",
+        "invalid_since",
+        "invalid_import",
+        "invalid_argument",
+        "logs_unavailable",
+        "host_not_allowed",
+        "not_found",
+        "method_not_allowed",
+        "http_error",
+        "internal_error",
+    }
+)
+
+
+class ApiError(Exception):
+    """可安全返回给前端的业务错误。"""
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        *,
+        detail: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.detail = detail
+        self.headers = headers or {}
+
+
+def error_body(code: str, message: str, detail: Any = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"code": code, "message": message}
+    if detail is not None:
+        payload["detail"] = detail
+    return {"error": payload}
+
+
+def error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    detail: Any = None,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content=error_body(code, message, detail),
+        headers=headers,
+    )

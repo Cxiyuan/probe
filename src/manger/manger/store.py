@@ -1,0 +1,175 @@
+"""BFF 自有状态库（SQLite）：会话、meta、采样样本。
+
+严禁在此库保存 probe 的规则真身；规则只经 probe HTTP API 读写。
+每个方法短连接，避免跨线程共享连接；WAL 由 initialize() 一次性设置。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    csrf_token TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    client_ip TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS sessions_expires_at ON sessions (expires_at);
+CREATE TABLE IF NOT EXISTS stats_samples (
+    ts_ms INTEGER PRIMARY KEY,
+    payload TEXT NOT NULL
+);
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class SessionRow:
+    token_hash: str
+    csrf_token: str
+    created_at: int
+    expires_at: int
+    client_ip: str
+
+    def expired(self, now_s: int) -> bool:
+        return now_s >= self.expires_at
+
+
+class StateStore:
+    def __init__(self, path: str) -> None:
+        if not path.strip():
+            raise ValueError("db path must not be empty")
+        self._path = path
+        self._lock = threading.Lock()
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    def initialize(self) -> None:
+        parent = Path(self._path).parent
+        parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, closing(self._connect()) as conn:
+            conn.executescript(SCHEMA)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                ("schema_version", str(SCHEMA_VERSION)),
+            )
+            conn.commit()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self._path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    @contextmanager
+    def _cursor(self) -> Iterator[sqlite3.Cursor]:
+        with self._lock, closing(self._connect()) as conn, conn:
+            yield conn.cursor()
+
+    def get_meta(self, key: str) -> str | None:
+        with self._cursor() as cursor:
+            cursor.execute("SELECT value FROM meta WHERE key = ?", (key,))
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        return str(row["value"])
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def password_hash(self) -> str | None:
+        return self.get_meta("password_hash")
+
+    def set_password_hash(self, encoded: str) -> None:
+        self.set_meta("password_hash", encoded)
+
+    def create_session(self, row: SessionRow) -> None:
+        with self._cursor() as cursor:
+            cursor.execute(
+                "INSERT OR REPLACE INTO sessions "
+                "(token_hash, csrf_token, created_at, expires_at, client_ip) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    row.token_hash,
+                    row.csrf_token,
+                    row.created_at,
+                    row.expires_at,
+                    row.client_ip,
+                ),
+            )
+
+    def get_session(self, token_hash: str) -> SessionRow | None:
+        with self._cursor() as cursor:
+            cursor.execute(
+                "SELECT token_hash, csrf_token, created_at, expires_at, client_ip "
+                "FROM sessions WHERE token_hash = ?",
+                (token_hash,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        return SessionRow(
+            token_hash=str(row["token_hash"]),
+            csrf_token=str(row["csrf_token"]),
+            created_at=int(row["created_at"]),
+            expires_at=int(row["expires_at"]),
+            client_ip=str(row["client_ip"]),
+        )
+
+    def delete_session(self, token_hash: str) -> None:
+        with self._cursor() as cursor:
+            cursor.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+
+    def purge_expired(self, now_s: int) -> int:
+        with self._cursor() as cursor:
+            cursor.execute("DELETE FROM sessions WHERE expires_at <= ?", (now_s,))
+            return int(cursor.rowcount)
+
+    def count_sessions(self) -> int:
+        with self._cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS total FROM sessions")
+            row = cursor.fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    # ---- P1：采样落库（P0 只建表，不写入） ----
+
+    def insert_sample(self, ts_ms: int, payload: str) -> None:
+        with self._cursor() as cursor:
+            cursor.execute(
+                "INSERT OR REPLACE INTO stats_samples (ts_ms, payload) VALUES (?, ?)",
+                (ts_ms, payload),
+            )
+
+    def list_samples(self, from_ms: int, limit: int = 5000) -> list[tuple[int, str]]:
+        with self._cursor() as cursor:
+            cursor.execute(
+                "SELECT ts_ms, payload FROM stats_samples WHERE ts_ms >= ? "
+                "ORDER BY ts_ms ASC LIMIT ?",
+                (from_ms, max(1, min(limit, 100000))),
+            )
+            rows = cursor.fetchall()
+        return [(int(row["ts_ms"]), str(row["payload"])) for row in rows]
+
+    def purge_samples(self, before_ms: int) -> int:
+        with self._cursor() as cursor:
+            cursor.execute("DELETE FROM stats_samples WHERE ts_ms < ?", (before_ms,))
+            return int(cursor.rowcount)

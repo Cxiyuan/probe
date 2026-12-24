@@ -1,0 +1,147 @@
+"""配置：解析、校验、Host 白名单、--check 不建库。"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from manger.__main__ import main
+from manger.settings import ConfigError, Settings, host_header_allowed, is_loopback_host
+
+
+def test_is_loopback_host() -> None:
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("127.1.2.3")
+    assert is_loopback_host("::1")
+    assert is_loopback_host("[::1]")
+    assert is_loopback_host("localhost")
+    assert not is_loopback_host("0.0.0.0")
+    assert not is_loopback_host("example.com")
+    assert not is_loopback_host("")
+
+
+def test_host_header_allowed() -> None:
+    allowed = ("127.0.0.1", "localhost", "::1")
+    assert host_header_allowed("127.0.0.1:8080", allowed)
+    assert host_header_allowed("[::1]:8080", allowed)
+    assert host_header_allowed("localhost", allowed)
+    assert not host_header_allowed("evil.example:8080", allowed)
+    assert not host_header_allowed("[::1", allowed)
+    assert not host_header_allowed("", allowed)
+
+
+def test_from_env_parses_values() -> None:
+    settings = Settings.from_env(
+        {
+            "MANGER_PORT": "9099",
+            "MANGER_ENABLE_SAMPLER": "off",
+            "MANGER_SAMPLE_INTERVAL_S": "2.5",
+            "MANGER_ALLOWED_HOSTS": "127.0.0.1, localhost",
+            "MANGER_COOKIE_SECURE": "true",
+        }
+    )
+    assert settings.host == "127.0.0.1"
+    assert settings.port == 9099
+    assert settings.enable_sampler is False
+    assert settings.sample_interval_s == 2.5
+    assert settings.allowed_hosts == ("127.0.0.1", "localhost")
+    assert settings.cookie_secure is True
+
+
+def test_from_env_defaults() -> None:
+    assert Settings.from_env({}) == Settings()
+
+
+@pytest.mark.parametrize("key", ["MANGER_PORT", "MANGER_SESSION_TTL_S"])
+def test_from_env_rejects_bad_int(key: str) -> None:
+    with pytest.raises(ConfigError):
+        Settings.from_env({key: "eighty"})
+
+
+def test_from_env_rejects_bad_bool() -> None:
+    with pytest.raises(ConfigError):
+        Settings.from_env({"MANGER_ENABLE_SAMPLER": "maybe"})
+
+
+def test_validate_accepts_defaults() -> None:
+    Settings().validate()
+
+
+def test_validate_rejects_non_loopback_host() -> None:
+    with pytest.raises(ConfigError):
+        replace(Settings(), host="0.0.0.0").validate()
+
+
+def test_validate_rejects_non_loopback_probe_url() -> None:
+    with pytest.raises(ConfigError):
+        replace(Settings(), probe_url="http://192.168.1.10:8787").validate()
+
+
+def test_validate_rejects_bad_probe_url_scheme() -> None:
+    with pytest.raises(ConfigError):
+        replace(Settings(), probe_url="ftp://127.0.0.1:8787").validate()
+
+
+def test_validate_rejects_bad_port() -> None:
+    with pytest.raises(ConfigError):
+        replace(Settings(), port=0).validate()
+
+
+def test_validate_rejects_short_session_ttl() -> None:
+    with pytest.raises(ConfigError):
+        replace(Settings(), session_ttl_s=10).validate()
+
+
+def test_validate_rejects_retention_below_interval() -> None:
+    with pytest.raises(ConfigError):
+        replace(Settings(), sample_interval_s=10.0, sample_retention_s=5).validate()
+
+
+def test_validate_rejects_weak_min_password() -> None:
+    with pytest.raises(ConfigError):
+        replace(Settings(), min_password_len=4).validate()
+
+
+def test_with_overrides() -> None:
+    settings = Settings().with_overrides(host="127.0.0.1", port=8181)
+    assert settings.port == 8181
+    assert Settings().with_overrides() == Settings()
+
+
+def test_check_mode_does_not_touch_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "nested" / "manger.db"
+    monkeypatch.setenv("MANGER_DB_PATH", str(db_path))
+    monkeypatch.delenv("MANGER_ADMIN_PASSWORD", raising=False)
+
+    assert main(["--check"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+    assert payload["host"] == "127.0.0.1"
+    assert payload["phase"] == "P0"
+    assert payload["db_path"] == str(db_path)
+    assert not db_path.exists()
+    assert not db_path.parent.exists()
+
+
+def test_check_mode_reports_invalid_config(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("MANGER_HOST", "0.0.0.0")
+    assert main(["--check"]) == 2
+    captured = capsys.readouterr()
+    assert captured.err.startswith("error:")
+    assert captured.out == ""
+
+
+def test_check_mode_rejects_non_loopback_port_override(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("MANGER_ADMIN_PASSWORD", raising=False)
+    assert main(["--check", "--port", "0"]) == 2
+    assert "error:" in capsys.readouterr().err

@@ -1,0 +1,262 @@
+"""测试夹具：内存版 probe + 独立 SQLite + 免采样的应用实例。"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from manger.app import create_app
+from manger.probe_client import ProbeClient
+from manger.settings import Settings
+
+ADMIN_PASSWORD = "correct-horse-battery-staple"
+CSRF_HEADER = "X-CSRF-Token"
+API = "/api/ui/v1"
+
+
+def counter(packets: int = 0, byte_count: int = 0) -> dict[str, int]:
+    return {"packets": packets, "bytes": byte_count}
+
+
+HEALTH_PAYLOAD: dict[str, Any] = {
+    "status": "ok",
+    "version": "v1.1.2",
+    "contract": "contract-v1.4.0",
+    "uptime_ms": 123456,
+}
+
+ENGINES_PAYLOAD: dict[str, Any] = {
+    "checked_at_ms": 1700000000000,
+    "engines": [
+        {
+            "engine": "zeek",
+            "veth": "zeek-out",
+            "peer": "zeek-in",
+            "state": "available",
+            "available": True,
+            "detail": "link up",
+            "checked_at_ms": 1700000000000,
+            "created_by_program": True,
+            "peer_up_seen": True,
+            "peer_in_netns": False,
+            "effective_mtu": 1500,
+            "mtu_errors": 0,
+            "veth_status": "ok",
+        }
+    ],
+}
+
+STATS_PAYLOAD: dict[str, Any] = {
+    "uptime_ms": 123456,
+    "captured": counter(1000, 64000),
+    "matched": counter(900, 57000),
+    "filtered_out": counter(100, 7000),
+    "accepted": counter(900, 57000),
+    "queue_drops": counter(3, 300),
+    "all_down_drops": counter(1, 120),
+    "rates": {
+        "captured": {
+            "last_1s": counter(10, 640),
+            "last_5s": counter(50, 3200),
+            "last_60s": counter(600, 38400),
+        }
+    },
+    "engines": [
+        {
+            "engine": "zeek",
+            "sent": counter(880, 56000),
+            "send_errors": counter(2, 200),
+            "mtu_errors": counter(1, 100),
+            "unavailable_drops": counter(0, 0),
+            "rates": {
+                "last_1s": counter(9, 576),
+                "last_5s": counter(45, 2880),
+                "last_60s": counter(540, 34560),
+            },
+        }
+    ],
+}
+
+RULE_FIELDS = ("src_ip", "dst_ip", "dst_port", "proto")
+
+
+class FakeProbe:
+    """只实现 BFF 会调用的白名单端点。"""
+
+    def __init__(self) -> None:
+        self.down = False
+        self.requests: list[httpx.Request] = []
+        self.rules: dict[int, dict[str, Any]] = {}
+        self.next_id = 1
+
+    def clear(self) -> None:
+        self.requests.clear()
+
+    def calls(self, method: str, path: str) -> list[httpx.Request]:
+        return [
+            item
+            for item in self.requests
+            if item.method == method and item.url.path == path
+        ]
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("probe is down", request=request)
+        self.requests.append(request)
+        path = request.url.path
+        if path == "/api/v1/health":
+            return httpx.Response(200, json=HEALTH_PAYLOAD)
+        if path == "/api/v1/engines":
+            return httpx.Response(200, json=ENGINES_PAYLOAD)
+        if path == "/api/v1/stats":
+            return httpx.Response(200, json=STATS_PAYLOAD)
+        if path == "/api/v1/filters":
+            return self._filters(request)
+        if path == "/api/v1/filters/delete":
+            return self._delete_batch(request)
+        if path.startswith("/api/v1/filters/"):
+            return self._rule_by_id(request, path)
+        return httpx.Response(
+            404,
+            json={"error": {"code": "not_found", "message": f"unknown route {path}"}},
+        )
+
+    def _filters(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json={"rules": list(self.rules.values()), "count": len(self.rules)},
+            )
+        body = self._json_body(request)
+        if body is None:
+            return httpx.Response(
+                400,
+                json={"error": {"code": "invalid_argument", "message": "body must be JSON"}},
+            )
+        proto = body.get("proto")
+        if proto not in {"any", "tcp", "udp"}:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "invalid_argument",
+                        "message": "proto must be any, tcp or udp",
+                    }
+                },
+            )
+        created: dict[str, Any] = {
+            "id": self.next_id,
+            "src_ip": body.get("src_ip", "any"),
+            "dst_ip": body.get("dst_ip", "any"),
+            "dst_port": body.get("dst_port", "any"),
+            "proto": proto,
+            "created_at": "2024-01-01T00:00:00Z",
+            "updated_at": "2024-01-01T00:00:00Z",
+        }
+        self.rules[self.next_id] = created
+        self.next_id += 1
+        return httpx.Response(201, json={"rule": created})
+
+    def _delete_batch(self, request: httpx.Request) -> httpx.Response:
+        body = self._json_body(request)
+        if body is None or not isinstance(body.get("ids"), list):
+            return httpx.Response(
+                400,
+                json={"error": {"code": "invalid_argument", "message": "ids must be an array"}},
+            )
+        deleted = 0
+        for rule_id in body["ids"]:
+            if isinstance(rule_id, int) and self.rules.pop(rule_id, None) is not None:
+                deleted += 1
+        return httpx.Response(200, json={"deleted": deleted})
+
+    def _rule_by_id(self, request: httpx.Request, path: str) -> httpx.Response:
+        tail = path.rsplit("/", 1)[-1]
+        if not tail.isdigit():
+            return httpx.Response(
+                404,
+                json={"error": {"code": "not_found", "message": "unknown rule"}},
+            )
+        rule_id = int(tail)
+        existing = self.rules.get(rule_id)
+        if request.method == "GET":
+            if existing is None:
+                return httpx.Response(
+                    404,
+                    json={"error": {"code": "not_found", "message": "rule does not exist"}},
+                )
+            return httpx.Response(200, json={"rule": existing})
+        if request.method == "PUT":
+            if existing is None:
+                return httpx.Response(
+                    404,
+                    json={"error": {"code": "not_found", "message": "rule does not exist"}},
+                )
+            body = self._json_body(request) or {}
+            updated = {**existing, **{key: body.get(key, existing[key]) for key in RULE_FIELDS}}
+            self.rules[rule_id] = updated
+            return httpx.Response(200, json={"rule": updated})
+        if request.method == "DELETE":
+            if self.rules.pop(rule_id, None) is None:
+                return httpx.Response(
+                    404,
+                    json={"error": {"code": "not_found", "message": "rule does not exist"}},
+                )
+            return httpx.Response(200, json={"deleted": 1})
+        return httpx.Response(
+            405,
+            json={"error": {"code": "method_not_allowed", "message": "method not allowed"}},
+        )
+
+    @staticmethod
+    def _json_body(request: httpx.Request) -> dict[str, Any] | None:
+        try:
+            parsed = json.loads(request.content or b"{}")
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+
+@pytest.fixture()
+def settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
+    monkeypatch.setenv("MANGER_ADMIN_PASSWORD", ADMIN_PASSWORD)
+    return Settings(
+        db_path=str(tmp_path / "manger.db"),
+        enable_sampler=False,
+        session_ttl_s=600,
+        min_password_len=8,
+        allowed_hosts=("127.0.0.1", "localhost", "::1", "testserver"),
+    )
+
+
+@pytest.fixture()
+def fake_probe() -> FakeProbe:
+    return FakeProbe()
+
+
+@pytest.fixture()
+def app(settings: Settings, fake_probe: FakeProbe) -> FastAPI:
+    probe = ProbeClient(settings.probe_url, transport=httpx.MockTransport(fake_probe.handler))
+    return create_app(settings, probe=probe)
+
+
+@pytest.fixture()
+def client(app: FastAPI) -> Iterator[TestClient]:
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+@pytest.fixture()
+def csrf(client: TestClient) -> str:
+    response = client.post(f"{API}/auth/login", json={"password": ADMIN_PASSWORD})
+    assert response.status_code == 200, response.text
+    token = response.json()["csrf_token"]
+    assert isinstance(token, str)
+    return token
