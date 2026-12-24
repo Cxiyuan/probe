@@ -37,8 +37,8 @@
 
 缺口：
 
-- 没有源端口解析；canonical 5-tuple 需要补。
-- 反向包（B→A）不会自动匹配 `src_ip=A,dst_ip=B` 的规则；需要 canonical 化或双向评估。
+- 没有源端口解析；流身份需要解析两个端点端口（规则字段仍不新增 `src_port`）。
+- 反向包（B→A）不会自动匹配 `src_ip=A,dst_ip=B` 的规则；需要按 client/server 正向 + 交换五元组回程两次评估。
 - 没有 flow 生命周期/超时/容量/淘汰。
 - 没有 flow 级统计/审计。
 
@@ -58,7 +58,7 @@
   - allow → `dispatch_->submit()`；deny → stats。
 - 优点：`IFilter` 契约不变；流表可独立测试/限容/超时；后续 Suricata fan-out 可复用。
 - 缺点：需新增接口/模块；capture 线程多一次查表。
-- 需要定：flow key、超时、容量、规则 generation、淘汰策略（SPK-05）。
+- 需要定：flow key（含 ifindex/session、VLAN）、分片缓存参数、超时、容量/淘汰、deny cache（SPK-05）；已 Accepted 的规则语义/热加载语义不重开。
 
 ### 方案 B：扩展 `IFilter` 增加有状态接口
 
@@ -74,28 +74,31 @@
 
 ## 4. 建议的实现边界（待 SPK-05 冻结）
 
-- key：`(src_ip, dst_ip, src_port, dst_port, proto)` canonical 化；ICMP/分片策略按 SPK-05。
-- 表：容量上限、超时、淘汰、规则 generation；capture 线程无阻塞分配。
-- 决策：首包用现有 `FilterSnapshot`；反向包复用；规则热更新后旧流失效/重评估。
+- key：`(capture ifindex/session, optional VLAN ID, proto, endpoint A(IP,port), endpoint B(IP,port))` canonical 化；canonical 只用于流身份。IPv4 分片按 ADR §3.4 做有界关联（键含 ifindex/session、VLAN、src、dst、proto、ip_id），未关联 fail-closed。
+- 规则：按 client/server 语义正向 + 交换五元组回程两次评估（`src_ip`=客户端、`dst_ip`=服务端、`dst_port`=服务端端口）；不按 canonical 方向评估，不新增 `src_port` 规则字段。
+- 表：容量上限、超时、淘汰、deny cache；capture 线程无阻塞分配。
+- 决策：首包用现有 `FilterSnapshot`；反向包复用；**已允许流保持到 idle timeout，规则删除不主动拆流；新流立即用新规则；热加载清空 deny cache；快照失败保留旧快照并告警**（ADR §3.4 已 Accepted）。
 - 统计：flow_new/flow_hit/flow_timeout/flow_evict/flow_deny；与现有 stats 分开或扩展。
 - 集成：`App::handle_frame()` 改为调用 classifier；`dispatch_->submit()` 不变；Suricata fan-out 留给 FEAT-03。
-- 失败：表满/分配失败时按保守策略（丢弃/拒绝）并审计，不能静默放行。
+- 失败默认分开：容量耗尽时**新流 fail-closed + 审计、已有流继续**（可配置 fail-open）；筛选器内部错误默认 **fail-open + 审计/告警**（可配置 fail-closed）。不得混成一个“丢弃/拒绝”。
 
 ## 5. 测试清单（实现时）
 
-- 正反向：A→B 命中规则，B→A 同 flow 复用；反向包不重复建流。
-- 规则：源/目的 IP、目的端口、TCP/UDP/any；空表默认；全通配；非 IPv4/畸形/VLAN/分片。
-- 生命周期：TCP/UDP/ICMP 超时；长连接续期；淘汰；表满。
-- 热更新：新增/删除/修改规则后，旧 flow 不继续用旧 allow；有测试。
+- 正反向：A→B 命中规则，B→A 同 flow 复用；反向首包也能建流。
+- 规则：源/目的 IP、目的端口、TCP/UDP/any；空表默认；全通配；非 IPv4/畸形/VLAN/分片；`any`/CIDR 组合正反向不误判。
+- 生命周期：TCP/UDP 超时；长连接续期；淘汰；表满新流 fail-closed、已有流继续。
+- 热加载：新流立即用新规则；已允许流保持到 idle timeout；删除规则不拆流；deny cache 被清空；快照失败保留旧快照。
+- 内部错误：默认 fail-open + 审计；配置 fail-closed 后可测。
 - 并发/性能：capture 线程无阻塞；1 Gbps 方法见 SPK-05；不写虚假数字。
 - 回归：现有 filter/capture/dispatch 测试全绿；API/stats 不破坏。
 
 ## 6. 风险
 
 - 在 capture 线程做哈希/分配可能影响 PPS；需要预分配/分片/容量上限。
-- canonical 方向与规则 `src_ip/dst_ip` 语义若定错，会造成放行/误拒。
-- 非首分片/ICMP 处理不当会绕过过滤或误丢。
-- 规则热更新与 flow 缓存不一致会短时绕过新规则。
+- 按 canonical 方向评估规则会把 client/server 语义弄错；必须正向 + 交换五元组回程两次评估。
+- 非首分片/ICMP 处理不当会绕过过滤或误丢；分片按 ADR 有界关联，ICMP 仅 any 规则。
+- 已允许流保持到 idle timeout 是 ADR 的有意语义，不是“旧 allow 绕过”；若要改成热更新即拆流，需新决策。
+- 容量耗尽 fail-closed 与内部错误 fail-open 若混用，会造成盲区或误丢；必须分开测试/配置。
 - 统计接口扩展可能影响现有 API/contract；需单独评审。
 
 ## 7. 本 PR 不做什么
