@@ -1,6 +1,6 @@
 # SPK-04：Kafka 故障状态机 / connector 缓存 / 磁盘水位（WP0 草案）
 
-> 状态：WP0 设计草案，**实现细节未冻结**；行为决策以 ADR 第十三次修订为准。
+> 状态：WP0 设计草案，**实现细节未冻结**；行为决策以 ADR-0001 当前修订为准。
 > 关联：issue #65 / ADR-0001 第 4.8、4.10.1b、4.10.2 节。
 > 约束：所有构建/测试走 GitHub Actions，本地不编译。
 
@@ -13,6 +13,21 @@
 | C. Kafka 不可达 | connector 活着，metadata/admin 连续失败 | 停 capture/Zeek/Suricata/pcap spool；保留 connector/BFF/UI/健康/管理面 | **否** |
 
 **禁止**把 C 判成 B，也禁止在 C 期间写缓存。C 期间接受数据缺口并审计/告警。
+
+### 1.1 C 状态控制信号（已冻结）
+
+仅靠“数据 UDS 写失败”无法区分 B（connector 崩溃）与 C（connector 活着但 Kafka 不可达）。v1 必须有独立控制面，writer 不猜：
+
+- **控制 UDS**：`/run/probe/egress/connector.ctl`（与数据 UDS 分开）。connector 启动后保持监听/订阅；状态帧为一行 JSON：`{"state":"A|C|DRAINING","epoch":<单调递增>,"pid":...,"boot_id":"...","updated_monotonic_ms":...,"reason":"..."}`。
+- **状态文件**：`/run/probe/egress/connector-state.json`，原子写（tmp+rename+fsync）；字段同上。它是排序锚点：connector **先**把状态切到 C 并落盘，**再**对数据 UDS 返回拒绝。
+- **数据面拒绝帧**：C 期间 connector 不关闭数据 UDS，而是对每个写入返回显式 `KAFKA_UNAVAILABLE` 错误帧（带 epoch），不得静默接收后丢弃。writer 收到该帧即走 C，不写缓存。
+- **心跳/TTL**：connector 每 1s 更新状态文件/控制帧；writer 超过 3 个周期未更新视为控制面失效。`pid`/`boot_id` 不匹配视为旧状态。
+- **writer 判定顺序（冻结）**：
+  1. 数据 UDS 正常 → A。
+  2. 数据写入失败/拒绝：读控制状态。新鲜 C → C，不缓存，通知控制器停业务。
+  3. 新鲜 A 但数据 UDS 拒绝 → connector 内部故障，按 B 缓存并审计 `CLASSIFIED_B`。
+  4. 控制面缺失/过期/不匹配，且数据 UDS 拒绝 → B（connector 不可用），缓存并审计 `STATE_UNKNOWN`。
+- **connector 义务**：Kafka 探测失败后必须在 1 个心跳周期内发布 C 状态，再拒绝数据；违反此顺序属于 connector 缺陷，由 F10 覆盖。控制面自身故障不得被当成 C；证据不足时归 B（缓存）并审计。
 
 ## 2. 阈值与恢复（已拍板）
 
@@ -28,7 +43,7 @@
   - `zeek/<stream>/`
   - `suricata/alerts/`
 - 只保留待投递事件，不是查询库；投递后删除。
-- 缓存写入者（Zeek writer 直接写 vs local relay）在 SPK-01/本 spike 中定；本文件只定义接口要求。
+- 缓存写入者：v1 由共享 egress cache writer 库写入（见 §10.3）；本文件定义接口、加密与清理要求。
 - Suricata 常开 file 只允许 alert，不是全量日志；不得改变 Zeek 正常路径不落盘。
 
 ## 4. 缓存写协议（草案）
@@ -42,12 +57,21 @@
 
 建议：
 
-- 一事件一文件或分段追加；必须有 manifest 记录已提交段/最后 sequence。
-- 写入流程：写临时文件 → fsync → rename/原子提交 → 更新 manifest；崩溃恢复只认已提交段。
-- 权限最小化；**v1 必须给出缓存权限/加密方案**（算法、密钥管理、轮换、目录 ACL 在 WP7/部署设计定），不得留成“是否加密待定”。PII 明文保留不等于无保护落盘。
-- Kafka 侧同样必须在 v1 定义 TLS/SASL、topic ACL、保留/删除策略；缓存与 Kafka 的保护方案一起评审，不能只加密一边。
-- 清理：投递成功后删除；超过上限覆盖最旧并审计；不得删除未提交段。
-- 缓存满：默认覆盖最旧 + 审计/告警；不得静默丢。
+- 分段追加，段状态固定为 `open` / `committed` / `delivered`；manifest 记录段号、字节数、事件数、`last_sequence`、状态、`key_id`、校验和。
+- 写入流程：写临时文件 → fsync → rename/原子提交 → 更新 manifest；崩溃恢复只认 `committed` 段。`open` 段永远是“未提交段”，任何情况下不得删除。
+- **清理与满盘（冻结，解决“覆盖最旧”与“不得删除未提交段”的冲突）**：
+  1. 正常清理只删 `delivered` 段（已确认投递）。
+  2. 空间不足时，先删最旧的 `committed + delivered` 段。
+  3. 若没有可删的已投递段，按 bounded delivery 淘汰最旧的 `committed + undelivered` 段，审计 `CACHE_EVICT_UNDELIVERED`（计数 + 最旧 `observed_at`）；这是允许的溢出丢弃，不是删除未提交段。
+  4. 若只剩 `open` 段或仍无法释放空间：停止缓存写入，丢弃新事件并审计 `CACHE_DROP_NEW`；**不得删除 `open` 段，不得反压 capture**。
+  5. 任何淘汰/丢弃都必须可区分、可告警，不得只报一个 `drop`。
+- **缓存 at-rest 加密（v1 必选，已冻结）**：
+  - 算法：AES-256-GCM；每段随机 DEK，DEK 由 KEK 以 AES-256-GCM 包装后存段头；段头另含 `key_id`/nonce；manifest 只存元数据，不存明文 payload。
+  - KEK：`/xbits/etc/probe/cache-key`（root:probe 0640，32 字节）或部署注入的 KMS 包装密钥；`key_id` = KEK 的 SHA-256 前 8 字节；密钥不得进仓库/日志/镜像。
+  - 目录 `0700 probe:probe`，文件 `0600`；缓存根 `/xbits/data/cache/kafka-logs-push/` 不与其他用户共享。
+  - 轮换：新段用新 `key_id`；旧段排空或重加密后删旧密钥；支持 active/previous 两把 KEK。
+  - 密钥不可用：**禁止明文降级**；缓存关闭、健康报 `cache_unavailable`、审计并按 bounded delivery 丢新事件；B 状态“尽力不丢”承诺同时失效并明示。
+- **Kafka 传输保护（v1 必选，已冻结）**：`security.protocol=SASL_SSL`（或 mTLS），TLS 1.2+（优先 1.3），校验 CA 与主机名；SASL/SCRAM-SHA-512 或 mTLS；topic ACL 仅授予 `probe.zeek.v1`、`probe.suricata.alert.v1` 的 Write/Describe；retention/删除策略必须显式配置并写入验收，不得留空或无限期。缓存与 Kafka 的保护方案一起评审，不能只加密一边。
 
 ## 5. 磁盘预算与降级
 
@@ -62,14 +86,14 @@
 
 1. 保 capture（绝不因磁盘反压收包）。
 2. pcap spool 优先保留；spool 自身按段轮转/删最旧。
-3. egress cache 可丢；丢最旧并审计/告警。
+3. egress cache 可丢；按 §4 先淘汰已投递/已提交段，再 `CACHE_DROP_NEW`，审计/告警分开。
 4. OS 预留不得被侵蚀。
 
 WP0 需给出：
 
 - combined watermark 具体值/计算公式（按盘容量、写入速率、15 分钟 spool 估算）。
 - spool/cache 各自上限与触发顺序。
-- 缓存满覆盖最旧的审计字段。
+- 淘汰/丢弃的审计字段（状态、段号、事件数、最旧 `observed_at`、`CLASSIFIED_B`/`STATE_UNKNOWN`/`CACHE_DROP_NEW`）。
 - 与 spool 切段丢弃的区分（不能只报一个“drop”）。
 
 ## 6. 恢复顺序与去重
@@ -98,27 +122,31 @@ WP0 需给出：
 | F3 | connector 恢复 | 直写 + 排空；无未提交删除 |
 | F4 | Kafka 不可达（connector 活） | 进入 C；停 capture/Zeek/Suricata/spool；**不写缓存** |
 | F5 | Kafka 恢复 | 3 次/30 秒后自动拉起；顺序/健康正确 |
-| F6 | 缓存盘满 | 覆盖最旧/审计；capture 不被反压 |
+| F6 | 缓存盘满 | 按顺序淘汰：已投递 → 已提交未投递（审计）→ `CACHE_DROP_NEW`；`open` 段不删；capture 不被反压 |
 | F7 | 缓存写失败/只读 | 停止缓存、上报；不崩溃 |
-| F8 | 崩溃恢复（manifest 半写） | 只恢复已提交段；无重复/损坏 |
+| F8 | 崩溃恢复（manifest 半写） | 只恢复 `committed` 段；无重复/损坏；`open` 段不参与投递 |
 | F9 | 同盘 spool 挤占 | 按默认顺序降级；审计分开 |
+| F10 | Kafka 不可达但 connector 活着 | 控制面先发 C，数据面返回 `KAFKA_UNAVAILABLE`；writer 不写缓存，停业务 |
+| F11 | 控制面缺失/过期 + 数据 UDS 拒绝 | 归 B 缓存并审计 `STATE_UNKNOWN`；不得误报 C |
+| F12 | 缓存密钥缺失/错误 | 禁止明文降级；`cache_unavailable`；丢新事件并审计 |
 
 ## 9. WP0 退出标准
 
 - [ ] 三状态判定条件、阈值、恢复条件可测试。
-- [ ] C 期间不写缓存有测试/证据。
+- [ ] C 期间不写缓存有测试/证据（F4/F10）。
+- [ ] 控制 UDS/状态文件/拒绝帧契约可执行；B/C 误判有测试（F10/F11）。
 - [ ] 缓存格式/manifest/原子写/fsync/清理明确。
-- [ ] 缓存权限/加密方案与 Kafka TLS/SASL/ACL/保留删除在 v1 定义，不留“是否加密”待定。
+- [ ] 满盘淘汰顺序与 `open` 段保护有测试（F6/F8）。
+- [ ] 缓存 AES-256-GCM、密钥管理/轮换、目录/文件权限与 Kafka TLS/SASL/ACL/retention 是 v1 交付与验收项（F12），不留“是否加密”待定。
 - [ ] 磁盘预算公式和降级顺序明确；数值可实测。
 - [ ] 恢复乱序/重复/去重方案明确。
 - [ ] 审计/健康字段可供 BFF 使用。
 - [ ] 未验证项不得写成已验收。
 
-## 10. 未决问题
+## 10. 实现参数（不改变已冻结行为）
 
-1. connector 崩溃检测由谁做：writer 连接失败、supervisor、还是 probe 控制器？
-2. Kafka 不可达时 connector 是否继续接受 UDS 写入？若接受但不投递，会误触发缓存；需要明确拒绝/背压信号。
-3. 缓存写入者是 writer 还是 relay？两者事务边界？
-4. `event_id` 谁生成？Zeek 侧、connector 侧还是 probe 控制器？
-5. combined watermark 是按整盘百分比还是绝对字节？不同盘容量如何配置？
-6. 缓存加密/权限的具体实现与密钥管理（v1 必须给出方案；算法/密钥轮换在 WP7 定，不是“是否加密”待定）。
+1. connector 崩溃检测：egress writer 对缓存判定负责（§1.1）；supervisor/控制器只负责进程重启与健康上报，不替代 writer 的 B/C 判定。
+2. C 期间数据面：connector 保持数据 UDS 打开，返回显式 `KAFKA_UNAVAILABLE` 拒绝帧，不静默接收。
+3. 缓存写入者：v1 由共享 egress cache writer 库写入；Zeek writer 与 Suricata EVE reader 复用同一实现，不引入独立 relay 进程。
+4. `event_id` 生成：见 OCSF 契约 §9（ULID/UUIDv7 待定），cache 只消费不生成。
+5. combined watermark 的具体数值/公式：WP0 按盘容量、写入速率、15 分钟 spool 估算实测，不改变“保 capture、spool 优先、cache 可丢”的顺序。
