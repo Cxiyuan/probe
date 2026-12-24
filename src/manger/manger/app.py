@@ -23,6 +23,7 @@ from manger.routes import auth as auth_routes
 from manger.routes import logs as logs_routes
 from manger.routes import overview as overview_routes
 from manger.routes import rules as rules_routes
+from manger.routes import settings as settings_routes
 from manger.routes import system as system_routes
 from manger.routes.deps import AppState, state_of
 from manger.sampler import StatsSampler
@@ -173,6 +174,7 @@ def create_app(
     app.include_router(overview_routes.router)
     app.include_router(rules_routes.router)
     app.include_router(logs_routes.router)
+    app.include_router(settings_routes.router)
     app.include_router(system_routes.router)
 
     return app

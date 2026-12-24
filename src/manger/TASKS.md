@@ -36,7 +36,9 @@
       （run 51591051323，2026-12-24）。首个红→绿循环修了 6 处：特权扫描误报、
       stdlib 类型下标化、B009/UP041、forward 返回类型、**POST /rules 漏 CSRF**、
       限速口径与空桶回收。
-- [ ] T-1G 打开 PR，等 `ci`（C++）与 `manger` 两个 workflow 全绿后合并。
+- [x] T-1G 打开 PR #55，`ci`（C++）与 `manger` 两个 workflow 全绿。
+- [x] T-1H 设置闭环后端：`GET /settings`（只读参数 + 能力矩阵）、
+      `POST /settings/password`（改口令 + 全量吊销旧会话）。
 
 ## T.2 P0 加固（接口不变，只补内部质量）
 
@@ -73,9 +75,12 @@
 
 ## T.5 前端协作交付物
 
+- [x] T-53 五个闭环的契约就绪（owner 定稿）：登录 → 概览 → 规则 → 日志 → 设置。
+      设置页只用 `GET /settings` 渲染，能力未开放项必须显示 `requires` 而不是灰按钮。
+
 - [ ] T-50 `GET /api/ui/v1/openapi.json` 作为前端唯一契约来源（已就绪，随代码演进）。
 - [ ] T-51 错误码表：`unauthenticated`、`csrf_invalid`、`too_many_attempts`、
-      `weak_password`、`bootstrap_invalid`、`already_initialized`、`not_initialized`、`probe_unreachable`、
+      `weak_password`、`invalid_password`、`bootstrap_invalid`、`already_initialized`、`not_initialized`、`probe_unreachable`、
       `probe_timeout`、`invalid_window`、`invalid_limit`、`invalid_since`、`invalid_import`、
       `logs_unavailable`、`host_not_allowed`、`not_found`、`invalid_argument`（已随代码冻结，新增需走本节）。
 - [ ] T-52 离线态约定：`overview.probe.available=false` 时 UI 保留上次成功数据并打标记。

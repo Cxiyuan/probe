@@ -80,13 +80,23 @@
 
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
-| AC-36 | `GET /api/ui/v1/openapi.json` 200，且 P0 端点集合完整（固定列表比对） | `tests/test_contract.py::test_openapi_has_p0_endpoints` |
+| AC-36 | `GET /api/ui/v1/openapi.json` 200，且 P0 端点集合完整（21 个操作，固定列表比对） | `tests/test_contract.py::test_openapi_has_p0_endpoints` |
 | AC-37 | 未知路由 404 与请求体校验失败 422 均使用统一错误封套 `{"error":{"code",...}}` | `tests/test_app.py::test_error_envelope_*` |
 | AC-38 | 免鉴权端点仅 `GET /healthz` 与 `/auth/*`、`/openapi.json`；其余未登录一律 401 | `tests/test_app.py::test_endpoints_require_session` |
 | AC-39 | 生产代码（`src/manger/manger/*.py`）中不存在 `shell=True`、`os.setuid/setgid/seteuid/setegid`、`/etc/sudoers`；systemd 单元非 root 且以 `User=probe-ui` 运行 | CI step `Privilege guard` |
 | AC-40 | `ruff check` 0 问题；`mypy` 0 错误；`pytest` 全绿；`--cov-fail-under=65` | CI steps `Ruff`、`Mypy`、`Pytest` |
 | AC-41 | `src/manger` 下只允许 `.py/.md/.toml/.txt/.service/.example` 被跟踪（禁止 `__pycache__`、`.venv`、构建产物） | CI step `Repo hygiene (manger)` |
 | AC-42 | mypy 与 ruff 仅看 `src/manger`；C++ CI（`build-test` 等）不受影响 | CI：`ci` 与 `manger` 两个 workflow 独立 |
+
+## H. 设置（第五个闭环）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-48 | `GET /settings` 200，含 `bff/probe/security/sampler/logs/capabilities` 六段；`security.password_initialized=true`、`active_sessions` 与会话表一致 | `tests/test_settings_api.py::test_settings_shape` |
+| AC-49 | `capabilities` 中 `change_password.available=true` 且给出 `path`；`edit_config/apply_config/restart_probe/engine_check/pcap_diagnostics` 为 `false` 且 `requires` 非空（P1/P2 依赖显式暴露给 UI） | `tests/test_settings_api.py::test_settings_capability_matrix` |
+| AC-50 | 设置响应不含明文口令、`scrypt$` 哈希或 `password_hash` 字段 | `tests/test_settings_api.py::test_settings_has_no_secrets` |
+| AC-51 | `POST /settings/password`：缺 CSRF → `403 csrf_invalid`；当前口令错 → `400 invalid_password`；新口令过短 → `400 weak_password`；新旧相同 → `400 invalid_argument`（失败均不改动口令） | `tests/test_settings_api.py::test_change_password_*` |
+| AC-52 | 改口令成功 → 200 + 新 `csrf_token` + `sessions_revoked`；旧 CSRF 立即失效（403），新会话可用；新口令可登录、旧口令 401 | `tests/test_settings_api.py::test_change_password_rotates_sessions` |
 
 ## G. 人工验收（部署侧，不在 CI）
 
@@ -95,5 +105,5 @@
 | AC-43 | `systemctl status probe-ui` 显示 `User=probe-ui`、`Restart=on-failure`、bind 于 `127.0.0.1:<port>`（`ss -ltnp`） |
 | AC-44 | BFF 进程 `ps -o user=` 不是 root；`id probe-ui` 无 `sudo`/`docker` 组成员 |
 | AC-45 | 从另一台机器直接访问该端口失败；经 SSH 端口转发可正常登录 |
-| AC-46 | 静态 UI（P0 由前端提供）能完成：登录 → 看概览 → 增删规则 → 看日志 四个闭环 |
+| AC-46 | 静态 UI（P0 由前端提供）能完成五个闭环：登录 → 概览 → 规则 → 日志 → 设置（改口令） |
 | AC-47 | 停掉 probe 进程后 UI 显示离线态且不报 500；恢复后自动回到在线 |

@@ -139,6 +139,16 @@ class StateStore:
         with self._cursor() as cursor:
             cursor.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
 
+    def delete_all_sessions(self) -> int:
+        """凭据轮换时整表清空，返回被吊销的会话数。"""
+
+        with self._cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS total FROM sessions")
+            row = cursor.fetchone()
+            total = int(row["total"]) if row is not None else 0
+            cursor.execute("DELETE FROM sessions")
+            return total
+
     def purge_expired(self, now_s: int) -> int:
         with self._cursor() as cursor:
             cursor.execute("DELETE FROM sessions WHERE expires_at <= ?", (now_s,))

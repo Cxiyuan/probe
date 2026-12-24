@@ -1,0 +1,151 @@
+"""设置页后端：只读运行参数 + 能力矩阵 + 管理口令修改。
+
+P0 只开放「改自己的口令」；配置编辑/重启/引擎检查/pcap 都还没有对应能力，
+用 capabilities 显式告知 UI 依赖什么，避免设置页出现点了没反应的按钮。
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from fastapi import APIRouter, Depends, Request, Response
+from pydantic import BaseModel, Field
+
+from manger import CONTRACT, PHASE, __version__
+from manger.errors import ApiError
+from manger.routes.auth import issue_session, session_payload, set_session_cookie
+from manger.routes.deps import client_ip, get_state, require_csrf
+from manger.security import hash_password, verify_password
+
+router = APIRouter(
+    prefix="/api/ui/v1",
+    tags=["settings"],
+    dependencies=[Depends(require_csrf)],
+)
+
+MAX_PASSWORD_BYTES = 4096
+
+# 能力矩阵：UI 用它渲染「已开放 / 待开放 + 依赖什么」，不要在前端硬编码。
+CAPABILITIES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "change_password",
+        "available": True,
+        "path": "/api/ui/v1/settings/password",
+        "requires": None,
+    },
+    {
+        "id": "edit_config",
+        "available": False,
+        "path": None,
+        "requires": "probe --check-config + root helper (P1)",
+    },
+    {
+        "id": "apply_config",
+        "available": False,
+        "path": None,
+        "requires": "root helper /run/probe-helper.sock (P1)",
+    },
+    {
+        "id": "restart_probe",
+        "available": False,
+        "path": None,
+        "requires": "root helper /run/probe-helper.sock (P1)",
+    },
+    {
+        "id": "engine_check",
+        "available": False,
+        "path": None,
+        "requires": "probe POST /api/v1/engines/zeek/check (P1)",
+    },
+    {
+        "id": "pcap_diagnostics",
+        "available": False,
+        "path": None,
+        "requires": "probe limited capture session (P2)",
+    },
+)
+
+
+class PasswordChangeBody(BaseModel):
+    current_password: str = Field(min_length=1, max_length=MAX_PASSWORD_BYTES)
+    new_password: str = Field(min_length=1, max_length=MAX_PASSWORD_BYTES)
+
+
+@router.get("/settings")
+async def read_settings(request: Request) -> dict[str, Any]:
+    state = get_state(request)
+    settings = state.settings
+    return {
+        "generated_at_ms": int(time.time() * 1000),
+        "bff": {
+            "version": __version__,
+            "phase": PHASE,
+            "contract": CONTRACT,
+            "uptime_s": round(max(0.0, time.time() - state.started_at), 3),
+            "host": settings.host,
+            "port": settings.port,
+            "db_path": settings.db_path,
+        },
+        "probe": {
+            "base_url": settings.probe_url,
+            "unit": settings.probe_unit,
+            "api_scope": "loopback-only",
+            "probe_auth": "none",
+        },
+        "security": {
+            "admin_username": settings.admin_username,
+            "cookie_name": settings.cookie_name,
+            "cookie_secure": settings.cookie_secure,
+            "session_ttl_s": settings.session_ttl_s,
+            "min_password_len": settings.min_password_len,
+            "password_initialized": state.store.password_hash() is not None,
+            "active_sessions": state.store.count_sessions(),
+        },
+        "sampler": {
+            "enabled": settings.enable_sampler,
+            "interval_s": settings.sample_interval_s,
+            "retention_s": settings.sample_retention_s,
+            "samples": len(state.sampler.snapshot()),
+        },
+        "logs": {
+            "source": "journald",
+            "unit": settings.probe_unit,
+            "limit_max": settings.log_limit_max,
+        },
+        "capabilities": [dict(item) for item in CAPABILITIES],
+    }
+
+
+@router.post("/settings/password")
+async def change_password(
+    request: Request,
+    response: Response,
+    body: PasswordChangeBody,
+) -> dict[str, Any]:
+    state = get_state(request)
+    encoded = state.store.password_hash()
+    if encoded is None:
+        raise ApiError(409, "not_initialized", "admin password is not set")
+
+    if not verify_password(body.current_password, encoded):
+        raise ApiError(400, "invalid_password", "current password is incorrect")
+    if len(body.new_password) < state.settings.min_password_len:
+        raise ApiError(
+            400,
+            "weak_password",
+            f"password must be at least {state.settings.min_password_len} characters",
+        )
+    if body.new_password == body.current_password:
+        raise ApiError(
+            400, "invalid_argument", "new password must differ from the current one"
+        )
+
+    # 改口令等于凭据轮换：旧会话全部作废，再给当前浏览器下发新会话。
+    state.store.set_password_hash(hash_password(body.new_password))
+    revoked = state.store.delete_all_sessions()
+    issued = issue_session(state, client_ip(request))
+    set_session_cookie(response, state, issued.token)
+    payload = session_payload(state, issued.row)
+    payload["sessions_revoked"] = revoked
+    return payload

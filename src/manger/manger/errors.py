@@ -27,6 +27,7 @@ ERROR_CODES = frozenset(
         "invalid_since",
         "invalid_import",
         "invalid_argument",
+        "invalid_password",
         "logs_unavailable",
         "host_not_allowed",
         "not_found",

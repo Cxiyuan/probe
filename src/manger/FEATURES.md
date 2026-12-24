@@ -10,7 +10,8 @@
 - 单机、单探针、单管理员；绑定 `127.0.0.1`。
 - 把 probe 已有的只读状态（health / engines / stats）和规则 CRUD 包装成 UI 契约。
 - BFF 自己能造的东西：登录会话、概览聚合、stats 采样历史、规则导入导出、
-  运行日志读取、进程/服务状态。
+  运行日志读取、进程/服务状态、管理口令与运行参数（设置页）。
+- UI 的五个闭环（owner 定稿）：**登录 → 概览 → 规则 → 日志 → 设置**。
 
 非目标（不做，且不得以"顺手实现"的方式混进来）：
 
@@ -51,6 +52,8 @@
 | F-16 | BFF 自检端点（免鉴权） | BFF | `GET /healthz` | 进程内 | 已实现 |
 | F-17 | CI 门禁：ruff / mypy / pytest / 覆盖率 / 特权调用扫描 | CI | `.github/workflows/manger.yml` | — | 已实现 |
 | F-18 | systemd 单元与环境变量样例 | 部署 | `deploy/probe-ui.service`、`deploy/env.example` | — | 已实现 |
+| F-19 | 设置页只读运行参数 + 能力矩阵 | BFF | `GET /settings` | 进程内配置 + 能力表 | 已实现 |
+| F-1A | 管理口令修改 + 全量吊销旧会话 | BFF | `POST /settings/password` | scrypt 哈希 + `sessions` 表 | 已实现 |
 
 ## P1（需 probe 配合或 root helper，本期不实现）
 
