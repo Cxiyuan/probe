@@ -2,7 +2,6 @@ import { useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import {
   DownloadIcon,
-  ListFilterIcon,
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -19,7 +18,6 @@ import {
   deleteRules,
   exportRules,
   importRules,
-  rulesQueryKey,
   updateRule,
   useRulesQuery,
   type RuleInput,
