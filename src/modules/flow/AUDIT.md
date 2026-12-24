@@ -48,6 +48,24 @@
 - `IStats` 现有 captured/filtered_out/matched 计数；新增 flow 统计需扩展接口或独立计数器，避免破坏 contract-v1.4.0。
 - `IDispatch` 目前只面向 zeek；FEAT-03 会扩展双引擎，FEAT-01 不应把 Suricata 逻辑耦合进来。
 
+### 2.4 异常/错误语义（现状 + FEAT-01 要求）
+
+现状 `App::handle_frame()` 的 `try/catch` 覆盖统计、取快照、`matches()`、`submit()`，但 catch **只记日志、不转发、不计数**：这等于“静默丢弃”，既不是显式 fail-open，也不是可审计的 fail-closed。实现 FEAT-01 前必须把下面几类分开，不能一个 catch 吞掉：
+
+| 类别 | 触发 | 现状 | FEAT-01 要求 |
+| --- | --- | --- | --- |
+| 帧不合法 | 截断/畸形 IPv4、非首分片未关联、非 IPv4 且无 any 规则 | `parse_frame()`/`matches()` 返回不命中，无异常 | fail-closed（不转发），计入 filtered，不建流；这是输入校验，不是内部错误 |
+| 无快照 | 启动期/快照为空 | 不命中 | fail-closed + 审计 `no_snapshot`；热加载失败按 ADR 保留旧快照，正常不应出现 |
+| 筛选器/流表内部错误 | 快照访问异常、流表分配失败、不变量破坏 | catch 仅日志 + 丢帧 | **默认 fail-open + 审计/告警**（可配置 fail-closed）；审计 `filter_internal_error`，限频日志；不得抛出 capture 线程 |
+| 流表容量耗尽 | 新流无可用槽位 | 无（尚未实现） | 新流 fail-closed + 审计 `flow_capacity_exhausted`，已有流继续；可配置 fail-open |
+| dispatch 错误 | `dispatch_->submit()` 抛异常/队列不可用 | catch 仅日志 + 丢帧 | 无法 fail-open 到同一个失败的下发路径；审计 `dispatch_error`，不终止 capture；由 dispatch 健康/队列策略处理 |
+| capture 循环异常 | `capture_->run()` 抛出 | 记日志 + SIGTERM 停机 | 保持现有语义：整条采集故障，不能按帧 fail-open |
+
+- fail-open 的实现必须是“仍调用 `dispatch_->submit()`”；若该调用本身是异常源，则不能声称 fail-open，只能审计丢帧。
+- catch 中不得再抛异常；审计计数必须无阻塞/无分配或使用预分配计数器，避免异常路径再次失败。
+- 配置项：`filter.internal_error_policy = fail_open|fail_closed`（默认 `fail_open`）、`flow.capacity_policy = fail_closed|fail_open`（默认 `fail_closed`）；两者独立，不得合并成一个开关。
+- ICMP 无流表、仅 any 规则匹配；其错误路径按“帧不合法/正常不命中”处理，不进入内部错误 fail-open。
+
 ## 3. 候选接入方案
 
 ### 方案 A：新增流级分类层（推荐）
@@ -81,6 +99,7 @@
 - 统计：flow_new/flow_hit/flow_timeout/flow_evict/flow_deny；与现有 stats 分开或扩展。
 - 集成：`App::handle_frame()` 改为调用 classifier；`dispatch_->submit()` 不变；Suricata fan-out 留给 FEAT-03。
 - 失败默认分开：容量耗尽时**新流 fail-closed + 审计、已有流继续**（可配置 fail-open）；筛选器内部错误默认 **fail-open + 审计/告警**（可配置 fail-closed）。不得混成一个“丢弃/拒绝”。
+- 异常分类：`App::handle_frame()` 的 catch 必须按 §2.4 区分帧不合法、无快照、filter/flow 内部错误、dispatch 错误；只有 filter/flow 内部错误默认 fail-open，帧不合法仍是 fail-closed，dispatch 错误只能审计丢帧。审计计数器与限频日志在实现时一起落地。
 
 ## 5. 测试清单（实现时）
 
@@ -89,6 +108,7 @@
 - 生命周期：TCP/UDP 超时；长连接续期；淘汰；表满新流 fail-closed、已有流继续。
 - 热加载：新流立即用新规则；已允许流保持到 idle timeout；删除规则不拆流；deny cache 被清空；快照失败保留旧快照。
 - 内部错误：默认 fail-open + 审计；配置 fail-closed 后可测。
+- 异常注入：截断/畸形 IPv4 → 不转发、无 `filter_internal_error`；filter/flow 抛异常 → 默认仍 `submit()` 并审计，fail-closed 配置下丢弃并审计；`submit()` 抛异常 → 审计 `dispatch_error`、capture 不退出；无快照 → 丢弃并审计 `no_snapshot`。
 - 并发/性能：capture 线程无阻塞；1 Gbps 方法见 SPK-05；不写虚假数字。
 - 回归：现有 filter/capture/dispatch 测试全绿；API/stats 不破坏。
 
