@@ -1,0 +1,65 @@
+name: zeek-ndpi
+
+# M0: build the Zeek 9.0.2 + nDPI 6.0 image and prove the plugin loads.
+# All builds happen on GitHub Actions; the probe data plane is unchanged.
+
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - 'docker/zeek-ndpi/**'
+      - '.github/workflows/zeek-ndpi.yml'
+  pull_request:
+    paths:
+      - 'docker/zeek-ndpi/**'
+      - '.github/workflows/zeek-ndpi.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zeek-ndpi-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image-smoke:
+    name: image-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Arch guard (linux/amd64)
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+      - name: Build Zeek + nDPI image
+        run: |
+          set -euo pipefail
+          zeek_image="$(sed -n 's/^ZEEK_IMAGE=//p' docker/zeek-ndpi/versions.env)"
+          ndpi_version="$(sed -n 's/^NDPI_VERSION=//p' docker/zeek-ndpi/versions.env)"
+          ndpi_commit="$(sed -n 's/^NDPI_COMMIT=//p' docker/zeek-ndpi/versions.env)"
+          test -n "${zeek_image}"
+          test -n "${ndpi_version}"
+          test -n "${ndpi_commit}"
+          docker build --pull \
+            --build-arg "ZEEK_IMAGE=${zeek_image}" \
+            --build-arg "NDPI_VERSION=${ndpi_version}" \
+            --build-arg "NDPI_COMMIT=${ndpi_commit}" \
+            -f docker/zeek-ndpi/Dockerfile \
+            -t zeek-ndpi:ci \
+            docker/zeek-ndpi
+      - name: Verify plugin is discovered
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint zeek zeek-ndpi:ci -N 2>&1 | tee plugins.txt
+          grep -Fq 'NDPI::Zeek' plugins.txt
+      - name: Run pcap smoke test
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /opt/zeek-ndpi/tests/run_smoke.sh \
+            zeek-ndpi:ci 2>&1 | tee smoke.log
+          grep -Fq 'NDPI::Zeek plugin loaded' smoke.log
+          grep -Fq 'conn.log ndpi_m0_packets=' smoke.log

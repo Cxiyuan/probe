@@ -1,0 +1,102 @@
+# syntax=docker/dockerfile:1
+
+# M0 toolchain image: official Zeek 9.0.2 + nDPI 6.0 built as a Zeek C++ plugin.
+# The probe data plane is unchanged; the plugin only observes packets Zeek already
+# receives and, once M1 lands, writes per-connection nDPI results into conn.log.
+
+ARG ZEEK_IMAGE=zeek/zeek:9.0.2@sha256:72ce114e08861889004732ca3f65744eb9b5b6ac69940e9633c58a496eb0f320
+ARG NDPI_VERSION=6.0
+ARG NDPI_COMMIT=1a5293396337f9a72dfee1fa070b2c4b0a0a3aaf
+
+# Build nDPI on the same base image as the runtime to keep glibc/ABI aligned.
+FROM ${ZEEK_IMAGE} AS ndpi-build
+
+ARG NDPI_VERSION
+ARG NDPI_COMMIT
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        autoconf \
+        autoconf-archive \
+        automake \
+        ca-certificates \
+        g++ \
+        git \
+        libpcap-dev \
+        libtool \
+        make \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch "${NDPI_VERSION}" https://github.com/ntop/nDPI.git /src/ndpi \
+    && test "$(git -C /src/ndpi rev-parse HEAD)" = "${NDPI_COMMIT}"
+
+WORKDIR /src/ndpi
+
+RUN ./autogen.sh \
+    && ./configure --with-only-libndpi --prefix=/opt/ndpi \
+    && make -j"$(nproc)" \
+    && make install
+
+FROM ${ZEEK_IMAGE} AS plugin-build
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        cppzmq-dev \
+        libmaxminddb-dev \
+        libnode-dev \
+        libpcap-dev \
+        libssl-dev \
+        libuv1-dev \
+        pkg-config \
+        python3-dev \
+        zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ndpi-build /opt/ndpi /opt/ndpi
+COPY plugin/ /src/plugin/
+
+WORKDIR /src/plugin
+
+RUN zeek-config --version \
+    && zeek-config --cmake_dir \
+    && cmake -S . -B build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DNDPI_ROOT=/opt/ndpi \
+    && cmake --build build --parallel "$(nproc)" --target NDPI_Zeek
+
+FROM ${ZEEK_IMAGE} AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        ethtool \
+        iproute2 \
+        python3-minimal \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ndpi-build /opt/ndpi/lib/libndpi.so* /usr/local/lib/
+RUN ldconfig
+
+COPY --from=plugin-build /src/plugin/build/lib/ /opt/zeek-ndpi/plugin/lib/
+COPY --from=plugin-build /src/plugin/build/__zeek_plugin__ /opt/zeek-ndpi/plugin/__zeek_plugin__
+COPY scripts/ /opt/zeek-ndpi/scripts/
+COPY tests/ /opt/zeek-ndpi/tests/
+COPY entrypoint.sh /usr/local/bin/zeek-ndpi-entrypoint
+
+RUN chmod 0755 /usr/local/bin/zeek-ndpi-entrypoint /opt/zeek-ndpi/tests/run_smoke.sh \
+    && mkdir -p /var/log/zeek
+
+ENV ZEEK_PLUGIN_PATH=/opt/zeek-ndpi/plugin
+ENV ZEEK_PLUGIN_ACTIVATE=NDPI::Zeek
+
+WORKDIR /var/log/zeek
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
+    CMD pgrep -x zeek >/dev/null || exit 1
+
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/zeek-ndpi-entrypoint"]
