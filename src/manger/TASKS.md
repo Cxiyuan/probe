@@ -52,10 +52,13 @@
 
 ## T.3 P1（需 probe 或 root helper 配合）
 
-- [~] T-30 probe 新增 `GET /api/v1/config/effective`（脱敏）——归属 probe 侧。
-- [~] T-31 probe 新增 `probe --check-config <path>`（只解析校验，不建目录不建库）——归属 probe 侧。
-- [~] T-32 probe 新增 `POST /api/v1/engines/zeek/check`（`dispatch_->check_once()`）——归属 probe 侧。
-- [~] T-33 probe 本地 API 加 Bearer token 鉴权——归属 probe 侧，BFF 侧加 header 注入。
+> 归属声明：T-30..T-33 是 **probe 数据面的 C++ 改动**，由「探针开发」会话实现；
+> 本分支（Python BFF）只在这些端点就绪后调用，不改 `src/framework`、`src/modules`。
+
+- [~] T-30 probe 新增 `GET /api/v1/config/effective`（脱敏）——C++，探针开发会话。
+- [~] T-31 probe 新增 `probe --check-config <path>`（只解析校验，不建目录不建库）——C++，探针开发会话。
+- [~] T-32 probe 新增 `POST /api/v1/engines/zeek/check`（`dispatch_->check_once()`）——C++，探针开发会话。
+- [~] T-33 probe 本地 API 加 Bearer token 鉴权——C++，探针开发会话；BFF 侧只加 header 注入。
 - [ ] T-34 root helper 骨架：`/run/probe-helper.sock`、`root:probe-ui 0660`、`SO_PEERCRED` 校验、固定动作白名单。
 - [ ] T-35 BFF `GET /config`（读 helper/probe 的有效配置）。
 - [ ] T-36 BFF `PUT /config/draft` + `POST /config/validate`（调 probe `--check-config`）。
