@@ -160,3 +160,44 @@ export interface HistoryResponse {
   count: number
   samples: StatsSample[]
 }
+
+export interface Rule {
+  id: number
+  src_ip: string
+  dst_ip: string
+  dst_port: number | string
+  proto: string
+  created_at?: string
+  updated_at?: string
+}
+
+export interface RulesResponse {
+  rules: Rule[]
+  count: number
+}
+
+export interface RuleFilters {
+  src_ip: string
+  dst_ip: string
+  proto: string
+}
+
+export interface ExportDocument {
+  schema: string
+  exported_at: string
+  count: number
+  rules: Rule[]
+}
+
+export interface ImportResult {
+  dry_run: boolean
+  count?: number
+  created?: number
+  failed?: number
+  results?: Array<{
+    index: number
+    ok: boolean
+    rule?: Rule
+    error?: { code: string; message: string }
+  }>
+}

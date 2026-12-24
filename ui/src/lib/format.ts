@@ -78,3 +78,11 @@ export function formatRelative(ms: number | undefined | null): string {
   }
   return formatTime(ms)
 }
+
+export function formatIso(value: string | undefined | null): string {
+  if (!value) {
+    return "—"
+  }
+  const ms = Date.parse(value)
+  return Number.isNaN(ms) ? value : formatTime(ms)
+}
