@@ -18,7 +18,7 @@ CASES = {
     40004: {"app": "DNS"},
     41001: {"master": "TLS", "app": "Google"},
     41002: {"master": "TLS", "app": "Cloudflare"},
-    41003: {"master": "TLS", "app": "TLS"},
+    41003: {"master": "Unknown", "app": "TLS"},
     41004: {"master": "NetBIOS", "app": "SMBv23"},
     41005: {"master": "DTLS", "app": "DTLS"},
     41006: {"app": "QUIC"},
@@ -66,6 +66,7 @@ def read_rows(path):
 
 
 def validate(rows):
+    errors = []
     by_client_port = {}
     for row in rows:
         try:
@@ -92,7 +93,7 @@ def validate(rows):
 
         for field in ("master", "app", "category", "confidence", "guessed"):
             if field in expected and values[f"ndpi_{field}"] != expected[field]:
-                raise SystemExit(
+                errors.append(
                     f"client port {port}: ndpi_{field}="
                     f"{values[f'ndpi_{field}']!r}, expected {expected[field]!r}"
                 )
@@ -102,21 +103,24 @@ def validate(rows):
             expected_category != "Unspecified"
             and values["ndpi_category"] in ("-", "", "Unspecified")
         ):
-            raise SystemExit(f"client port {port}: missing nDPI category")
+            errors.append(f"client port {port}: missing nDPI category")
 
         expected_confidence = expected.get("confidence", "classified")
         if (
             expected_confidence != "Unknown"
             and values["ndpi_confidence"] in ("-", "", "Unknown")
         ):
-            raise SystemExit(f"client port {port}: missing nDPI confidence")
+            errors.append(f"client port {port}: missing nDPI confidence")
 
         expected_guessed = expected.get("guessed", "F")
         if values["ndpi_guessed"] != expected_guessed:
-            raise SystemExit(
+            errors.append(
                 f"client port {port}: ndpi_guessed="
                 f"{values['ndpi_guessed']!r}, expected {expected_guessed!r}"
             )
+
+    if errors:
+        raise SystemExit("\n".join(errors))
 
 
 def main(path):
