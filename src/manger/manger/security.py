@@ -127,37 +127,46 @@ class AttemptThrottle:
         self._failures: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
 
-    def _prune(self, key: str, now: float) -> deque[float]:
+    def _pruned(self, key: str, now: float) -> deque[float] | None:
+        """只读路径：不创建桶，桶空即回收，避免状态泄漏。"""
+
         bucket = self._failures.get(key)
         if bucket is None:
-            bucket = deque()
-            self._failures[key] = bucket
+            return None
         while bucket and now - bucket[0] > self._window_s:
             bucket.popleft()
+        if not bucket:
+            self._failures.pop(key, None)
+            return None
         return bucket
+
+    def _state_of(self, bucket: deque[float], now: float) -> ThrottleState:
+        if len(bucket) < self._max_failures:
+            return ThrottleState(blocked_for_s=0.0, failures=len(bucket))
+        return ThrottleState(
+            blocked_for_s=max(0.0, self._window_s - (now - bucket[0])),
+            failures=len(bucket),
+        )
 
     def state(self, key: str) -> ThrottleState:
         now = self._clock()
         with self._lock:
-            bucket = self._prune(key, now)
-            if len(bucket) < self._max_failures:
-                return ThrottleState(blocked_for_s=0.0, failures=len(bucket))
-            return ThrottleState(
-                blocked_for_s=max(0.0, self._window_s - (now - bucket[0])),
-                failures=len(bucket),
-            )
+            bucket = self._pruned(key, now)
+            if bucket is None:
+                return ThrottleState(blocked_for_s=0.0, failures=0)
+            return self._state_of(bucket, now)
 
     def record_failure(self, key: str) -> ThrottleState:
         now = self._clock()
         with self._lock:
-            bucket = self._prune(key, now)
+            bucket = self._failures.get(key)
+            if bucket is None:
+                bucket = deque()
+                self._failures[key] = bucket
+            while bucket and now - bucket[0] > self._window_s:
+                bucket.popleft()
             bucket.append(now)
-            if len(bucket) < self._max_failures:
-                return ThrottleState(blocked_for_s=0.0, failures=len(bucket))
-            return ThrottleState(
-                blocked_for_s=max(0.0, self._window_s - (now - bucket[0])),
-                failures=len(bucket),
-            )
+            return self._state_of(bucket, now)
 
     def reset(self, key: str) -> None:
         with self._lock:

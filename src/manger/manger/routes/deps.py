@@ -71,10 +71,20 @@ async def require_session(request: Request) -> SessionRow:
     return row
 
 
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
 async def require_csrf(
     request: Request,
     session: SessionRow = Depends(require_session),
 ) -> SessionRow:
+    """路由级统一挂载：读方法放行，写方法必须带 X-CSRF-Token。
+
+    放在路由 dependencies 里而不是逐个端点手写，避免新增写端点时漏掉校验。
+    """
+
+    if request.method in SAFE_METHODS:
+        return session
     provided = request.headers.get(CSRF_HEADER, "")
     if not provided or not tokens_equal(provided, session.csrf_token):
         raise ApiError(403, "csrf_invalid", f"missing or invalid {CSRF_HEADER} header")

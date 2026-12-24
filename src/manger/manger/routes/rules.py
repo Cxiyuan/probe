@@ -13,14 +13,13 @@ from fastapi import APIRouter, Body, Depends, Request, Response
 from pydantic import BaseModel
 
 from manger.errors import ApiError
-from manger.routes.deps import get_state, require_csrf, require_session
-from manger.store import SessionRow
+from manger.routes.deps import get_state, require_csrf
 from manger.upstream import forward
 
 router = APIRouter(
     prefix="/api/ui/v1",
     tags=["rules"],
-    dependencies=[Depends(require_session)],
+    dependencies=[Depends(require_csrf)],
 )
 
 RULE_FIELDS = ("src_ip", "dst_ip", "dst_port", "proto")
@@ -147,7 +146,6 @@ async def import_rules(request: Request, body: ImportBody) -> dict[str, Any]:
 async def delete_rules(
     request: Request,
     body: DeleteBody,
-    session: SessionRow = Depends(require_csrf),
 ) -> dict[str, Any]:
     state = get_state(request)
     if not body.ids:
@@ -174,7 +172,6 @@ async def update_rule(
     request: Request,
     rule_id: int,
     body: dict[str, Any] = Body(...),
-    session: SessionRow = Depends(require_csrf),
 ) -> dict[str, Any]:
     state = get_state(request)
     return await forward(state.probe, "PUT", f"/api/v1/filters/{rule_id}", json_body=body)
@@ -184,7 +181,6 @@ async def update_rule(
 async def delete_rule(
     request: Request,
     rule_id: int,
-    session: SessionRow = Depends(require_csrf),
 ) -> dict[str, Any]:
     state = get_state(request)
     return await forward(state.probe, "DELETE", f"/api/v1/filters/{rule_id}")

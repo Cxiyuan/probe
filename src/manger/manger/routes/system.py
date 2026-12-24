@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from manger import CONTRACT, PHASE, SERVICE_NAME, __version__
-from manger.routes.deps import get_state, require_session
+from manger.routes.deps import get_state, require_csrf
 from manger.sysinfo import collect_system_state
 from manger.upstream import safe_get
 
@@ -22,7 +22,7 @@ public_router = APIRouter(prefix="/api/ui/v1", tags=["system"])
 router = APIRouter(
     prefix="/api/ui/v1",
     tags=["system"],
-    dependencies=[Depends(require_session)],
+    dependencies=[Depends(require_csrf)],
 )
 
 

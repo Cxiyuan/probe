@@ -9,12 +9,12 @@ from fastapi import APIRouter, Depends, Request
 
 from manger.errors import ApiError
 from manger.journal import JournalUnavailable, level_rank, read_journal, validate_since
-from manger.routes.deps import get_state, require_session
+from manger.routes.deps import get_state, require_csrf
 
 router = APIRouter(
     prefix="/api/ui/v1",
     tags=["logs"],
-    dependencies=[Depends(require_session)],
+    dependencies=[Depends(require_csrf)],
 )
 
 

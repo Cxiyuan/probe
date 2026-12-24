@@ -107,9 +107,8 @@ async def login(request: Request, response: Response, body: LoginBody) -> dict[s
         raise ApiError(409, "not_initialized", "admin password is not set; use /auth/bootstrap")
 
     if not verify_password(body.password, encoded):
+        # 触发上限的这次仍按凭据错误回 401；下一次请求才会被限速拒绝。
         state.throttle.record_failure(key)
-        if state.throttle.state(key).blocked_for_s > 0:
-            _raise_too_many(state, key)
         raise ApiError(401, "unauthenticated", "invalid password")
 
     state.throttle.reset(key)

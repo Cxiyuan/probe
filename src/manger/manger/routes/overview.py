@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Request
 
 from manger import CONTRACT, PHASE, __version__
 from manger.errors import ApiError
-from manger.routes.deps import get_state, require_session
+from manger.routes.deps import get_state, require_csrf
 from manger.sampler import parse_window
 from manger.sysinfo import collect_system_state
 from manger.upstream import forward, safe_get
@@ -21,7 +21,7 @@ from manger.upstream import forward, safe_get
 router = APIRouter(
     prefix="/api/ui/v1",
     tags=["overview"],
-    dependencies=[Depends(require_session)],
+    dependencies=[Depends(require_csrf)],
 )
 
 
