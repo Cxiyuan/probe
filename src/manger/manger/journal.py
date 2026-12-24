@@ -25,7 +25,9 @@ PRIORITY_NAMES: tuple[str, ...] = (
 )
 LEVEL_RANK: dict[str, int] = {name: rank for rank, name in enumerate(PRIORITY_NAMES)}
 
-Runner = Callable[..., subprocess.CompletedProcess[str]]
+# 别名里不做运行时下标：CompletedProcess 的可下标性依赖 CPython 版本，
+# 用 Any 保住导入期安全，调用处仍有类型标注。
+Runner = Callable[..., Any]
 
 
 class JournalUnavailable(RuntimeError):

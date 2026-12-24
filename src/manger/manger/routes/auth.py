@@ -12,13 +12,7 @@ from pydantic import BaseModel, Field
 
 from manger import PHASE
 from manger.errors import ApiError
-from manger.routes.deps import (
-    AppState,
-    client_ip,
-    get_state,
-    lookup_session,
-    require_csrf,
-)
+from manger.routes.deps import AppState, client_ip, get_state, lookup_session, require_csrf
 from manger.security import (
     hash_password,
     new_token,

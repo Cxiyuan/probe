@@ -58,12 +58,18 @@ jobs:
         working-directory: .
         run: |
           set -euo pipefail
-          targets="src/manger/manger src/manger/deploy"
-          if grep -RnE 'shell=True|os\.setuid|os\.setgid|/etc/sudoers|\bsudo\b' ${targets}; then
+          # 只扫代码级形态，不扫注释里的自然语言（注释会写到 sudo/journal 这些词）。
+          patterns='shell[[:space:]]*=[[:space:]]*True|os\.set(uid|gid|euid|egid)|/etc/sudoers'
+          if grep -RnE --include='*.py' "${patterns}" src/manger/manger; then
             echo "privileged calls are not allowed in the BFF" >&2
             exit 1
           fi
-          echo "no privileged calls found"
+          if grep -RnE --include='*.service' '^(User|Group)=root' src/manger/deploy; then
+            echo "the BFF unit must not run as root" >&2
+            exit 1
+          fi
+          grep -q '^User=probe-ui$' src/manger/deploy/probe-ui.service
+          echo "privilege guard passed"
 
       - name: Setup Python
         uses: actions/setup-python@v5

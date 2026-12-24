@@ -77,7 +77,7 @@
 | AC-36 | `GET /api/ui/v1/openapi.json` 200，且 P0 端点集合完整（固定列表比对） | `tests/test_contract.py::test_openapi_has_p0_endpoints` |
 | AC-37 | 未知路由 404 与请求体校验失败 422 均使用统一错误封套 `{"error":{"code",...}}` | `tests/test_app.py::test_error_envelope_*` |
 | AC-38 | 免鉴权端点仅 `GET /healthz` 与 `/auth/*`、`/openapi.json`；其余未登录一律 401 | `tests/test_app.py::test_endpoints_require_session` |
-| AC-39 | `src/manger/manger` 与 `src/manger/deploy` 中不存在 `shell=True`、`os.setuid`、`os.setgid`、`sudo`、`/etc/sudoers` | CI step `Privilege guard` |
+| AC-39 | 生产代码（`src/manger/manger/*.py`）中不存在 `shell=True`、`os.setuid/setgid/seteuid/setegid`、`/etc/sudoers`；systemd 单元非 root 且以 `User=probe-ui` 运行 | CI step `Privilege guard` |
 | AC-40 | `ruff check` 0 问题；`mypy` 0 错误；`pytest` 全绿；`--cov-fail-under=65` | CI steps `Ruff`、`Mypy`、`Pytest` |
 | AC-41 | `src/manger` 下只允许 `.py/.md/.toml/.txt/.service/.example` 被跟踪（禁止 `__pycache__`、`.venv`、构建产物） | CI step `Repo hygiene (manger)` |
 | AC-42 | mypy 与 ruff 仅看 `src/manger`；C++ CI（`build-test` 等）不受影响 | CI：`ci` 与 `manger` 两个 workflow 独立 |

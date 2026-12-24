@@ -60,7 +60,7 @@ def _validate_rule(item: Any, index: int) -> dict[str, Any]:
                 detail={"index": index, "field": field},
             )
     port = item["dst_port"]
-    if isinstance(port, bool) or not isinstance(port, (int, str)):
+    if isinstance(port, bool) or not isinstance(port, int | str):
         raise ApiError(
             400,
             "invalid_import",

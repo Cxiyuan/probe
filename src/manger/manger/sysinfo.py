@@ -10,8 +10,11 @@ import os
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
-Runner = Callable[..., subprocess.CompletedProcess[str]]
+# 别名里不做运行时下标：CompletedProcess 的可下标性依赖 CPython 版本，
+# 用 Any 保住导入期安全，调用处仍有类型标注。
+Runner = Callable[..., Any]
 
 SYSTEMCTL_PROPERTIES = (
     "ActiveState",
