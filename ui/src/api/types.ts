@@ -201,3 +201,77 @@ export interface ImportResult {
     error?: { code: string; message: string }
   }>
 }
+
+export interface LogEntry {
+  ts: string
+  level: string
+  unit: string
+  message: string
+}
+
+export interface LogsResponse {
+  unit: string
+  source: string
+  q: string | null
+  count: number
+  entries: LogEntry[]
+}
+
+export interface Capability {
+  id: string
+  available: boolean
+  path: string | null
+  requires: string | null
+}
+
+export interface SettingsResponse {
+  generated_at_ms: number
+  bff: {
+    version: string
+    phase: string
+    contract: string
+    uptime_s: number
+    host: string
+    port: number
+    db_path: string
+  }
+  probe: {
+    base_url: string
+    unit: string
+    api_scope: string
+    probe_auth: string
+  }
+  security: {
+    admin_username: string
+    cookie_name: string
+    cookie_secure: boolean
+    session_ttl_s: number
+    min_password_len: number
+    password_initialized: boolean
+    active_sessions: number
+  }
+  sampler: {
+    enabled: boolean
+    interval_s: number
+    retention_s: number
+    persist_retention_s: number
+    samples: number
+    persisted_samples: number
+    persist_errors: number
+  }
+  logs: {
+    source: string
+    unit: string
+    limit_max: number
+    query_max_len: number
+  }
+  capabilities: Capability[]
+}
+
+export interface PasswordChangeResponse {
+  authenticated: boolean
+  username: string | null
+  csrf_token: string | null
+  expires_at: number | null
+  sessions_revoked: number
+}
