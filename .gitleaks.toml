@@ -1,7 +1,7 @@
 # gitleaks 配置：对固定版本的第三方 vendored 单头文件做全局路径白名单。
 # 版本与校验和见 src/framework/third_party/README.md。
 
-title = "probe-interface"
+title = "probe"
 
 # 使用内置规则集；本文件只追加白名单（否则会替换掉默认规则，导致扫描失效）。
 [extend]

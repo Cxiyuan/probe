@@ -371,7 +371,7 @@ void test_log_levels() {
 void test_cli() {
     probe::CliOptions options;
     std::string error;
-    CHECK(run_parse({"probe-interface", "--iface", "eth0", "--db=/tmp/probe.db", "--api",
+    CHECK(run_parse({"probe", "--iface", "eth0", "--db=/tmp/probe.db", "--api",
                      "127.0.0.1:9000", "--sysfs-root", "/tmp/fake-sys", "--log-level", "debug"},
                     options, error));
     CHECK(options.iface == "eth0");
@@ -382,18 +382,18 @@ void test_cli() {
     CHECK(options.log_level == "debug");
 
     probe::CliOptions help_options;
-    CHECK(run_parse({"probe-interface", "--help"}, help_options, error));
+    CHECK(run_parse({"probe", "--help"}, help_options, error));
     CHECK(help_options.help);
 
     probe::CliOptions bad_options;
     error.clear();
-    CHECK(!run_parse({"probe-interface", "--bogus"}, bad_options, error));
+    CHECK(!run_parse({"probe", "--bogus"}, bad_options, error));
     CHECK(!error.empty());
 
     probe::CliOptions bad_api;
     error.clear();
-    CHECK(!run_parse({"probe-interface", "--api", "127.0.0.1"}, bad_api, error));
-    CHECK(!run_parse({"probe-interface", "--api", "127.0.0.1:70000"}, bad_api, error));
+    CHECK(!run_parse({"probe", "--api", "127.0.0.1"}, bad_api, error));
+    CHECK(!run_parse({"probe", "--api", "127.0.0.1:70000"}, bad_api, error));
 }
 
 std::filesystem::path write_temp_config(const std::string& name, const std::string& content) {
@@ -468,7 +468,7 @@ void test_config_file() {
     std::filesystem::remove(bad_key);
 
     const auto missing_dir = std::filesystem::current_path() / "probe-framework-missing-config";
-    const auto missing_config_path = missing_dir / "probe-interface.json";
+    const auto missing_config_path = missing_dir / "probe.json";
     std::filesystem::remove_all(missing_dir, ec);
     probe::CliOptions missing_config;
     missing_config.config_path = missing_config_path.string();
@@ -481,7 +481,7 @@ void test_config_file() {
 }
 
 void test_default_paths_and_root() {
-    CHECK(std::string(probe::kDefaultConfigPath) == "/xbits/etc/probe-interface.json");
+    CHECK(std::string(probe::kDefaultConfigPath) == "/xbits/etc/probe.json");
     CHECK(std::string(probe::kDefaultDbPath) == "/xbits/data/filters.db");
     CHECK(probe::root_privilege_error(0).empty());
     CHECK(!probe::root_privilege_error(1000).empty());
@@ -551,11 +551,11 @@ void test_engine_netns_config() {
     CHECK(config.dispatch.endpoints[zeek_index].netns_pidfile.empty());
 
     CHECK(load("probe-netns-pidfile.json",
-               R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns_pidfile":"/run/probe-interface/zeek.pid"}}}})json",
+               R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns_pidfile":"/run/probe/zeek.pid"}}}})json",
                config, error));
     CHECK(config.dispatch.endpoints[zeek_index].netns.empty());
     CHECK(config.dispatch.endpoints[zeek_index].netns_pidfile ==
-          "/run/probe-interface/zeek.pid");
+          "/run/probe/zeek.pid");
 
     // netns 与 netns_pidfile 互斥。
     CHECK(!load("probe-netns-both.json",

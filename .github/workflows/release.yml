@@ -51,15 +51,15 @@ jobs:
         run: |
           set -euo pipefail
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             sudo rm -rf /xbits
           }
           trap cleanup EXIT
-          cli_version="$(./build/probe-interface --version)"
+          cli_version="$(./build/probe --version)"
           echo "${cli_version}"
           case "${cli_version}" in
-            "probe-interface ${GITHUB_REF_NAME} (contract "*) ;;
+            "probe ${GITHUB_REF_NAME} (contract "*) ;;
             *)
               echo "unexpected --version output: ${cli_version}" >&2
               exit 1
@@ -67,7 +67,7 @@ jobs:
           esac
           sudo rm -rf /xbits
           # shellcheck disable=SC2024
-          sudo timeout --signal=TERM 20s ./build/probe-interface --api 127.0.0.1:18793 \
+          sudo timeout --signal=TERM 20s ./build/probe --api 127.0.0.1:18793 \
             >"${RUNNER_TEMP}/release-health.log" 2>&1 &
           app_pid=$!
           health_ok=false
@@ -95,14 +95,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp build/probe-interface dist/probe-interface
-          (cd dist && sha256sum probe-interface > probe-interface.sha256)
+          cp build/probe dist/probe
+          (cd dist && sha256sum probe > probe.sha256)
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
-            dist/probe-interface \
-            dist/probe-interface.sha256 \
+            dist/probe \
+            dist/probe.sha256 \
             --title "统一抓包入口 ${GITHUB_REF_NAME}" \
             --notes-file src/framework/release-notes-v1.md
