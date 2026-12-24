@@ -247,7 +247,13 @@ jobs:
           mapfile -d '' sources < <(
             find src/framework/src src/modules -type f -name '*.cpp' -print0 | sort -z
           )
-          clang-tidy-18 -p build-tidy "${sources[@]}"
+          log="${RUNNER_TEMP}/clang-tidy.log"
+          clang-tidy-18 -p build-tidy --warnings-as-errors='*' "${sources[@]}" \
+            2>&1 | tee "${log}"
+          if grep -q 'Error parsing' "${log}"; then
+            echo "clang-tidy rejected its configuration" >&2
+            exit 1
+          fi
 
   coverage:
     name: coverage
