@@ -1479,8 +1479,10 @@ jobs:
           sudo ip link set probe-ns-a up
           sudo ip link set probe-ns-b up
 
-          printf '%s\n' "{\"dispatch\":{\"veth_mtu\":1400,\"engines\":{\"zeek\":{\"veth\":\"zeek-out\",\"peer\":\"zeek-in\",\"netns_pidfile\":\"${pidfile}\"}}}}" \
-            >"${config}"
+          netns_config="{\"dispatch\":{\"veth_mtu\":1400,\"engines\":{\"zeek\":{"
+          netns_config+="\"veth\":\"zeek-out\",\"peer\":\"zeek-in\","
+          netns_config+="\"netns_pidfile\":\"${pidfile}\"}}}}"
+          printf '%s\n' "${netns_config}" >"${config}"
           sudo ./build/probe-interface --config "${config}" --iface probe-ns-a \
             --print-config | jq -e --arg pidfile "${pidfile}" \
             '.dispatch.engines.zeek.netns_pidfile == $pidfile' >/dev/null
