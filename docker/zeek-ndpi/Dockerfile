@@ -82,6 +82,9 @@ RUN apt-get update \
 COPY --from=ndpi-build /opt/ndpi/lib/libndpi.so* /usr/local/lib/
 RUN ldconfig
 
+COPY --from=ndpi-build /src/ndpi/COPYING /usr/share/licenses/ndpi/COPYING
+COPY --from=ndpi-build /src/ndpi/README.license.md /usr/share/licenses/ndpi/README.license.md
+
 COPY --from=plugin-build /src/plugin/build/lib/ /opt/zeek-ndpi/plugin/lib/
 COPY --from=plugin-build /src/plugin/build/__zeek_plugin__ /opt/zeek-ndpi/plugin/__zeek_plugin__
 COPY scripts/ /opt/zeek-ndpi/scripts/

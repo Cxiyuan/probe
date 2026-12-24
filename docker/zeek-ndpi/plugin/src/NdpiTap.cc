@@ -46,6 +46,10 @@ bool GetL3Buffer(const zeek::Packet& pkt, const unsigned char*& data, unsigned s
         // cap_len cover it, but pkt.data still points at the last fragment.
         if ( declared_len == 0 )
             return false;
+        // Keep the bound valid even if Zeek's reassembly accounting changes:
+        // cap_len is the only capture-level upper bound available here.
+        if ( declared_len > pkt.cap_len )
+            return false;
         available = declared_len;
     }
     else if ( l3_addr >= frame_begin && l3_addr < frame_end ) {
