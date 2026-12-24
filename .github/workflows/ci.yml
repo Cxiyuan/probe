@@ -451,6 +451,8 @@ jobs:
             find docker/zeek-ndpi -type f -name '*.py' -print0
           )
           if [ "${#python_files[@]}" -gt 0 ]; then
+            python3 -m pip install --user --break-system-packages --quiet ruff
+            python3 -m ruff check "${python_files[@]}"
             python3 -m compileall -q "${python_files[@]}"
           fi
           echo "Zeek scripts and tooling validated; image/plugin smoke remains in zeek-ndpi.yml"
