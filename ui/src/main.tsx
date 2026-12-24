@@ -20,7 +20,7 @@ async function enableMocking() {
     return
   }
   const { worker } = await import("@/dev/mock")
-  await worker.start({ onUnhandledRequest: "bypass", quiet: true })
+  await worker.start({ onUnhandledFrame: "bypass", quiet: true })
 }
 
 await enableMocking()
