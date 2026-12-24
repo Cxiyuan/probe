@@ -6,6 +6,8 @@ from fastapi.testclient import TestClient
 
 OPENAPI_PATHS = "/api/ui/v1/openapi.json"
 
+# 说明：`/api/ui/v1/openapi.json` 是 OpenAPI 文档端点，本身不出现在 document["paths"]，
+# 因此不列入下表；它的可用性与 200 由 test_openapi_is_public 覆盖（对应 F-15）。
 EXPECTED_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
     {
         ("get", "/api/ui/v1/healthz"),

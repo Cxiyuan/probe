@@ -48,7 +48,7 @@
 | F-12 | 运行日志读取（journald） | BFF | `GET /logs` | `journalctl --output=json` | 已实现 |
 | F-13 | 进程 / 服务状态只读 | BFF | `GET /system` | `/proc/<pid>/stat`、`systemctl show` | 已实现 |
 | F-14 | 统一错误封套与上游错误透传 | BFF | 所有端点 | — | 已实现 |
-| F-15 | OpenAPI 契约输出 | BFF | `GET /api/ui/v1/openapi.json` | FastAPI | 已实现 |
+| F-15 | OpenAPI 契约输出（文档端点，不进 `paths` 集合） | BFF | `GET /api/ui/v1/openapi.json` | FastAPI | 已实现 |
 | F-16 | BFF 自检端点（免鉴权） | BFF | `GET /healthz` | 进程内 | 已实现 |
 | F-17 | CI 门禁：ruff / mypy / pytest / 覆盖率 / 特权调用扫描 | CI | `.github/workflows/manger.yml` | — | 已实现 |
 | F-18 | systemd 单元与环境变量样例 | 部署 | `deploy/probe-ui.service`、`deploy/env.example` | — | 已实现 |
