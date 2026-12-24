@@ -17,10 +17,10 @@ import sys
 
 FIELDS = ["ndpi_master", "ndpi_app", "ndpi_category", "ndpi_confidence", "ndpi_guessed"]
 EXPECTED = {
-    40001: "TLS",   # TLS 1.2, SNI www.google.com
-    40002: "TLS",   # TLS 1.3, SNI www.cloudflare.com
-    40003: "HTTP",  # HTTP/1.1 request and response
-    40004: "DNS",   # DNS query and response over UDP
+    40001: ("TLS", "Google"),   # TLS 1.2, SNI www.google.com
+    40002: ("TLS", "Cloudflare"),  # TLS 1.3, SNI www.cloudflare.com
+    40003: (None, "HTTP"),      # HTTP/1.1 request and response
+    40004: (None, "DNS"),       # DNS query and response over UDP
 }
 
 fields = None
@@ -48,7 +48,7 @@ for row in rows:
     except (KeyError, ValueError):
         continue
 
-for port, expected_master in EXPECTED.items():
+for port, (expected_master, expected_app) in EXPECTED.items():
     row = by_client_port.get(port)
     if row is None:
         raise SystemExit(f"no conn.log row for client port {port}; rows={rows}")
@@ -56,13 +56,16 @@ for port, expected_master in EXPECTED.items():
     values = {field: row.get(field, "-") for field in FIELDS}
     print(f"conn.log client_port={port} {values}")
 
-    if values["ndpi_master"] != expected_master:
+    if expected_master is not None and values["ndpi_master"] != expected_master:
         raise SystemExit(
             f"client port {port}: ndpi_master={values['ndpi_master']!r}, "
             f"expected {expected_master!r}"
         )
-    if values["ndpi_app"] in ("-", "", "Unknown"):
-        raise SystemExit(f"client port {port}: nDPI did not identify an application: {values}")
+    if values["ndpi_app"] != expected_app:
+        raise SystemExit(
+            f"client port {port}: ndpi_app={values['ndpi_app']!r}, "
+            f"expected {expected_app!r}"
+        )
     if values["ndpi_category"] in ("-", "", "Unspecified"):
         raise SystemExit(f"client port {port}: missing nDPI category: {values}")
     if values["ndpi_confidence"] in ("-", "", "Unknown"):
