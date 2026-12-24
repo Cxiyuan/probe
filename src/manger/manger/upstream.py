@@ -59,4 +59,4 @@ async def forward(
             error["message"],
             detail={"upstream_status": result.status},
         )
-    return result.body if isinstance(result.body, Mapping) else {"data": result.body}
+    return dict(result.body) if isinstance(result.body, Mapping) else {"data": result.body}
