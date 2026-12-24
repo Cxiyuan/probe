@@ -45,11 +45,25 @@ OCSF 1.10.0 的具体 `class_uid`、profile、字段可选性以官方发布物�
 
 同一流事件尽量同 key；`community_id` 缺失时允许 fallback，不伪造。
 
+### Topic → source / event_type
+
+topic 与 envelope 字段必须一一对应，connector 不靠猜：
+
+| topic | `source` | `event_type` | 说明 |
+| --- | --- | --- | --- |
+| `probe.zeek.v1` | `zeek` | `zeek.<stream>`（如 `zeek.conn`/`zeek.dns`/`zeek.http`/`zeek.ssl`/`zeek.files`） | stream 名来自 Zeek writer；不输出 notice.log |
+| `probe.suricata.alert.v1` | `suricata` | `suricata.alert` | 仅 EVE alert |
+
+- `event_version` 与契约版本分开：事件结构版本固定 `1.0.0` 起；契约版本见第 7 节。
+- 新增 stream 必须先在契约中登记 `event_type`，不得让 connector 动态拼接未登记值。
+- topic 不放进事件体；由 connector 按 source/event_type 选择。
+
 ### Envelope（草案）
 
 ```json
 {
   "probe_id": "probe-01",
+  "source": "zeek",
   "event_type": "zeek.conn",
   "event_version": "1.0.0",
   "event_id": "01J...",
@@ -57,13 +71,17 @@ OCSF 1.10.0 的具体 `class_uid`、profile、字段可选性以官方发布物�
   "community_id": "1:abcdef...",
   "zeek_uid": "C...",
   "flow_id": "probe-flow-...",
-  "payload": { }
+  "payload": { },
+  "raw": null
 }
 ```
 
+- `source`：`zeek` 或 `suricata`，与 topic/event_type 按上表一致；不是从 topic 名反推。
 - `event_id`：全局唯一、可去重；生成方式（ULID/UUIDv7/其他）在实现前定。
 - `observed_at`：RFC3339 UTC，毫秒或微秒精度固定一种。
-- `payload`：OCSF event 或 raw fallback；envelope 与 OCSF `metadata` 的字段归属必须二选一，避免重复。
+- `payload`：OCSF event；映射不完整/失败时可为 null，原始字段放 `raw`。
+- `raw`：原始字段保留对象或 null；不得与 `payload` 重复堆同一字段；体积上限/截断策略在 WP0 定。
+- envelope 与 OCSF `metadata` 的字段归属必须二选一，避免重复；`source`/`event_type`/`event_version`/`event_id`/`observed_at`/`probe_id` 的归属在契约内一次定死。
 - 不把 Kafka topic/partition 放进事件体；由 connector 决定。
 
 ## 4. 映射（v1 核心）
@@ -87,7 +105,7 @@ OCSF 1.10.0 的具体 `class_uid`、profile、字段可选性以官方发布物�
 - 已知但 OCSF 无位置的字段：放入 `unmapped` 或 `probe.ext.*` 命名空间；不得覆盖 OCSF 标准字段。
 - 未知来源：保留 raw payload + `raw` 标记；validator 不因未知字段失败，但必须可审计。
 - 扩展字段命名：`probe.<domain>.<field>`；版本化；禁止平台专用字段硬编码进核心。
-- PII：明文保留不等于无保护落盘；Kafka TLS/SASL、topic ACL、缓存权限/加密由部署与 SPK-04 定。
+- PII：明文保留不等于无保护落盘；**v1 必须给出 Kafka TLS/SASL、topic ACL、缓存权限/加密、保留/删除方案**；具体实现与密钥管理在 WP7/SPK-04 定，不得留成“是否加密待定”。
 
 ## 6. 交付物
 
@@ -112,6 +130,8 @@ OCSF 1.10.0 的具体 `class_uid`、profile、字段可选性以官方发布物�
 - [ ] 核心 class 的映射/示例/validator 齐全。
 - [ ] envelope 与 `metadata` 关系明确，无重复字段。
 - [ ] topic/key/分区规则可执行；空键影响有说明。
+- [ ] envelope 含 `source`/`raw`；topic→source/event_type 映射表写死，新增 stream 必须先登记。
+- [ ] 缓存权限/加密/Kafka TLS/SASL/ACL/保留删除是 v1 必选项，不是可选。
 - [ ] 未知字段/扩展/PII 策略明确。
 - [ ] CI contract tests 可重复；不声称平台端到端交付。
 
