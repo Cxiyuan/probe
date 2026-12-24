@@ -7,6 +7,7 @@
 
 #include "NdpiTap.h"
 #include "zeek/Conn.h"
+#include "zeek/Reporter.h"
 #include "zeek/packet_analysis/protocol/ip/SessionAdapter.h"
 
 namespace ndpi_zeek {
@@ -16,24 +17,47 @@ Plugin plugin;
 zeek::plugin::Configuration Plugin::Configure() {
     EnableHook(zeek::plugin::HOOK_SETUP_ANALYZER_TREE);
 
-    std::fprintf(stderr, "NDPI::Zeek plugin loaded (nDPI API %u)\n",
-                 static_cast<unsigned>(ndpi_get_api_version()));
-
     zeek::plugin::Configuration config;
     config.name = "NDPI::Zeek";
-    config.description = "nDPI per-connection classification (M0)";
-    config.version = {0, 1, 0};
+    config.description = "nDPI per-connection classification";
+    config.version = {0, 2, 0};
     return config;
+}
+
+void Plugin::InitPostScript() {
+    zeek::plugin::Plugin::InitPostScript();
+
+    ndpi_module_ = ndpi_init_detection_module(nullptr, NDPI_LICENSE_FOR_PROFIT_LGPL);
+    if ( ndpi_module_ == nullptr )
+        zeek::reporter->FatalError("NDPI::Zeek: nDPI detection module initialization failed");
+
+    if ( ndpi_finalize_initialization(ndpi_module_) != 0 ) {
+        ndpi_exit_detection_module(ndpi_module_);
+        ndpi_module_ = nullptr;
+        zeek::reporter->FatalError("NDPI::Zeek: nDPI finalization failed");
+    }
+
+    std::fprintf(stderr, "NDPI::Zeek plugin loaded (nDPI API %u, revision %s)\n",
+                 static_cast<unsigned>(ndpi_get_api_version()), ndpi_revision());
+}
+
+void Plugin::Done() {
+    if ( ndpi_module_ != nullptr ) {
+        ndpi_exit_detection_module(ndpi_module_);
+        ndpi_module_ = nullptr;
+    }
+
+    zeek::plugin::Plugin::Done();
 }
 
 void Plugin::HookSetupAnalyzerTree(zeek::Connection* conn) {
     (void)conn->GetVal();
 
     auto* adapter = conn->GetSessionAdapter();
-    if ( adapter == nullptr )
+    if ( adapter == nullptr || ndpi_module_ == nullptr )
         return;
 
-    adapter->AddTapAnalyzer(std::make_unique<NdpiTap>());
+    adapter->AddTapAnalyzer(std::make_unique<NdpiTap>(ndpi_module_));
 }
 
 }  // namespace ndpi_zeek

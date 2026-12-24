@@ -1,7 +1,8 @@
 name: zeek-ndpi
 
-# M0: build the Zeek 9.0.2 + nDPI 6.0 image and prove the plugin loads.
-# All builds happen on GitHub Actions; the probe data plane is unchanged.
+# M1: build the Zeek 9.0.2 + nDPI 6.0 image and run the pcap regression for
+# TLS 1.2, TLS 1.3, HTTP and DNS. All builds happen on GitHub Actions; the
+# probe data plane is unchanged.
 
 on:
   push:
@@ -56,10 +57,10 @@ jobs:
           set -euo pipefail
           docker run --rm --entrypoint zeek zeek-ndpi:ci -N 2>&1 | tee plugins.txt
           grep -Fq 'NDPI::Zeek' plugins.txt
-      - name: Run pcap smoke test
+      - name: Run M1 pcap regression
         run: |
           set -euo pipefail
-          docker run --rm --entrypoint /opt/zeek-ndpi/tests/run_smoke.sh \
-            zeek-ndpi:ci 2>&1 | tee smoke.log
-          grep -Fq 'NDPI::Zeek plugin loaded' smoke.log
-          grep -Fq 'conn.log ndpi_m0_packets=' smoke.log
+          docker run --rm --entrypoint /opt/zeek-ndpi/tests/run_m1_pcap.sh \
+            zeek-ndpi:ci 2>&1 | tee m1.log
+          grep -Fq 'NDPI::Zeek plugin loaded' m1.log
+          grep -Fq 'NDPI::Zeek M1 pcap assertions passed' m1.log
