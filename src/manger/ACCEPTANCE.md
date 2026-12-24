@@ -10,6 +10,12 @@
 - 所有响应 `Content-Type: application/json`，导出接口除外。
 - 探针不可达不算 5xx：UI 必须拿到 200 + `available=false`，以便渲染离线态。
 
+## 当前实测（随 CI 更新）
+
+- `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
+- 93 个测试通过，总覆盖率 87.67%（门禁 65%）。
+- 证据：run 51591051323（2026-12-24）。
+
 ## A. 配置与进程
 
 | 编号 | 验收标准 | 自动化 |

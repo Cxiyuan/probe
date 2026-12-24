@@ -32,7 +32,11 @@
 - [x] T-1C 测试套件（auth / rules / overview / logs / system / sampler / settings / contract）。
 - [x] T-1D `.github/workflows/manger.yml`：ruff + mypy + compileall + `--check` 冒烟 + pytest 覆盖率 + 特权调用扫描 + 路径卫生。
 - [x] T-1E `deploy/probe-ui.service` 与 `deploy/env.example`。
-- [ ] T-1F PR 打开后跑绿 `manger` workflow（首个红→绿循环）。
+- [x] T-1F `manger` workflow 全绿：93 个测试、总覆盖率 87.67%、ruff/mypy/冒烟全过
+      （run 51591051323，2026-12-24）。首个红→绿循环修了 6 处：特权扫描误报、
+      stdlib 类型下标化、B009/UP041、forward 返回类型、**POST /rules 漏 CSRF**、
+      限速口径与空桶回收。
+- [ ] T-1G 打开 PR，等 `ci`（C++）与 `manger` 两个 workflow 全绿后合并。
 
 ## T.2 P0 加固（接口不变，只补内部质量）
 
