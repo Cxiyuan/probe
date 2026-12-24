@@ -66,7 +66,8 @@
 - [x] T-25 `ProbeClient` 并发上限（默认 4，`MANGER_PROBE_MAX_CONCURRENCY`）+ 响应体上限
       （`MANGER_MAX_UPSTREAM_BODY`，超出标记 `truncated`）；白名单改为逐条
       `(method, path)` 登记并拒绝 `..`、`//`、`?`、`#`、`%`。
-- [x] T-26 覆盖率：新增 probe 客户端、持久化、维护、写请求门禁用例；见 ACCEPTANCE「当前实测」。
+- [x] T-26 覆盖率：新增 probe 客户端、持久化、维护、写请求门禁用例；
+      146 个测试、总覆盖率 89.77%（门禁 65%），run 51606170874。
 
 ## T.3 P1（需 probe 或 root helper 配合）
 
