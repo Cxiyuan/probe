@@ -137,6 +137,22 @@ jobs:
             echo "${markdown}" >&2
             exit 1
           fi
+      - name: Rename regression guard
+        run: |
+          set -euo pipefail
+          legacy_binary="$(printf '%s-%s' probe interface)"
+          legacy_project="$(printf '%s_%s' probe interface)"
+          legacy_config="$(printf '/xbits/etc/%s.json' "${legacy_binary}")"
+          matches="$(git grep -n -I -E \
+            "${legacy_binary}|${legacy_project}|${legacy_config}" -- . || true)"
+          if [ -n "${matches}" ]; then
+            echo "legacy project names must not be tracked:" >&2
+            echo "${matches}" >&2
+            exit 1
+          fi
+          grep -Fq 'cp build/probe dist/probe' .github/workflows/release.yml
+          grep -Fq 'sha256sum probe > probe.sha256' .github/workflows/release.yml
+          grep -Fq 'dist/probe.sha256' .github/workflows/release.yml
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -152,6 +168,15 @@ jobs:
           sha="$(git rev-parse --short=12 HEAD)"
           echo "version=${version} sha=${sha}"
           test "${version}" = "0.0.0-dev+${sha}"
+      - name: Verify renamed CLI surface
+        run: |
+          set -euo pipefail
+          help="$(./build/probe --help)"
+          grep -Fq 'Usage: probe [options]' <<<"${help}"
+          grep -Fq 'default: /xbits/etc/probe.json' <<<"${help}"
+          grep -Fq 'default: /xbits/data/filters.db' <<<"${help}"
+          version="$(./build/probe --version)"
+          grep -Fq 'contract-v1.4.0' <<<"${version}"
       - name: Static analysis
         run: |
           set -euo pipefail
@@ -372,6 +397,10 @@ jobs:
           fi
           curl -fsS http://127.0.0.1:18787/api/v1/health
           echo
+          engines="$(curl -fsS http://127.0.0.1:18787/api/v1/engines)"
+          stats="$(curl -fsS http://127.0.0.1:18787/api/v1/stats)"
+          jq -e '.engines | length == 1 and .[0].engine == "zeek"' <<<"${engines}" >/dev/null
+          jq -e '.engines | length == 1 and .[0].engine == "zeek"' <<<"${stats}" >/dev/null
           test "$(stat -c '%a' /xbits/etc)" = "755"
           test "$(stat -c '%a' /xbits/data)" = "755"
           test -f /xbits/etc/probe.json
@@ -383,6 +412,7 @@ jobs:
             sleep 0.25
           done
           grep -q 'capture started on interface=any' "${RUNNER_TEMP}/probe-root.log"
+          grep -q 'probe starting (contract=contract-v1.4.0)' "${RUNNER_TEMP}/probe-root.log"
           # 全量对象相等：缺失字段、额外字段、任一默认值错误都会失败。
           expected_defaults='{
             "api": {"host": "127.0.0.1", "max_body_bytes": 1048576, "port": 8787},
@@ -1435,7 +1465,7 @@ jobs:
 
           wait_for_engine() {
             local target="$1"
-            local engines="" state="" in_netns="" created="" status="" mtu=""
+            local engines="" state="" in_netns="" created="" status="" mtu="" detail=""
             for _ in $(seq 1 80); do
               engines="$(curl -fsS "http://127.0.0.1:${port}/api/v1/engines" 2>/dev/null || true)"
               if [ -n "${engines}" ]; then
@@ -1444,6 +1474,7 @@ jobs:
                 created="$(jq -r '.engines[] | select(.engine == "zeek") | .created_by_program' <<<"${engines}")"
                 status="$(jq -r '.engines[] | select(.engine == "zeek") | .veth_status' <<<"${engines}")"
                 mtu="$(jq -r '.engines[] | select(.engine == "zeek") | .effective_mtu' <<<"${engines}")"
+                detail="$(jq -r '.engines[] | select(.engine == "zeek") | .detail' <<<"${engines}")"
                 if [ "${target}" = "available" ] && [ "${state}" = "available" ] &&
                   [ "${in_netns}" = "true" ] && [ "${created}" = "true" ] &&
                   [ "${status}" = "ok" ] && [ "${mtu}" = "1400" ]; then
@@ -1457,14 +1488,14 @@ jobs:
               sleep 0.25
             done
             echo "wait_for_engine ${target} timed out: state=${state} in_netns=${in_netns}" \
-              "created=${created} status=${status} mtu=${mtu}" >&2
+              "created=${created} status=${status} mtu=${mtu} detail=${detail}" >&2
             return 1
           }
 
           sudo ip netns del "${ns_name}" 2>/dev/null || true
           sudo ip netns add "${ns_name}"
-          old_pid="$(start_netns_holder)"
-          echo "container netns holder pid=${old_pid}"
+          # 非法 PID 必须只让该路进入 netns_unavailable，不能拖垮进程。
+          printf '%s\n' '2147483648' | sudo tee "${pidfile}" >/dev/null
 
           for name in "${engine_veths[@]}"; do
             sudo ip link del "${name}" 2>/dev/null || true
@@ -1510,6 +1541,12 @@ jobs:
             exit 1
           fi
 
+          echo "== invalid pidfile is non-fatal and retried =="
+          wait_for_engine netns_unavailable
+          sudo kill -0 "${app_pid}" 2>/dev/null
+
+          old_pid="$(start_netns_holder)"
+          echo "container netns holder pid=${old_pid}"
           wait_for_engine available
           test "$(curl -fsS "http://127.0.0.1:${port}/api/v1/engines" | jq '.engines | length')" -eq 1
           test "$(curl -fsS "http://127.0.0.1:${port}/api/v1/stats" | jq '.engines | length')" -eq 1
@@ -1616,3 +1653,198 @@ jobs:
           wait "${app_pid}" 2>/dev/null || true
           sudo pkill -TERM -x probe 2>/dev/null || true
           echo "container netns verification passed"
+      - name: Verify named netns target and recovery
+        run: |
+          set -euo pipefail
+          ns_name="probe-zeek-named-ns"
+          source_if="probe-named-a"
+          source_peer="probe-named-b"
+          config="${RUNNER_TEMP}/named-netns-zeek.json"
+          log="${RUNNER_TEMP}/probe-named-netns.log"
+          port=18806
+
+          cleanup() {
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
+            sudo ip netns del "${ns_name}" 2>/dev/null || true
+            sudo ip link del zeek-out 2>/dev/null || true
+            sudo ip link del "${source_if}" 2>/dev/null || true
+            sudo ip link del "${source_peer}" 2>/dev/null || true
+            sudo rm -rf /xbits "${config}" "${log}"
+          }
+          trap cleanup EXIT
+
+          wait_for_engine() {
+            local target="$1"
+            local engines="" state="" in_netns="" created="" status="" mtu="" detail=""
+            for _ in $(seq 1 80); do
+              engines="$(curl -fsS "http://127.0.0.1:${port}/api/v1/engines" 2>/dev/null || true)"
+              if [ -n "${engines}" ]; then
+                state="$(jq -r '.engines[] | select(.engine == "zeek") | .state' <<<"${engines}")"
+                in_netns="$(jq -r '.engines[] | select(.engine == "zeek") | .peer_in_netns' <<<"${engines}")"
+                created="$(jq -r '.engines[] | select(.engine == "zeek") | .created_by_program' <<<"${engines}")"
+                status="$(jq -r '.engines[] | select(.engine == "zeek") | .veth_status' <<<"${engines}")"
+                mtu="$(jq -r '.engines[] | select(.engine == "zeek") | .effective_mtu' <<<"${engines}")"
+                detail="$(jq -r '.engines[] | select(.engine == "zeek") | .detail' <<<"${engines}")"
+                if [ "${target}" = "available" ] && [ "${state}" = "available" ] &&
+                  [ "${in_netns}" = "true" ] && [ "${created}" = "true" ] &&
+                  [ "${status}" = "ok" ] && [ "${mtu}" = "1400" ]; then
+                  return 0
+                fi
+                if [ "${target}" = "netns_unavailable" ] &&
+                  [ "${status}" = "netns_unavailable" ]; then
+                  return 0
+                fi
+              fi
+              sleep 0.25
+            done
+            echo "named netns wait_for_engine ${target} timed out:" \
+              "state=${state} in_netns=${in_netns} created=${created}" \
+              "status=${status} mtu=${mtu} detail=${detail}" >&2
+            tail -80 "${log}" >&2 || true
+            return 1
+          }
+
+          sudo ip netns del "${ns_name}" 2>/dev/null || true
+          sudo ip netns add "${ns_name}"
+          sudo ip link del "${source_if}" 2>/dev/null || true
+          sudo ip link del zeek-out 2>/dev/null || true
+          sudo ip link add "${source_if}" type veth peer name "${source_peer}"
+          sudo ip link set "${source_if}" mtu 1400
+          sudo ip link set "${source_peer}" mtu 1400
+          sudo ip link set "${source_if}" address 02:00:00:00:00:61
+          sudo ip link set "${source_peer}" address 02:00:00:00:00:62
+          sudo ip link set "${source_if}" up
+          sudo ip link set "${source_peer}" up
+
+          config_json="{\"dispatch\":{\"veth_mtu\":1400,\"engines\":{\"zeek\":{"
+          config_json+="\"veth\":\"zeek-out\",\"peer\":\"zeek-in\","
+          config_json+="\"netns\":\"${ns_name}\"}}}}"
+          printf '%s\n' "${config_json}" >"${config}"
+          sudo ./build/probe --config "${config}" --iface "${source_if}" \
+            --print-config | jq -e --arg ns "${ns_name}" \
+            '.dispatch.engines.zeek.netns == $ns' >/dev/null
+
+          sudo rm -rf /xbits
+          # shellcheck disable=SC2024
+          sudo timeout --signal=TERM 120s ./build/probe \
+            --config "${config}" --iface "${source_if}" \
+            --api "127.0.0.1:${port}" >"${log}" 2>&1 &
+          app_pid=$!
+          ready=false
+          for _ in $(seq 1 80); do
+            if curl -fsS "http://127.0.0.1:${port}/api/v1/health" >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            if ! sudo kill -0 "${app_pid}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "${ready}" != "true" ]; then
+            echo "named netns startup failed" >&2
+            cat "${log}" >&2 || true
+            exit 1
+          fi
+
+          wait_for_engine available
+          engines="$(curl -fsS "http://127.0.0.1:${port}/api/v1/engines")"
+          stats="$(curl -fsS "http://127.0.0.1:${port}/api/v1/stats")"
+          jq -e '.engines | length == 1 and .[0].engine == "zeek"' <<<"${engines}" >/dev/null
+          jq -e '.engines | length == 1 and .[0].engine == "zeek"' <<<"${stats}" >/dev/null
+
+          echo "== named target: peer exists only in the container netns =="
+          sudo ip link show zeek-out >/dev/null
+          if sudo ip link show zeek-in >/dev/null 2>&1; then
+            echo "zeek-in must not be visible in the host netns" >&2
+            exit 1
+          fi
+          sudo ip netns exec "${ns_name}" ip link show zeek-in >/dev/null
+          peer_link="$(sudo ip netns exec "${ns_name}" ip -o link show zeek-in)"
+          echo "named netns peer: ${peer_link}"
+          grep -qE 'mtu 1400' <<<"${peer_link}"
+          grep -qE '<[^>]*\bUP\b' <<<"${peer_link}"
+          grep -q "created veth pair zeek-out <-> zeek-in (peer in netns ${ns_name})" "${log}"
+          grep -q "configured peer zeek-in in netns ${ns_name} (mtu 1400, up)" "${log}"
+
+          echo "== named target: forwarding reaches the netns peer =="
+          # shellcheck disable=SC2024
+          sudo python3 - <<'PYSEND'
+          import socket
+          import time
+
+          sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+          sock.bind(("probe-named-b", 0))
+          frame = bytes.fromhex("0200000000610200000000620800") + b"E" * 1200
+          for index in range(500):
+              sock.send(frame)
+              time.sleep(0.001)
+          PYSEND
+          sent=0
+          for _ in $(seq 1 80); do
+            sent="$(curl -fsS "http://127.0.0.1:${port}/api/v1/stats" | \
+              jq -r '.engines[] | select(.engine == "zeek") | .sent.packets')"
+            if [ "${sent}" -gt 0 ]; then
+              break
+            fi
+            sleep 0.25
+          done
+          echo "named netns forwarding: zeek sent=${sent}"
+          test "${sent}" -gt 0
+          rx=0
+          for _ in $(seq 1 40); do
+            rx="$(sudo ip netns exec "${ns_name}" \
+              cat /sys/class/net/zeek-in/statistics/rx_packets)"
+            if [ "${rx}" -gt 0 ]; then
+              break
+            fi
+            sleep 0.25
+          done
+          echo "named netns forwarding: peer rx_packets=${rx}"
+          test "${rx}" -gt 0
+
+          echo "== named target deleted: process survives and reports netns_unavailable =="
+          sudo ip netns del "${ns_name}"
+          wait_for_engine netns_unavailable
+          sudo kill -0 "${app_pid}" 2>/dev/null
+
+          echo "== named target recreated: probe rebuilds and forwarding resumes =="
+          sudo ip netns add "${ns_name}"
+          wait_for_engine available
+          peer_link="$(sudo ip netns exec "${ns_name}" ip -o link show zeek-in)"
+          echo "named netns peer after recreation: ${peer_link}"
+          grep -qE 'mtu 1400' <<<"${peer_link}"
+          grep -qE '<[^>]*\bUP\b' <<<"${peer_link}"
+          creation_count="$(grep -c 'created veth pair zeek-out <-> zeek-in' "${log}")"
+          echo "named target pair creation count=${creation_count}"
+          test "${creation_count}" -ge 2
+
+          # shellcheck disable=SC2024
+          sudo python3 - <<'PYSEND'
+          import socket
+          import time
+
+          sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+          sock.bind(("probe-named-b", 0))
+          frame = bytes.fromhex("0200000000610200000000620800") + b"E" * 1200
+          for index in range(300):
+              sock.send(frame)
+              time.sleep(0.005)
+          PYSEND
+          rx=0
+          for _ in $(seq 1 80); do
+            rx="$(sudo ip netns exec "${ns_name}" \
+              cat /sys/class/net/zeek-in/statistics/rx_packets)"
+            if [ "${rx}" -gt 0 ]; then
+              break
+            fi
+            sleep 0.25
+          done
+          echo "named netns forwarding after recreation: peer rx_packets=${rx}"
+          test "${rx}" -gt 0
+
+          sudo kill -TERM "${app_pid}" 2>/dev/null || true
+          wait "${app_pid}" 2>/dev/null || true
+          sudo pkill -TERM -x probe 2>/dev/null || true
+          echo "named netns verification passed"

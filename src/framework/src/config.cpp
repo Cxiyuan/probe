@@ -205,9 +205,19 @@ bool apply_engine_endpoints(const json& engines, DispatchConfig& dispatch, std::
     return true;
 }
 
+bool has_control_character(const std::string& text) {
+    for (const char value : text) {
+        const auto byte = static_cast<unsigned char>(value);
+        if (byte < 0x20 || byte == 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool valid_netns_target(const std::string& target) {
     if (target.empty() || target == "." || target == ".." || target.size() > 64 ||
-        target.find('/') != std::string::npos || target.find('\0') != std::string::npos) {
+        target.find('/') != std::string::npos || has_control_character(target)) {
         return false;
     }
     std::uint64_t pid = 0;
@@ -491,9 +501,9 @@ bool validate_config(const AppConfig& config, std::string& error) {
         }
         if (!endpoint.netns_pidfile.empty() &&
             (endpoint.netns_pidfile.front() != '/' ||
-             endpoint.netns_pidfile.find('\n') != std::string::npos)) {
+             has_control_character(endpoint.netns_pidfile))) {
             error = std::string("dispatch engine ") + engine_name(static_cast<Engine>(i)) +
-                    ": netns_pidfile must be an absolute path without newlines";
+                    ": netns_pidfile must be an absolute path without control characters";
             return false;
         }
     }
