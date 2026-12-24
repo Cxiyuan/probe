@@ -6,8 +6,11 @@ import type {
   ImportResult,
   Rule,
   RuleFilters,
+  RuleInput,
   RulesResponse,
 } from "./types"
+
+export type { RuleInput }
 
 export function rulesQueryKey(filters: RuleFilters) {
   return ["rules", filters] as const
@@ -29,8 +32,6 @@ export function useRulesQuery(filters: RuleFilters) {
     retry: 1,
   })
 }
-
-export type RuleInput = Pick<Rule, "src_ip" | "dst_ip" | "dst_port" | "proto">
 
 export function createRule(body: RuleInput): Promise<{ rule: Rule }> {
   return apiFetch<{ rule: Rule }>("/rules", { method: "POST", body })

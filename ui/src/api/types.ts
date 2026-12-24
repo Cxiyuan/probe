@@ -275,3 +275,5 @@ export interface PasswordChangeResponse {
   expires_at: number | null
   sessions_revoked: number
 }
+
+export type RuleInput = Pick<Rule, "src_ip" | "dst_ip" | "dst_port" | "proto">

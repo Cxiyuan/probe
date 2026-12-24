@@ -102,7 +102,7 @@ export function AppShell() {
   })
 
   return (
-    <SidebarProvider>
+    <SidebarProvider className="h-svh overflow-hidden">
       <Sidebar collapsible="icon">
         <SidebarHeader>
           <SidebarMenu>
@@ -175,7 +175,7 @@ export function AppShell() {
         </SidebarFooter>
         <SidebarRail />
       </Sidebar>
-      <SidebarInset>
+      <SidebarInset className="min-h-0 overflow-hidden">
         <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4">
           <SidebarTrigger />
           <Separator orientation="vertical" className="mr-1 h-4" />
@@ -196,9 +196,9 @@ export function AppShell() {
             <Badge variant="outline">本机模式</Badge>
           </div>
         </header>
-        <main className="flex-1 p-4 lg:p-6">
+        <div className="min-h-0 flex-1 overflow-y-auto p-4 lg:p-6">
           <Outlet />
-        </main>
+        </div>
       </SidebarInset>
     </SidebarProvider>
   )
