@@ -123,7 +123,7 @@
 | AC-60 | 未预期异常返回 `500` + `internal_error` 封套（不泄漏异常文本），且不是 PlainText | `tests/test_app.py::test_error_envelope_internal` |
 | AC-61 | 后台维护一次清掉：过期会话、超 `sample_persist_retention_s` 的采样、超滑窗的登录失败记录 | `tests/test_store.py::test_run_maintenance_purges_expired_rows` |
 | AC-62 | 限速桶数上限 1024（超限淘汰最旧），过期桶可被 `sweep()` 回收；scrypt 参数超上限的库行一律校验失败 | `tests/test_security.py::test_throttle_caps_bucket_count`、`test_throttle_sweep_expires_buckets`、`test_verify_rejects_expensive_params` |
-| AC-63 | 库文件权限 0600、目录 0700 | `tests/test_store.py::test_store_file_permissions` |
+| AC-63 | 库文件权限 0600；自建目录 0700，已存在的公共目录不改权限 | `tests/test_store.py::test_store_file_permissions`、`test_store_keeps_preexisting_parent_permissions` |
 | AC-64 | probe 客户端：未登记方法/路径（含 `..`/`//`/`?`）直接 `ValueError`；超时→504、连接失败→502、非 JSON→`raw`、超大 body 标 `truncated`；并发不超上限 | `tests/test_probe_client.py` |
 | AC-65 | `GET /logs` 的 `limit` 是过滤前抓取上限（文档口径），因此带 `q` 时返回条数可小于 `limit` | 约定项（接口文档 + FEATURES F-1B） |
 

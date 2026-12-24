@@ -75,9 +75,11 @@ class StateStore:
 
     def initialize(self) -> None:
         parent = Path(self._path).parent
+        existed = parent.exists()
         parent.mkdir(parents=True, exist_ok=True)
-        # 库里含口令哈希与 CSRF token：目录 0700、库文件 0600（不依赖 umask）。
-        _best_effort_chmod(parent, 0o700)
+        # 只收紧自己新建的目录；已存在的公共目录（如 /var/lib）不擅自改权限。
+        if not existed:
+            _best_effort_chmod(parent, 0o700)
         with self._lock, closing(self._connect()) as conn:
             conn.executescript(SCHEMA)
             conn.execute("PRAGMA journal_mode=WAL")

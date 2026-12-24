@@ -22,6 +22,16 @@ def test_store_file_permissions(tmp_path: Path) -> None:
     assert stat.S_IMODE(os.stat(Path(store.path).parent).st_mode) == 0o700
 
 
+def test_store_keeps_preexisting_parent_permissions(tmp_path: Path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    store = StateStore(str(shared / "manger.db"))
+    store.initialize()
+    assert stat.S_IMODE(os.stat(shared).st_mode) == 0o755
+    assert stat.S_IMODE(os.stat(store.path).st_mode) == 0o600
+
+
 def test_sample_lifecycle(tmp_path: Path) -> None:
     store = StateStore(str(tmp_path / "samples.db"))
     store.initialize()
