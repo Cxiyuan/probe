@@ -1,0 +1,11 @@
+---
+Checks: >-
+  -*,
+  clang-analyzer-*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-branch-clone
+WarningsAsErrors: '*'
+HeaderFilterRegex: '^(src/framework/(include|src)|src/modules)/'
+ExcludeHeaderFilterRegex: '.*/third_party/.*'
+FormatStyle: none
