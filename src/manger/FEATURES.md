@@ -79,9 +79,10 @@
 
 ## 与 probe 主线的顺序关系
 
-1. nDPI M1 继续，BFF P0 并行（互不阻塞，P0 零 probe 改动）。
+1. nDPI M1 已完成并合并；BFF P0 并行（互不阻塞，P0 零 probe 改动）。
 2. P1 的 probe 小改动（`config/effective`、`--check-config`、`engines/check`、本地 token）独立插入。
-3. M3 前后把 nDPI 插件状态并进 probe `/health` 或 `/engines`，UI 直接展示。
+3. M1（Zeek 内 nDPI）已合并（PR #54，`abccd0d`）；nDPI 插件状态（是否加载 / API 版本 / 健康）
+   已确认由 probe 在 M2/M3 并入 `/health` 或 `/engines`，UI 直接展示，BFF 不加端点。
 4. M4 之后再做 pcap 诊断与升级相关 UI。
 
 ## 端点到 probe 的映射（白名单）

@@ -52,8 +52,12 @@
 
 ## T.3 P1（需 probe 或 root helper 配合）
 
-> 归属声明：T-30..T-33 是 **probe 数据面的 C++ 改动**，由「探针开发」会话实现；
-> 本分支（Python BFF）只在这些端点就绪后调用，不改 `src/framework`、`src/modules`。
+> 归属声明（2026-12-24 由「探针开发」会话确认）：T-30..T-33 是 **probe 数据面的 C++ 改动**，
+> 由「探针开发」会话实现；本分支（Python BFF）只在这些端点就绪后调用，
+> 不改 `src/framework`、`src/modules`。
+>
+> 已确认的排期：1) `config/effective` 与 2) `--check-config` 插在 M1–M2 之间；
+> 3) `engines/zeek/check` 跟 M3 前后；4) 本地 Bearer token 独立、随时可插。当前 M1 不做。
 
 - [~] T-30 probe 新增 `GET /api/v1/config/effective`（脱敏）——C++，探针开发会话。
 - [~] T-31 probe 新增 `probe --check-config <path>`（只解析校验，不建目录不建库）——C++，探针开发会话。
@@ -67,6 +71,16 @@
 - [ ] T-39 BFF `POST /engines/zeek/check` 透传给 probe。
 - [ ] T-3A BFF `GET /logs/stream`（SSE，journald `--follow`）。
 - [ ] T-3B 配置草稿的前置校验必须来自 probe，不在 BFF 复刻 schema（防漂移）。
+
+## T.6 探针侧状态（外部依赖，不在本分支实现）
+
+- [x] M1（Zeek 内 nDPI 集成）已完成并合并：PR #54 → merge `abccd0d`；
+      `conn.log` 输出 `ndpi_master/app/category/confidence/guessed` 五列，
+      TLS 1.2/1.3、HTTP、DNS 的 pcap 回归通过。合并前后 CI 全绿。
+- [ ] nDPI 插件状态（是否加载、nDPI API 版本、插件健康）由 probe 在 **M2/M3**
+      并入 `/api/v1/health` 或 `/api/v1/engines`；届时 BFF 直接在概览/引擎页展示，
+      无需新增 BFF 端点。
+- [ ] 真实 zeek 消费链路的端到端验证（probe 侧 M3 计划内）。
 
 ## T.4 P2
 
