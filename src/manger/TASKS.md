@@ -121,7 +121,8 @@
       `logs_unavailable`、`host_not_allowed`、`origin_not_allowed`、`unsupported_media_type`、
       `not_found`、`method_not_allowed`、`http_error`、`invalid_argument`、`internal_error`（已随代码冻结，新增需走本节）。
       `invalid_since` 同时覆盖 `/logs?since=` 字符串与 `/overview?since_ms=` 整数。
-- [ ] T-52 离线态约定：`overview.probe.available=false` 时 UI 保留上次成功数据并打标记。
+- [x] T-52 离线态约定：`overview.probe.available=false` 时 UI 保留上次成功数据并打标记
+      （见 FEATURES「UI 消费约定」）。
 
 ## 依赖图（P0）
 

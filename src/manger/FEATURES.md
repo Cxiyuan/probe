@@ -83,6 +83,24 @@
 | F-33 | 操作审计日志 | BFF + helper | 谁在什么时候改了什么规则/配置 |
 | F-34 | 多管理员 / RBAC | BFF | 单管理员够用时不做 |
 
+## UI 消费约定（前端协作）
+
+- 契约来源：`GET /api/ui/v1/openapi.json`；错误处理只依赖
+  `{"error":{"code","message","detail?"}}`，不要按 HTTP 状态码猜语义。
+- 鉴权：`POST /auth/login` 拿 Cookie + `csrf_token`；所有写请求带 `X-CSRF-Token`，
+  请求体必须是 `application/json`（否则 415）。
+- 离线态：探针不可达时 `GET /overview` 仍是 200，`probe.available=false`、
+  `probe.error.code` 为 `probe_unreachable` / `probe_timeout`。UI **保留上次成功数据**、
+  打「离线/数据过期」标记，不得清空页面或跳错误页；恢复后下一次轮询自动回在线。
+- 增量轮询：把上次响应的 `generated_at_ms` 作为 `since_ms`；返回 `cached=true` 时
+  直接复用上次渲染，不要用新的时间戳覆盖基准。
+- 历史图：`GET /stats/history?window=15m` 的 `source` 指出数据来自 `sqlite` 还是
+  `memory`；`limit`/`window` 不得当作分页游标。
+- 日志：`limit` 是过滤前的抓取上限，带 `q` 时返回条数可以更少；
+  `limit` 也有上限（默认 500）。
+- 设置页：只按 `capabilities` 渲染；`available=false` 的项显示 `requires` 文案，
+  不渲染可点击按钮。
+
 ## 与 probe 主线的顺序关系
 
 1. nDPI M1 已完成并合并；BFF P0 并行（互不阻塞，P0 零 probe 改动）。
