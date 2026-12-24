@@ -47,6 +47,7 @@ v1 使用 OCSF 基类（不启用 optional profile），`class_uid/category_uid/
 - `severity_id`：Network/HTTP/DNS 为 0 (Unknown)；Detection Finding 按 Suricata severity 映射 1–5，未知为 0。
 - `zeek.files` 使用 Network Activity，但 `files.log` 不是单流日志：`tx_hosts`/`rx_hosts` 是多值集合，没有唯一五元组。v1 用首个 `tx_hosts`/`rx_hosts` 作代表性 `src_endpoint`/`dst_endpoint`，`is_src_dst_assignment_known=false`，完整集合放 `probe.file.tx_hosts/rx_hosts`；`connection_info.protocol_num` 对该 event_type 豁免（解析到唯一 `conn_uids` 协议时才填）。不得把代表性端点当成精确流身份。
 - 具体字段可选性以 OCSF 1.10.0 class schema 为准；但**本契约列出的必填字段是下限**，validator 必须拒绝缺失（`zeek.files` 的上述豁免除外，按 event_type 单独校验）。
+- Detection Finding 固定 `metadata.profiles=[]`，v1 **不启用 Security Control profile**；不承诺 `attacks`、`security_control` 等 profile 字段。平台若需要，必须升契约版本并显式启用 profile。
 
 ## 3. Topic / key / envelope
 
@@ -64,6 +65,8 @@ v1 使用 OCSF 基类（不启用 optional profile），`class_uid/category_uid/
 3. 空键（轮询分区；需在契约中说明顺序影响）
 
 同一流事件尽量同 key；`community_id` 缺失时允许 fallback，不伪造。
+
+- 空键只允许在 `community_id` 与 `probe_id + event_id` 都不可用时使用；此时按轮询分区，**不保证流内顺序**，消费端按 `observed_at`/`event_id` 处理乱序。平台若要求严格顺序，必须提供 `community_id`，或由平台侧接受乱序。
 
 ### Topic → source / event_type
 
@@ -99,7 +102,7 @@ topic 与 envelope 字段必须一一对应，connector 不靠猜：
 - `source`：`zeek` 或 `suricata`，与 topic/event_type 按上表一致；不是从 topic 名反推。
 - `event_id`：全局唯一、可去重；生成方式（ULID/UUIDv7/其他）在实现前定。
 - `observed_at`：RFC3339 UTC，毫秒或微秒精度固定一种。
-- `payload`：OCSF event；映射不完整/失败时可为 null，原始字段放 `raw`。
+- `payload`：OCSF event；映射不完整/失败时可为 null，此时 `raw` 必须非空；validator 拒绝 `payload=null && raw=null`。
 - `raw`：原始字段保留对象或 null；不得与 `payload` 重复堆同一字段；体积上限/截断策略在 WP0 定。
 - **envelope vs OCSF `metadata`（已冻结）**：envelope 包 OCSF event。`probe_id`/`source`/`event_type`/`event_version`/`event_id`/`observed_at`/`community_id`/`zeek_uid`/`flow_id` 只在 envelope；`payload.metadata` 只放 OCSF 必需的 `version`/`product`/`profiles`，不重复 `probe_id`/`event_id`。`observed_at` 是时间真源，`payload.time` 必须等于它的 epoch 毫秒；`community_id` 不写入 `connection_info`，避免双份。
 - 不把 Kafka topic/partition 放进事件体；由 connector 决定。
@@ -122,6 +125,8 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
 ## 4. 映射（v1 核心）
 
 ### 4.1 字段映射
+
+所有 Zeek 流统一时间映射：`ts` → envelope `observed_at`（RFC3339 UTC，毫秒精度）；`payload.time` = `observed_at` 的 epoch 毫秒。`conn.log` 另映射 `start_time=ts`、`end_time=ts+duration`；HTTP/DNS/SSL/files 只要求 `payload.time`，不重复造 `start_time`。
 
 下表是 v1 的实现下限；OCSF 没有稳定位置的字段统一放 `probe.*` 命名空间，不硬塞标准字段。字段名以 OCSF 1.10.0 class schema 为准，validator 必须校验。
 
@@ -159,17 +164,20 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
 | `answers` / `TTLs` | `answers`（每条 `answers[].rdata`/`answers[].ttl`） |
 | `id.orig_h` / `id.resp_h` | `src_endpoint.ip` / `dst_endpoint.ip` |
 
-**Zeek `ssl.log` → Network Activity + `probe.tls.*`**
+**Zeek `ssl.log` → Network Activity（标准 `tls` + `probe.tls.*`）**
 
 | Zeek 字段 | 目标路径 |
 | --- | --- |
-| `server_name` | `probe.tls.sni` |
-| `version` / `cipher` | `probe.tls.version` / `probe.tls.cipher` |
-| `subject` / `issuer` | `probe.tls.certificate.subject` / `issuer` |
-| `validation_status` | `probe.tls.validation_status` |
+| `server_name` | `tls.sni` |
+| `version` / `cipher` | `tls.version` / `tls.cipher` |
+| `subject` / `issuer` | `tls.certificate.subject` / `tls.certificate.issuer` |
+| `ja3` / `ja3s`（如有） | `tls.ja3_hash` / `tls.ja3s_hash` |
+| `validation_status` | `probe.tls.validation_status`（OCSF 无稳定字段） |
 | `id.orig_h` / `id.orig_p` | `src_endpoint.ip` / `src_endpoint.port` |
 | `id.resp_h` / `id.resp_p` | `dst_endpoint.ip` / `dst_endpoint.port` |
 | （无 `proto` 字段） | `connection_info.protocol_num=6`（TLS 固定 TCP） |
+
+- 标准 `tls` 对象能放的字段不得再放 `probe.tls.*`；`probe.tls.*` 只留 OCSF 无位置字段（如 `validation_status`）。
 
 **Zeek `files.log` → Network Activity + `probe.file.*`**
 
@@ -285,7 +293,8 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
     "metadata": {"version": "1.10.0", "product": {"name": "probe", "vendor_name": "probe"}, "profiles": []},
     "src_endpoint": {"ip": "10.0.0.1", "port": 51515}, "dst_endpoint": {"ip": "10.0.0.2", "port": 443},
     "connection_info": {"protocol_num": 6},
-    "probe": {"tls": {"sni": "example.test", "version": "TLSv1.3", "cipher": "TLS_AES_128_GCM_SHA256"}}
+    "tls": {"sni": "example.test", "version": "TLSv1.3", "cipher": "TLS_AES_128_GCM_SHA256", "certificate": {"subject": "CN=example.test", "issuer": "CN=Test CA"}},
+    "probe": {"tls": {"validation_status": "ok"}}
   },
   "raw": null
 }
