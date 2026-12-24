@@ -56,6 +56,74 @@ bool valid_ifname(const std::string& ifname) {
            ifname.find('/') == std::string::npos && ifname.find('\0') == std::string::npos;
 }
 
+bool valid_netns_name(const std::string& name) {
+    return !name.empty() && name != "." && name != ".." && name.size() <= 64 &&
+           name.find('/') == std::string::npos && name.find('\0') == std::string::npos;
+}
+
+bool parse_pid(const std::string& text, std::uint64_t& out) {
+    if (text.empty()) {
+        return false;
+    }
+    std::uint64_t value = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec != std::errc() || result.ptr != text.data() + text.size() || value == 0 ||
+        value > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool netns_target_is_pid(const std::string& target) {
+    std::uint64_t ignored = 0;
+    return parse_pid(target, ignored);
+}
+
+bool pid_running(std::uint64_t pid) {
+    if (::kill(static_cast<pid_t>(pid), 0) == 0) {
+        return true;
+    }
+    return errno == EPERM;  // 存在但无信号权限，仍视为运行中
+}
+
+VethOpResult preflight_netns(const std::string& netns) {
+    if (netns.empty()) {
+        return VethOpResult::success();
+    }
+    std::uint64_t pid = 0;
+    if (parse_pid(netns, pid)) {
+        if (!pid_running(pid)) {
+            return VethOpResult::failure(VethOpStatus::kNetnsUnavailable,
+                                         "netns pid " + netns + " is not running");
+        }
+        return VethOpResult::success();
+    }
+    if (!valid_netns_name(netns)) {
+        return VethOpResult::failure(VethOpStatus::kNetnsUnavailable,
+                                     "invalid netns target: " + netns);
+    }
+    return VethOpResult::success();
+}
+
+// 在目标 netns 内执行 ip 子命令：
+//   PID   -> nsenter -t <pid> -n -- ip <args>
+//   名称  -> ip -n <name> <args>
+//  空     -> ip <args>
+std::vector<std::string> in_netns_command(const std::string& netns,
+                                          const std::vector<std::string>& args) {
+    std::vector<std::string> command;
+    if (netns.empty()) {
+        command = {"ip"};
+    } else if (netns_target_is_pid(netns)) {
+        command = {"nsenter", "-t", netns, "-n", "--", "ip"};
+    } else {
+        command = {"ip", "-n", netns};
+    }
+    command.insert(command.end(), args.begin(), args.end());
+    return command;
+}
+
 std::string read_text_file(const std::filesystem::path& path) {
     std::ifstream input(path);
     if (!input) {
@@ -274,6 +342,12 @@ VethOpResult classify_ip_result(const CommandOutcome& outcome, const char* actio
     }
     if (contains(output, "not supported") || contains(output, "operation not supported")) {
         return VethOpResult::failure(VethOpStatus::kUnsupported,
+                                     std::string(action) + ": " + outcome.output);
+    }
+    if (contains(output, "cannot open network namespace") ||
+        contains(output, "no such process") ||
+        (contains(output, "ns/net") && contains(output, "no such file or directory"))) {
+        return VethOpResult::failure(VethOpStatus::kNetnsUnavailable,
                                      std::string(action) + ": " + outcome.output);
     }
     return VethOpResult::failure(
@@ -676,6 +750,9 @@ public:
             logger_.log(LogLevel::kWarn,
                         "ip command unavailable; veth ensure will report unsupported");
         }
+        const auto nsenter_probe = run_command({"nsenter", "--version"}, 2000);
+        nsenter_available_ = nsenter_probe.spawned && !nsenter_probe.timed_out &&
+                             nsenter_probe.exit_code == 0;
     }
 
     std::uint32_t interface_index(const std::string& ifname) override {
@@ -750,41 +827,71 @@ public:
         return std::make_unique<PacketSocket>(fd);
     }
 
-    VethOpResult create_veth_pair(const std::string& local, const std::string& peer) override {
+    VethOpResult create_veth_pair(const std::string& local, const std::string& peer,
+                                  const std::string& netns = "") override {
         if (!valid_ifname(local) || !valid_ifname(peer)) {
             return VethOpResult::failure(VethOpStatus::kIoError, "invalid interface name");
         }
         if (!ip_available_) {
             return VethOpResult::failure(VethOpStatus::kUnsupported, "ip command unavailable");
         }
-        return classify_ip_result(
-            run_command({"ip", "link", "add", local, "type", "veth", "peer", "name", peer},
-                        kIpCommandTimeoutMs),
-            "create veth pair");
+        const VethOpResult preflight = preflight_netns(netns);
+        if (!preflight.ok()) {
+            return preflight;
+        }
+        std::vector<std::string> command = {"ip", "link", "add", local, "type", "veth",
+                                            "peer", "name", peer};
+        if (!netns.empty()) {
+            command.push_back("netns");
+            command.push_back(netns);
+        }
+        return classify_ip_result(run_command(command, kIpCommandTimeoutMs),
+                                  "create veth pair");
     }
 
-    VethOpResult set_mtu(const std::string& ifname, std::uint32_t mtu) override {
+    VethOpResult set_mtu(const std::string& ifname, std::uint32_t mtu,
+                         const std::string& netns = "") override {
         if (!valid_ifname(ifname) || mtu == 0) {
             return VethOpResult::failure(VethOpStatus::kIoError, "invalid interface name or MTU");
         }
         if (!ip_available_) {
             return VethOpResult::failure(VethOpStatus::kUnsupported, "ip command unavailable");
         }
-        return classify_ip_result(run_command({"ip", "link", "set", "dev", ifname, "mtu",
-                                               std::to_string(mtu)},
-                                              kIpCommandTimeoutMs),
-                                  "set interface MTU");
+        const VethOpResult preflight = preflight_netns(netns);
+        if (!preflight.ok()) {
+            return preflight;
+        }
+        if (netns_target_is_pid(netns) && !nsenter_available_) {
+            return VethOpResult::failure(
+                VethOpStatus::kUnsupported,
+                "nsenter command not found (required to configure peer in a pid netns)");
+        }
+        return classify_ip_result(
+            run_command(in_netns_command(netns, {"link", "set", "dev", ifname, "mtu",
+                                                 std::to_string(mtu)}),
+                        kIpCommandTimeoutMs),
+            "set interface MTU");
     }
 
-    VethOpResult set_up(const std::string& ifname) override {
+    VethOpResult set_up(const std::string& ifname, const std::string& netns = "") override {
         if (!valid_ifname(ifname)) {
             return VethOpResult::failure(VethOpStatus::kIoError, "invalid interface name");
         }
         if (!ip_available_) {
             return VethOpResult::failure(VethOpStatus::kUnsupported, "ip command unavailable");
         }
+        const VethOpResult preflight = preflight_netns(netns);
+        if (!preflight.ok()) {
+            return preflight;
+        }
+        if (netns_target_is_pid(netns) && !nsenter_available_) {
+            return VethOpResult::failure(
+                VethOpStatus::kUnsupported,
+                "nsenter command not found (required to configure peer in a pid netns)");
+        }
         return classify_ip_result(
-            run_command({"ip", "link", "set", "dev", ifname, "up"}, kIpCommandTimeoutMs),
+            run_command(in_netns_command(netns, {"link", "set", "dev", ifname, "up"}),
+                        kIpCommandTimeoutMs),
             "set interface up");
     }
 
@@ -941,6 +1048,7 @@ private:
     std::filesystem::path root_;
     ILogger& logger_;
     bool ip_available_ = false;
+    bool nsenter_available_ = false;
 };
 
 }  // namespace

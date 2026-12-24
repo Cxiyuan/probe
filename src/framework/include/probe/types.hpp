@@ -1,6 +1,6 @@
 #pragma once
 
-// 接口契约 contract-v1.3.1（见 docs/interfaces/02-module-contracts.md）。
+// 接口契约 contract-v1.4.0（见 docs/interfaces/02-module-contracts.md）。
 // 任何修改都属于接口变更：架构框架提案 -> 产品负责确认 -> 同步功能模块与 QA链。
 
 #include <cstddef>
@@ -10,7 +10,7 @@
 
 namespace probe {
 
-inline constexpr const char* kContractVersion = "contract-v1.3.1";
+inline constexpr const char* kContractVersion = "contract-v1.4.0";
 
 // 目标架构：仅 linux/amd64（x86-64，小端）。不提供其它架构分支。
 
@@ -29,14 +29,13 @@ inline bool frame_empty(const FrameView& frame) noexcept {
     return frame.data == nullptr || frame.size == 0;
 }
 
-// 三路分析引擎，枚举值与配置数组下标一致。
+// 单路分析引擎（zeek）。枚举值与配置数组下标一致。
+// v1.4.0 起后端只保留 zeek，dpi/suricata 已移除。
 enum class Engine : std::uint8_t {
-    kDpi = 0,
-    kSuricata = 1,
-    kZeek = 2,
+    kZeek = 0,
 };
 
-inline constexpr std::size_t kEngineCount = 3;
+inline constexpr std::size_t kEngineCount = 1;
 
 inline std::size_t engine_index(Engine engine) noexcept {
     return static_cast<std::size_t>(engine);
@@ -44,10 +43,6 @@ inline std::size_t engine_index(Engine engine) noexcept {
 
 inline const char* engine_name(Engine engine) noexcept {
     switch (engine) {
-        case Engine::kDpi:
-            return "dpi";
-        case Engine::kSuricata:
-            return "suricata";
         case Engine::kZeek:
             return "zeek";
     }
@@ -55,14 +50,6 @@ inline const char* engine_name(Engine engine) noexcept {
 }
 
 inline bool engine_from_name(const std::string& name, Engine& out) noexcept {
-    if (name == "dpi") {
-        out = Engine::kDpi;
-        return true;
-    }
-    if (name == "suricata") {
-        out = Engine::kSuricata;
-        return true;
-    }
     if (name == "zeek") {
         out = Engine::kZeek;
         return true;

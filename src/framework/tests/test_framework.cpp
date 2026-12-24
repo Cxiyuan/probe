@@ -330,15 +330,16 @@ public:
         return nullptr;
     }
 
-    probe::VethOpResult create_veth_pair(const std::string&, const std::string&) override {
+    probe::VethOpResult create_veth_pair(const std::string&, const std::string&,
+                                         const std::string&) override {
         return probe::VethOpResult::success();
     }
 
-    probe::VethOpResult set_mtu(const std::string&, std::uint32_t) override {
+    probe::VethOpResult set_mtu(const std::string&, std::uint32_t, const std::string&) override {
         return probe::VethOpResult::success();
     }
 
-    probe::VethOpResult set_up(const std::string&) override {
+    probe::VethOpResult set_up(const std::string&, const std::string&) override {
         return probe::VethOpResult::success();
     }
 
@@ -435,7 +436,6 @@ void test_config_file() {
     CHECK(config.store.path == options.db_path);
     CHECK(std::filesystem::is_directory(data_dir));
     CHECK(config.dispatch.endpoints[probe::engine_index(probe::Engine::kZeek)].veth == "vzek0");
-    CHECK(config.dispatch.endpoints[probe::engine_index(probe::Engine::kDpi)].veth == "ndpi-out");
     CHECK(config.dispatch.health_interval_ms == 250);
     CHECK(config.dispatch.veth_mtu == 9000);
     CHECK(!config.dispatch.create_veth);
@@ -518,10 +518,86 @@ void test_config_json_output() {
     const auto parsed = nlohmann::json::parse(output);
     CHECK(parsed.at("capture").at("interface") == "eth0");
     CHECK(parsed.at("api").at("port") == 8790);
-    CHECK(parsed.at("dispatch").at("engines").at("dpi").at("veth") == "ndpi-out");
+    CHECK(parsed.at("dispatch").at("engines").at("zeek").at("veth") == "zeek-out");
     CHECK(parsed.at("dispatch").at("veth_mtu") == 0);
     CHECK(parsed.at("dispatch").at("create_veth") == true);
     CHECK(parsed.at("platform").at("sysfs_root") == "/sys");
+}
+
+void test_engine_netns_config() {
+    const auto data_dir = std::filesystem::current_path() / "probe-framework-netns-data";
+    std::error_code ec;
+    std::filesystem::remove_all(data_dir, ec);
+    const auto zeek_index = probe::engine_index(probe::Engine::kZeek);
+
+    const auto load = [&](const std::string& name, const std::string& json_text,
+                          probe::AppConfig& loaded, std::string& load_error) {
+        const auto path = write_temp_config(name, json_text);
+        probe::CliOptions options;
+        options.config_path = path.string();
+        options.db_path = (data_dir / "filters.db").string();
+        load_error.clear();
+        const bool ok = probe::load_config(options, loaded, load_error);
+        std::filesystem::remove(path);
+        return ok;
+    };
+
+    probe::AppConfig config;
+    std::string error;
+    CHECK(load("probe-netns-named.json",
+               R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns":"zeek-netns"}}}})json",
+               config, error));
+    CHECK(config.dispatch.endpoints[zeek_index].netns == "zeek-netns");
+    CHECK(config.dispatch.endpoints[zeek_index].netns_pidfile.empty());
+
+    CHECK(load("probe-netns-pidfile.json",
+               R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns_pidfile":"/run/probe-interface/zeek.pid"}}}})json",
+               config, error));
+    CHECK(config.dispatch.endpoints[zeek_index].netns.empty());
+    CHECK(config.dispatch.endpoints[zeek_index].netns_pidfile ==
+          "/run/probe-interface/zeek.pid");
+
+    // netns 与 netns_pidfile 互斥。
+    CHECK(!load("probe-netns-both.json",
+                R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns":"12","netns_pidfile":"/run/zeek.pid"}}}})json",
+                config, error));
+    CHECK(error.find("mutually exclusive") != std::string::npos);
+
+    // netns 只接受 PID 或 1..64 字符、不含 '/' 的名称。
+    CHECK(!load("probe-netns-bad-name.json",
+                R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns":"bad/name"}}}})json",
+                config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-netns-zero-pid.json",
+                R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns":"0"}}}})json",
+                config, error));
+    CHECK(!error.empty());
+
+    // netns_pidfile 必须是绝对路径且不含换行。
+    CHECK(!load("probe-netns-relative-pidfile.json",
+                R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns_pidfile":"relative/zeek.pid"}}}})json",
+                config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-netns-newline-pidfile.json",
+                R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns_pidfile":"/run/zeek\n.pid"}}}})json",
+                config, error));
+    CHECK(!error.empty());
+
+    // 序列化只在配置了 netns/netns_pidfile 时输出对应字段，默认 JSON 保持不变。
+    probe::AppConfig serialized;
+    std::string output;
+    CHECK(probe::config_to_json(serialized, output, error));
+    auto parsed = nlohmann::json::parse(output);
+    CHECK(!parsed.at("dispatch").at("engines").at("zeek").contains("netns"));
+    CHECK(!parsed.at("dispatch").at("engines").at("zeek").contains("netns_pidfile"));
+
+    serialized.dispatch.endpoints[zeek_index].netns_pidfile = "/run/zeek.pid";
+    CHECK(probe::config_to_json(serialized, output, error));
+    parsed = nlohmann::json::parse(output);
+    CHECK(parsed.at("dispatch").at("engines").at("zeek").at("netns_pidfile") == "/run/zeek.pid");
+    CHECK(!parsed.at("dispatch").at("engines").at("zeek").contains("netns"));
+
+    std::filesystem::remove_all(data_dir, ec);
 }
 
 void test_network_system_sysfs() {
@@ -572,7 +648,7 @@ void test_network_system_sysfs() {
 
 void test_veth_mtu_resolution() {
     FakeNetworkSystem network;
-    network.interfaces = {"lo", "eth0", "eth1", "ndpi-out", "ndpi-in"};
+    network.interfaces = {"lo", "eth0", "eth1", "zeek-out", "zeek-in"};
     const auto set_link = [&network](const std::string& name, std::uint32_t mtu) {
         probe::InterfaceLink link;
         link.exists = true;
@@ -584,13 +660,13 @@ void test_veth_mtu_resolution() {
     set_link("lo", 65536);
     set_link("eth0", 1500);
     set_link("eth1", 9000);
-    set_link("ndpi-out", 1500);
-    set_link("ndpi-in", 1500);
+    set_link("zeek-out", 1500);
+    set_link("zeek-in", 1500);
 
     probe::CaptureConfig capture;
     capture.interface_name = "any";
     capture.snaplen = 65536;
-    capture.exclude_interfaces = {"ndpi-out", "ndpi-in"};
+    capture.exclude_interfaces = {"zeek-out", "zeek-in"};
 
     std::string error;
     CHECK(probe::resolve_capture_mtu(capture, network, error) == 9000);
@@ -611,7 +687,7 @@ void test_veth_mtu_resolution() {
 
     capture.interface_name = "any";
     capture.snaplen = 65536;
-    network.interfaces = {"lo", "ndpi-out"};
+    network.interfaces = {"lo", "zeek-out"};
     error.clear();
     CHECK(probe::resolve_capture_mtu(capture, network, error) == 0);
     CHECK(!error.empty());
@@ -709,16 +785,16 @@ void test_wire_helpers() {
 
 void test_shutdown_summary_fields() {
     probe::StatsSnapshot snapshot;
-    auto& suricata = snapshot.engines[probe::engine_index(probe::Engine::kSuricata)];
-    suricata.sent.packets = 2507120;
-    suricata.sent.bytes = 2298664496;
-    suricata.send_errors.packets = 19580;
-    suricata.mtu_errors.packets = 147816;
-    suricata.unavailable_drops.packets = 1257;
+    auto& zeek = snapshot.engines[probe::engine_index(probe::Engine::kZeek)];
+    zeek.sent.packets = 2507120;
+    zeek.sent.bytes = 2298664496;
+    zeek.send_errors.packets = 19580;
+    zeek.mtu_errors.packets = 147816;
+    zeek.unavailable_drops.packets = 1257;
 
     const std::string summary = probe::format_shutdown_summary(snapshot);
     const std::string expected =
-        "suricata sent 2507120/2298664496 B, send_errors 19580, mtu_errors 147816, "
+        "zeek sent 2507120/2298664496 B, send_errors 19580, mtu_errors 147816, "
         "unavailable_drops 1257";
     CHECK(summary.find(expected) != std::string::npos);
     CHECK(summary.find("mtu_errors 147816") != std::string::npos);
@@ -775,10 +851,12 @@ void test_offload_ioctl_unsupported() {
 }
 
 void test_engine_names() {
-    CHECK(std::string(probe::engine_name(probe::Engine::kSuricata)) == "suricata");
-    probe::Engine engine = probe::Engine::kDpi;
+    CHECK(std::string(probe::engine_name(probe::Engine::kZeek)) == "zeek");
+    probe::Engine engine = probe::Engine::kZeek;
     CHECK(probe::engine_from_name("zeek", engine));
     CHECK(engine == probe::Engine::kZeek);
+    CHECK(!probe::engine_from_name("dpi", engine));
+    CHECK(!probe::engine_from_name("suricata", engine));
     CHECK(!probe::engine_from_name("nope", engine));
     CHECK(std::string(probe::engine_state_name(probe::EngineState::kPeerWaitUp)) ==
           "peer_wait_up");
@@ -794,6 +872,7 @@ int main() {
     test_config_file();
     test_default_paths_and_root();
     test_config_json_output();
+    test_engine_netns_config();
     test_network_system_sysfs();
     test_veth_mtu_resolution();
     test_rule_service();

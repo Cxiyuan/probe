@@ -1,7 +1,8 @@
 #pragma once
 
-// 三路 veth 分发模块契约（contract-v1.3.1）。
+// 单路 veth 分发模块契约（contract-v1.4.0）：后端分析引擎只保留 zeek。
 // 建链职责、MTU 与状态机见 docs/interfaces/02-module-contracts.md 第 4 节与需求基线 §8/§9。
+// v1.4.0 起支持把对端 veth 直接建入容器 netns，并由程序配置对端 MTU/up。
 
 #include <array>
 #include <cstddef>
@@ -50,7 +51,7 @@ inline const char* engine_state_name(EngineState state) noexcept {
 }
 
 struct EngineStatus {
-    Engine engine = Engine::kDpi;
+    Engine engine = Engine::kZeek;
     EngineState state = EngineState::kLocalMissing;
     std::string local_veth;
     std::string peer_veth;
@@ -60,6 +61,7 @@ struct EngineStatus {
     // 结构化字段（需求基线 §9.1、§8.3）：
     bool created_by_program = false;  // 本端是否由本次进程 ensure 创建
     bool peer_up_seen = false;        // 本端建立后是否曾观测到 carrier=1（到本端消失/重建为止）
+    bool peer_in_netns = false;       // 对端由程序建入容器 netns 并管理 MTU/up
     std::uint32_t effective_mtu = 0;  // 实际生效 MTU（本端）
     std::uint64_t mtu_errors = 0;     // 连续 EMSGSIZE 计数（成功发送/恢复后清零；窗口占比见 detail）
     // 最近一次 ensure 动作（create_veth_pair/set_mtu/set_up）的结果；
@@ -73,13 +75,20 @@ struct DispatchConfig {
     struct EngineEndpoint {
         std::string veth;
         std::string peer;
+        // 对端 veth 的目标 netns：非空时程序把 peer 直接建入该 netns，
+        // 并在该 netns 内设置 peer 的 MTU 与 up。取值形式：
+        //   - 数字：容器 PID（经 nsenter -t <pid> -n 访问）
+        //   - 名称：命名 netns（经 ip -n <name> 访问，需 /run/netns 或 /var/run/netns 注册）
+        // 与 netns_pidfile 互斥；两者都为空表示沿用旧行为（对端留在宿主 netns，由引擎侧管理）。
+        std::string netns;
+        // PID 文件路径。每次 ensure 重新读取，容器重启换 PID 后能自愈。
+        // 文件内容必须是正整数 PID（允许首尾空白）。与 netns 互斥。
+        std::string netns_pidfile;
     };
 
-    // 命名按需求基线 §4：suricata 本端为 suricata-out（原 suricata-put 为笔误，owner 2026-12-22 已裁定）。
+    // 默认只保留 zeek；dpi/suricata 已在 v1.4.0 移除。
     std::array<EngineEndpoint, kEngineCount> endpoints = {{
-        EngineEndpoint{"ndpi-out", "ndpi-in"},
-        EngineEndpoint{"suricata-out", "suricata-in"},
-        EngineEndpoint{"zeek-out", "zeek-in"},
+        EngineEndpoint{"zeek-out", "zeek-in", "", ""},
     }};
 
     // 待发送队列容量（帧数）。队列满时丢弃并计数，绝不阻塞收包线程。
@@ -93,13 +102,19 @@ struct DispatchConfig {
     std::uint32_t veth_mtu = 0;
 
     // 是否由本程序执行 ensure 建链（默认 true）。false 时只检测、不创建。
-    // v1.2.1 勘误（item 58）：程序负责成对创建；但**只配置本端** MTU/up，
-    // 对端只创建、不管理（不 up、不改 MTU、不迁 netns、不删除），由引擎侧置 up。
-    // 创建动作经 INetworkSystem::create_veth_pair 注入；需要 CAP_NET_ADMIN。
+    // v1.4.0 裁定（取代 item 58 的“只配置本端”）：
+    //   - 未配置 netns：程序成对创建，只配置本端 MTU/up；对端由引擎侧管理；
+    //   - 配置了 netns：程序把对端直接建入目标 netns，并在该 netns 内配置
+    //     对端 MTU/up（两端 MTU 同为 resolved_veth_mtu），链路就绪由程序保证。
+    // 创建动作经 INetworkSystem::create_veth_pair/set_mtu/set_up 注入；需要 CAP_NET_ADMIN。
     bool create_veth = true;
 
     // ---- 以下由框架在 create_dispatch/start 之前填充，配置文件不解析 ----
-    std::uint32_t resolved_veth_mtu = 0;  // 实际用于本端的 MTU
+    std::uint32_t resolved_veth_mtu = 0;  // 实际用于本端（netns 模式下也用于对端）的 MTU
+    // 仅配置了 netns/netns_pidfile 时非空：解析当前目标 netns（PID 或命名 netns）。
+    // 每次 ensure 调用；返回 false 时 error 说明原因（如 pidfile 缺失/为空/非法），
+    // dispatch 保持 local_missing 并记录 veth_status=netns_unavailable，下一轮重试。
+    std::function<bool(std::string& target, std::string& error)> netns_target_provider;
     // 仅继承模式（veth_mtu==0）非空：运行期 kMtuMismatch 恢复时重采样候选接口 MTU；
     // 返回 0 表示取不到。实现须线程安全。
     std::function<std::uint32_t()> inherit_mtu_provider;
@@ -118,7 +133,7 @@ public:
     virtual void stop() = 0;
 
     // 提交一帧。仅允许 capture 线程调用；实现内部拷贝入队，不保存 FrameView。
-    //  - 三路全部不可用：立即丢弃并计入 all_down_drops；
+    //  - 全部引擎均不可用：立即丢弃并计入 all_down_drops；
     //  - 队列已满：丢弃并计入 queue_drops；
     //  - 否则拷贝入队并计入 accepted。
     virtual void submit(FrameView frame) = 0;

@@ -214,13 +214,14 @@ public:
         return probe::OpResult::success();
     }
 
-    probe::VethOpResult create_veth_pair(const std::string&, const std::string&) override {
+    probe::VethOpResult create_veth_pair(const std::string&, const std::string&,
+                                         const std::string&) override {
         return probe::VethOpResult::success();
     }
-    probe::VethOpResult set_mtu(const std::string&, std::uint32_t) override {
+    probe::VethOpResult set_mtu(const std::string&, std::uint32_t, const std::string&) override {
         return probe::VethOpResult::success();
     }
-    probe::VethOpResult set_up(const std::string& ifname) override {
+    probe::VethOpResult set_up(const std::string& ifname, const std::string&) override {
         set_up_calls.push_back(ifname);
         if (set_up_status != probe::VethOpStatus::kOk) {
             return probe::VethOpResult::failure(set_up_status, "scripted failure");
@@ -306,7 +307,7 @@ void test_open_validation() {
         Harness harness;
         harness.network.add_link("eth0", 2, 1500);
         probe::CaptureConfig config = base_config();
-        config.exclude_interfaces = {"ndpi-out", "eth0"};
+        config.exclude_interfaces = {"zeek-out", "eth0"};
         std::unique_ptr<probe::ICapture> capture = harness.make(config);
         if (!capture) {
             return;

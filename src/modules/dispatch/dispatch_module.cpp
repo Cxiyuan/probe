@@ -1,4 +1,4 @@
-// dispatch 模块：三路 veth 的 ensure/检测、发送与计数。
+// dispatch 模块：zeek veth 的 ensure/检测、发送与计数。
 // 契约 probe/dispatch.hpp；行为见 docs/interfaces/02-module-contracts.md 第 4 节与需求基线 §8/§9。
 //
 // 线程模型：health 线程（ensure + 状态判定 + MTU 恢复）、worker 线程（出队按路发送）、
@@ -204,6 +204,8 @@ struct EngineSlot {
     bool peer_up_seen = false;
     bool local_existed = false;
     bool local_configured = false;
+    bool peer_configured = false;   // netns 模式：对端 MTU/up 已配置成功
+    std::string netns_target;       // 本次建链使用的 netns 目标（空 = 宿主 netns）
     std::uint32_t effective_mtu = 0;
     VethOpStatus veth_status = VethOpStatus::kOk;  // 最近一次 ensure 动作结果
     bool peer_mtu_warned = false;                  // 对端 MTU 提示的限频标记
@@ -332,7 +334,7 @@ public:
         }
         const std::size_t bytes = frame.size;
         if (stopped_.load()) {
-            // 停机后仍被调用：不再入队，按队列丢弃计数（不冒充"三路全断"）。
+            // 停机后仍被调用：不再入队，按队列丢弃计数（不冒充"唯一引擎全断"）。
             stats_.on_queue_drop(bytes);
             return;
         }
@@ -390,42 +392,60 @@ private:
         state = EngineState::kAvailable;
         detail.clear();
         if (!link.exists) {
-        state = EngineState::kLocalMissing;
-        detail = slot.pending_detail.empty() ? "local veth does not exist" : slot.pending_detail;
-    } else {
-        const bool peer_name_mismatch =
-            link.peer_resolved && link.peer_name != slot.peer;
-        const bool peer_unresolved_and_down = !link.peer_resolved && !link.carrier;
-        if (peer_name_mismatch || peer_unresolved_and_down) {
-            // §9.2 第 2 步：名字不符，或 peer 不可解析（跨 netns）且 carrier=0。
-            state = EngineState::kPeerMissing;
-            detail = peer_name_mismatch
-                         ? "iflink points to " + link.peer_name + ", configured peer is " +
-                               slot.peer
-                         : "peer is not resolvable in this netns and carrier is down";
-        } else if (!link.admin_up) {
-            state = EngineState::kPeerDown;
-            detail = "local interface is administratively down";
-        } else if (link.carrier) {
-            std::lock_guard<std::mutex> guard(slot.status_mutex);
-            slot.peer_up_seen = true;
-        } else if (slot.created_by_program && !slot.peer_up_seen) {
-            // §9.3 第 1 种：本次建链、对端从未 up —— 是"在等"，不是"断过"。
-            state = EngineState::kPeerWaitUp;
-            detail = "local veth created by program, waiting for peer";
+            state = EngineState::kLocalMissing;
+            detail = slot.pending_detail.empty() ? "local veth does not exist"
+                                                 : slot.pending_detail;
         } else {
-            // §9.3 第 2/3 种：状态仍是 kPeerDown，但文案必须能区分"曾经通、现在断"与
-            // "本进程没建过这条链路、无法判断对端是否曾起来过"（重启后最常见的误读）。
-            state = EngineState::kPeerDown;
-            if (slot.peer_up_seen) {
-                detail = "carrier is down after the link had been up in this process";
-            } else {
-                detail =
-                    "carrier is down; this veth was not created by this process, so it is unknown "
-                    "whether the peer was ever up";
+            // netns 模式下对端在容器 netns 内，宿主 netns 解析不到 peer 名属于正常现象，
+            // 不能按 §9.2 第 2 步判 kPeerMissing；链路状态以 carrier 为准。
+            const bool peer_in_netns = !slot.netns_target.empty();
+            bool peer_missing = false;
+            if (!peer_in_netns) {
+                const bool peer_name_mismatch =
+                    link.peer_resolved && link.peer_name != slot.peer;
+                const bool peer_unresolved_and_down = !link.peer_resolved && !link.carrier;
+                if (peer_name_mismatch || peer_unresolved_and_down) {
+                    // §9.2 第 2 步：名字不符，或 peer 不可解析（且非本程序管理的跨 netns）。
+                    state = EngineState::kPeerMissing;
+                    detail = peer_name_mismatch
+                                 ? "iflink points to " + link.peer_name +
+                                       ", configured peer is " + slot.peer
+                                 : "peer is not resolvable in this netns and carrier is down";
+                    peer_missing = true;
+                }
+            }
+            if (!peer_missing) {
+                if (!link.admin_up) {
+                    state = EngineState::kPeerDown;
+                    detail = "local interface is administratively down";
+                } else if (link.carrier) {
+                    std::lock_guard<std::mutex> guard(slot.status_mutex);
+                    slot.peer_up_seen = true;
+                } else if (slot.created_by_program && !slot.peer_up_seen) {
+                    // §9.3 第 1 种：本次建链、对端从未 up —— 是"在等"，不是"断过"。
+                    state = EngineState::kPeerWaitUp;
+                    detail = peer_in_netns
+                                 ? "local veth created by program, waiting for peer in "
+                                   "container netns"
+                                 : "local veth created by program, waiting for peer";
+                } else {
+                    // §9.3 第 2/3 种：状态仍是 kPeerDown，但文案必须能区分"曾经通、现在断"与
+                    // "本进程没建过这条链路、无法判断对端是否曾起来过"（重启后最常见的误读）。
+                    state = EngineState::kPeerDown;
+                    if (slot.peer_up_seen) {
+                        detail = "carrier is down after the link had been up in this process";
+                    } else if (peer_in_netns) {
+                        detail =
+                            "carrier is down; peer is in the container netns and has not been "
+                            "observed up in this process";
+                    } else {
+                        detail =
+                            "carrier is down; this veth was not created by this process, so it is "
+                            "unknown whether the peer was ever up";
+                    }
+                }
             }
         }
-    }
 
     if (state == EngineState::kAvailable) {
         const std::uint32_t ifindex = network_.interface_index(slot.local);
@@ -513,8 +533,12 @@ private:
             ensure_local(slot);
             link = network_.query_link(slot.local);
         } else if (slot.created_by_program && !slot.local_configured) {
-            // 上次建链成功但本端配置未完成：只重试本端（需求基线 §8 / item 58）。
+            // 上次建链成功但本端配置未完成：先补本端。
             configure_local(slot);
+            link = network_.query_link(slot.local);
+        } else if (slot.created_by_program && !slot.peer_configured) {
+            // netns 模式：本端已就绪但对端 MTU/up 未完成，逐轮重试。
+            configure_peer(slot);
             link = network_.query_link(slot.local);
         }
         if (link.exists) {
@@ -565,6 +589,7 @@ private:
             slot.status.checked_at_ms = epoch_millis();
             slot.status.created_by_program = slot.created_by_program;
             slot.status.peer_up_seen = slot.peer_up_seen;
+            slot.status.peer_in_netns = !slot.netns_target.empty();
             // 复用链路（非本程序创建）以本端实际 MTU 为生效值（契约 §4.1 第 1 条）。
             if (!slot.created_by_program) {
                 slot.effective_mtu = link.mtu;
@@ -589,6 +614,8 @@ private:
         slot.peer_up_seen = false;
         slot.created_by_program = false;
         slot.local_configured = false;
+        slot.peer_configured = false;
+        slot.netns_target.clear();
         slot.effective_mtu = 0;
         slot.consecutive_send_errors.store(0);
         slot.consecutive_mtu_errors.store(0);
@@ -664,12 +691,31 @@ private:
             slot.pending_detail = "create_veth disabled and local veth is missing";
             return;
         }
-        if (network_.interface_index(slot.peer) != 0) {
+
+        // 每次 ensure 重新解析 netns 目标：容器重启换 PID 后，pidfile 更新即可自愈。
+        std::string netns_target;
+        if (config_.netns_target_provider) {
+            std::string provider_error;
+            if (!config_.netns_target_provider(netns_target, provider_error) ||
+                netns_target.empty()) {
+                slot.pending_detail = "netns target unavailable";
+                if (!provider_error.empty()) {
+                    slot.pending_detail += ": " + provider_error;
+                }
+                set_veth_status(slot, VethOpStatus::kNetnsUnavailable);
+                return;
+            }
+        }
+
+        // netns 模式下对端在容器 netns 内，宿主侧看不到，名字冲突交给 ip 命令判定。
+        if (netns_target.empty() && network_.interface_index(slot.peer) != 0) {
             slot.pending_detail = "peer name " + slot.peer + " is taken by another device";
             set_veth_status(slot, VethOpStatus::kNameConflict);
             return;
         }
-        const VethOpResult created = network_.create_veth_pair(slot.local, slot.peer);
+
+        const VethOpResult created =
+            network_.create_veth_pair(slot.local, slot.peer, netns_target);
         if (!created.ok()) {
             slot.pending_detail = std::string("create veth pair failed (") +
                                   veth_op_status_name(created.status) + "): " + created.message;
@@ -679,24 +725,30 @@ private:
         }
         set_veth_status(slot, VethOpStatus::kOk);
         logger_.log(LogLevel::kInfo,
-                    "dispatch: created veth pair " + slot.local + " <-> " + slot.peer);
+                    "dispatch: created veth pair " + slot.local + " <-> " + slot.peer +
+                        (netns_target.empty() ? std::string()
+                                              : " (peer in netns " + netns_target + ")"));
         {
             std::lock_guard<std::mutex> guard(slot.status_mutex);
             slot.created_by_program = true;
             slot.local_configured = false;
+            slot.peer_configured = netns_target.empty();
+            slot.netns_target = netns_target;
         }
         configure_local(slot);
+        if (!netns_target.empty()) {
+            configure_peer(slot);
+        }
     }
 
-    // 创建成对（veth 的物理限制），管理只到本端：只对本端设 MTU 与 up。
-    // 出处：docs/process/02-需求基线.md §8（"只配置本端"）、item 58 owner 裁定
-    //（对端 veth 由引擎侧自己置 up，程序只建对、只管本端）。
+    // v1.4.0：未配置 netns 时只配置本端（引擎侧负责对端）；
+    // 配置了 netns 时本端、对端都由程序配置，两端 MTU 相同。
     void configure_local(EngineSlot& slot) {
         const std::uint32_t mtu = config_.resolved_veth_mtu;
-        if (mtu != 0 && !apply_mtu(slot, slot.local, mtu)) {
+        if (mtu != 0 && !apply_mtu(slot, slot.local, mtu, "")) {
             return;
         }
-        if (!apply_up(slot, slot.local)) {
+        if (!apply_up(slot, slot.local, "")) {
             return;
         }
         std::lock_guard<std::mutex> guard(slot.status_mutex);
@@ -706,27 +758,56 @@ private:
         }
     }
 
-    bool apply_mtu(EngineSlot& slot, const std::string& ifname, std::uint32_t mtu) {
-        const VethOpResult result = network_.set_mtu(ifname, mtu);
+    // netns 模式：在容器 netns 内配置对端 MTU 与 up，失败下一轮健康检查重试。
+    void configure_peer(EngineSlot& slot) {
+        const std::string netns = slot.netns_target;
+        if (netns.empty()) {
+            std::lock_guard<std::mutex> guard(slot.status_mutex);
+            slot.peer_configured = true;
+            return;
+        }
+        const std::uint32_t mtu = config_.resolved_veth_mtu;
+        if (mtu != 0 && !apply_mtu(slot, slot.peer, mtu, netns)) {
+            return;
+        }
+        if (!apply_up(slot, slot.peer, netns)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> guard(slot.status_mutex);
+            slot.peer_configured = true;
+        }
+        logger_.log(LogLevel::kInfo,
+                    "dispatch: configured peer " + slot.peer + " in netns " + netns +
+                        (mtu != 0 ? " (mtu " + std::to_string(mtu) + ", up)" : " (up)"));
+    }
+
+    bool apply_mtu(EngineSlot& slot, const std::string& ifname, std::uint32_t mtu,
+                   const std::string& netns) {
+        const VethOpResult result = network_.set_mtu(ifname, mtu, netns);
         if (!result.ok()) {
             set_veth_status(slot, result.status);
             logger_.log(LogLevel::kWarn, "dispatch: set mtu " + std::to_string(mtu) + " on " +
-                                             ifname + " failed (" +
-                                             veth_op_status_name(result.status) + "): " +
-                                             result.message);
+                                             ifname +
+                                             (netns.empty() ? std::string()
+                                                            : " in netns " + netns) +
+                                             " failed (" + veth_op_status_name(result.status) +
+                                             "): " + result.message);
             return false;
         }
         set_veth_status(slot, VethOpStatus::kOk);
         return true;
     }
 
-    bool apply_up(EngineSlot& slot, const std::string& ifname) {
-        const VethOpResult result = network_.set_up(ifname);
+    bool apply_up(EngineSlot& slot, const std::string& ifname, const std::string& netns) {
+        const VethOpResult result = network_.set_up(ifname, netns);
         if (!result.ok()) {
             set_veth_status(slot, result.status);
-            logger_.log(LogLevel::kWarn, "dispatch: set up " + ifname + " failed (" +
-                                             veth_op_status_name(result.status) + "): " +
-                                             result.message);
+            logger_.log(LogLevel::kWarn, "dispatch: set up " + ifname +
+                                             (netns.empty() ? std::string()
+                                                            : " in netns " + netns) +
+                                             " failed (" + veth_op_status_name(result.status) +
+                                             "): " + result.message);
             return false;
         }
         set_veth_status(slot, VethOpStatus::kOk);
@@ -801,8 +882,15 @@ private:
         if (candidate <= current) {
             return false;
         }
-        // 恢复只升本端（需求基线 §8：对端 MTU 归引擎侧），失败则保持 kMtuMismatch。
-        if (!apply_mtu(slot, slot.local, candidate)) {
+        // netns 模式：先升对端再升本端，避免出现本端已升、对端仍小的丢包窗口。
+        // 未配置 netns 时仍只升本端（对端 MTU 归引擎侧），失败则保持 kMtuMismatch。
+        if (!slot.netns_target.empty() &&
+            !apply_mtu(slot, slot.peer, candidate, slot.netns_target)) {
+            logger_.log(LogLevel::kWarn, "dispatch: mtu recovery on peer " + slot.peer +
+                                             " in netns " + slot.netns_target + " failed");
+            return false;
+        }
+        if (!apply_mtu(slot, slot.local, candidate, "")) {
             logger_.log(LogLevel::kWarn, "dispatch: mtu recovery on " + slot.local + " failed");
             return false;
         }

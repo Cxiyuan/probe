@@ -74,7 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           # IFNAMSIZ=16（含 NUL），名字必须 <= 15 字符；使用本次 run 唯一短前缀，
-          # 禁止使用固定产品名 ndpi-out/suricata-out/zeek-out 及对端名。
+          # 禁止使用固定产品名 zeek-out 及对端名。
           suffix="${GITHUB_RUN_ID: -6}"
           local_if="ci${suffix}o"
           peer_if="ci${suffix}i"
@@ -390,8 +390,6 @@ jobs:
             "dispatch": {
               "create_veth": true,
               "engines": {
-                "dpi": {"peer": "ndpi-in", "veth": "ndpi-out"},
-                "suricata": {"peer": "suricata-in", "veth": "suricata-out"},
                 "zeek": {"peer": "zeek-in", "veth": "zeek-out"}
               },
               "health_interval_ms": 1000,
@@ -687,7 +685,7 @@ jobs:
       - name: Verify real EMSGSIZE accounting (control + mismatch)
         run: |
           set -euo pipefail
-          engine_veths=(ndpi-out suricata-out zeek-out)
+          engine_veths=(zeek-out)
           cleanup() {
             sudo pkill -TERM -x probe-interface 2>/dev/null || true
             sudo pkill -KILL -x probe-interface 2>/dev/null || true
@@ -707,19 +705,9 @@ jobs:
           create_engine_veths() {
             local peer_mtu="$1"
             delete_engine_veths
-            sudo ip link add ndpi-out type veth peer name ndpi-in
-            sudo ip link add suricata-out type veth peer name suricata-in
             sudo ip link add zeek-out type veth peer name zeek-in
-            sudo ip link set ndpi-out mtu 1500
-            sudo ip link set ndpi-in mtu "${peer_mtu}"
-            sudo ip link set suricata-out mtu 1500
-            sudo ip link set suricata-in mtu 1500
             sudo ip link set zeek-out mtu 1500
-            sudo ip link set zeek-in mtu 1500
-            sudo ip link set ndpi-out up
-            sudo ip link set ndpi-in up
-            sudo ip link set suricata-out up
-            sudo ip link set suricata-in up
+            sudo ip link set zeek-in mtu "${peer_mtu}"
             sudo ip link set zeek-out up
             sudo ip link set zeek-in up
           }
@@ -762,8 +750,8 @@ jobs:
             fi
 
             if [ "${expected}" = "positive" ]; then
-              echo "positive: shrink ndpi-out local MTU to 500"
-              sudo ip link set ndpi-out mtu 500
+              echo "positive: shrink zeek-out local MTU to 500"
+              sudo ip link set zeek-out mtu 500
             fi
 
             # shellcheck disable=SC2024
@@ -785,38 +773,38 @@ jobs:
             echo "${expected}: inject_rc=${inject_rc}"
             test "${inject_rc}" -eq 0
             stats=""
-            dpi_sent=0
-            dpi_mtu=0
+            zeek_sent=0
+            zeek_mtu=0
             for _ in $(seq 1 80); do
               stats="$(curl -fsS "http://127.0.0.1:${port}/api/v1/stats" || true)"
               if [ -n "${stats}" ]; then
-                dpi_sent="$(jq -r '.engines[] | select(.engine == "dpi") | .sent.packets' <<<"${stats}")"
-                dpi_mtu="$(jq -r '.engines[] | select(.engine == "dpi") | .mtu_errors.packets' <<<"${stats}")"
-                if [ "${expected}" = "zero" ] && [ "${dpi_sent}" -gt 0 ]; then
+                zeek_sent="$(jq -r '.engines[] | select(.engine == "zeek") | .sent.packets' <<<"${stats}")"
+                zeek_mtu="$(jq -r '.engines[] | select(.engine == "zeek") | .mtu_errors.packets' <<<"${stats}")"
+                if [ "${expected}" = "zero" ] && [ "${zeek_sent}" -gt 0 ]; then
                   break
                 fi
-                if [ "${expected}" = "positive" ] && [ "${dpi_mtu}" -gt 0 ]; then
+                if [ "${expected}" = "positive" ] && [ "${zeek_mtu}" -gt 0 ]; then
                   break
                 fi
               fi
               sleep 0.25
             done
-            echo "${expected}: dpi sent=${dpi_sent} mtu_errors=${dpi_mtu}"
+            echo "${expected}: zeek sent=${zeek_sent} mtu_errors=${zeek_mtu}"
             if [ "${expected}" = "zero" ]; then
-              test "${dpi_sent}" -gt 0
-              test "${dpi_mtu}" -eq 0
+              test "${zeek_sent}" -gt 0
+              test "${zeek_mtu}" -eq 0
             else
-              test "${dpi_mtu}" -gt 0
-              test $((dpi_sent + dpi_mtu)) -gt 0
+              test "${zeek_mtu}" -gt 0
+              test $((zeek_sent + zeek_mtu)) -gt 0
             fi
 
             sudo kill -TERM "${app_pid}" 2>/dev/null || true
             wait "${app_pid}" 2>/dev/null || true
             sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            summary="$(grep -E 'dpi sent [0-9]+/[0-9]+ B, send_errors [0-9]+, mtu_errors [0-9]+' "${log}" | tail -1 || true)"
+            summary="$(grep -E 'zeek sent [0-9]+/[0-9]+ B, send_errors [0-9]+, mtu_errors [0-9]+' "${log}" | tail -1 || true)"
             echo "${expected}: summary=${summary}"
             test -n "${summary}"
-            summary_mtu="$(sed -E 's/.*dpi sent [0-9]+\/[0-9]+ B, send_errors [0-9]+, mtu_errors ([0-9]+).*/\1/' <<<"${summary}")"
+            summary_mtu="$(sed -E 's/.*zeek sent [0-9]+\/[0-9]+ B, send_errors [0-9]+, mtu_errors ([0-9]+).*/\1/' <<<"${summary}")"
             if [ "${expected}" = "zero" ]; then
               test "${summary_mtu}" -eq 0
             else
@@ -873,11 +861,11 @@ jobs:
       - name: Verify veth name conflict is non-fatal and recovers
         run: |
           set -euo pipefail
-          engine_veths=(ndpi-out suricata-out zeek-out)
+          engine_veths=(zeek-out)
           cleanup() {
             sudo pkill -TERM -x probe-interface 2>/dev/null || true
             sudo pkill -KILL -x probe-interface 2>/dev/null || true
-            sudo ip link del ndpi-in 2>/dev/null || true
+            sudo ip link del zeek-in 2>/dev/null || true
             for name in "${engine_veths[@]}"; do
               sudo ip link del "${name}" 2>/dev/null || true
             done
@@ -889,14 +877,14 @@ jobs:
           for name in "${engine_veths[@]}"; do
             sudo ip link del "${name}" 2>/dev/null || true
           done
-          sudo ip link del ndpi-in 2>/dev/null || true
+          sudo ip link del zeek-in 2>/dev/null || true
           sudo ip link add probe-name-a type veth peer name probe-name-b
           sudo ip link set probe-name-a up
           sudo ip link set probe-name-b up
           sudo ethtool -K probe-name-a gro off 2>/dev/null || true
           sudo ethtool -K probe-name-a tso off 2>/dev/null || true
           sudo ethtool -K probe-name-a gso off 2>/dev/null || true
-          sudo ip link add ndpi-in type dummy
+          sudo ip link add zeek-in type dummy
 
           sudo rm -rf /xbits
           # shellcheck disable=SC2024
@@ -916,25 +904,25 @@ jobs:
             sleep 0.25
           done
           test "${ready}" = "true"
-          status="$(curl -fsS http://127.0.0.1:18799/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .veth_status')"
-          echo "name-conflict dpi veth_status=${status}"
+          status="$(curl -fsS http://127.0.0.1:18799/api/v1/engines | jq -r '.engines[] | select(.engine == "zeek") | .veth_status')"
+          echo "name-conflict zeek veth_status=${status}"
           test "${status}" = "name_conflict"
-          grep -q 'peer name ndpi-in is taken by another device' "${RUNNER_TEMP}/probe-name.log"
+          grep -q 'peer name zeek-in is taken by another device' "${RUNNER_TEMP}/probe-name.log"
           sudo kill -0 "${app_pid}" 2>/dev/null
 
-          sudo ip link del ndpi-in
+          sudo ip link del zeek-in
           recovered=false
           for _ in $(seq 1 60); do
-            status="$(curl -fsS http://127.0.0.1:18799/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .veth_status')"
+            status="$(curl -fsS http://127.0.0.1:18799/api/v1/engines | jq -r '.engines[] | select(.engine == "zeek") | .veth_status')"
             if [ "${status}" = "ok" ]; then
               recovered=true
               break
             fi
             sleep 0.25
           done
-          echo "name-conflict retry dpi veth_status=${status}"
+          echo "name-conflict retry zeek veth_status=${status}"
           test "${recovered}" = "true"
-          grep -q 'created veth pair ndpi-out <-> ndpi-in' "${RUNNER_TEMP}/probe-name.log"
+          grep -q 'created veth pair zeek-out <-> zeek-in' "${RUNNER_TEMP}/probe-name.log"
           sudo kill -0 "${app_pid}" 2>/dev/null
 
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
@@ -944,7 +932,7 @@ jobs:
       - name: Verify missing CAP_NET_ADMIN leaves process alive
         run: |
           set -euo pipefail
-          engine_veths=(ndpi-out suricata-out zeek-out)
+          engine_veths=(zeek-out)
           cleanup() {
             sudo pkill -TERM -x probe-interface 2>/dev/null || true
             sudo pkill -KILL -x probe-interface 2>/dev/null || true
@@ -986,8 +974,8 @@ jobs:
             sleep 0.25
           done
           test "${ready}" = "true"
-          status="$(curl -fsS http://127.0.0.1:18800/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .veth_status')"
-          echo "no-cap dpi veth_status=${status}"
+          status="$(curl -fsS http://127.0.0.1:18800/api/v1/engines | jq -r '.engines[] | select(.engine == "zeek") | .veth_status')"
+          echo "no-cap zeek veth_status=${status}"
           test "${status}" = "permission_denied"
           grep -q 'permission_denied' "${RUNNER_TEMP}/probe-no-cap.log"
           grep -q 'Operation not permitted' "${RUNNER_TEMP}/probe-no-cap.log"
@@ -1000,7 +988,7 @@ jobs:
       - name: Verify missing ip keeps process alive as unsupported
         run: |
           set -euo pipefail
-          engine_veths=(ndpi-out suricata-out zeek-out)
+          engine_veths=(zeek-out)
           cleanup() {
             sudo pkill -TERM -x probe-interface 2>/dev/null || true
             sudo pkill -KILL -x probe-interface 2>/dev/null || true
@@ -1041,8 +1029,8 @@ jobs:
             sleep 0.25
           done
           test "${ready}" = "true"
-          status="$(curl -fsS http://127.0.0.1:18801/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .veth_status')"
-          echo "no-ip dpi veth_status=${status}"
+          status="$(curl -fsS http://127.0.0.1:18801/api/v1/engines | jq -r '.engines[] | select(.engine == "zeek") | .veth_status')"
+          echo "no-ip zeek veth_status=${status}"
           test "${status}" = "unsupported"
           grep -q 'ip command unavailable' "${RUNNER_TEMP}/probe-no-ip.log"
           grep -q 'create veth pair failed (unsupported)' "${RUNNER_TEMP}/probe-no-ip.log"
@@ -1054,7 +1042,7 @@ jobs:
       - name: Verify kMtuMismatch auto-raises inherited veth MTU
         run: |
           set -euo pipefail
-          engine_veths=(ndpi-out suricata-out zeek-out)
+          engine_veths=(zeek-out)
           cleanup() {
             sudo pkill -TERM -x probe-interface 2>/dev/null || true
             sudo pkill -KILL -x probe-interface 2>/dev/null || true
@@ -1096,28 +1084,28 @@ jobs:
           done
           test "${ready}" = "true"
           for _ in $(seq 1 40); do
-            if sudo ip link show ndpi-in >/dev/null 2>&1; then
+            if sudo ip link show zeek-in >/dev/null 2>&1; then
               break
             fi
             sleep 0.25
           done
-          for peer in ndpi-in suricata-in zeek-in; do
+          for peer in zeek-in; do
             sudo ip link set "${peer}" up
           done
           for _ in $(seq 1 40); do
-            state="$(curl -fsS http://127.0.0.1:18803/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .state')"
+            state="$(curl -fsS http://127.0.0.1:18803/api/v1/engines | jq -r '.engines[] | select(.engine == "zeek") | .state')"
             if [ "${state}" = "available" ]; then
               break
             fi
             sleep 0.25
           done
-          echo "auto: dpi initial state=${state}"
+          echo "auto: zeek initial state=${state}"
           test "${state}" = "available"
-          initial_effective="$(curl -fsS http://127.0.0.1:18803/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .effective_mtu')"
+          initial_effective="$(curl -fsS http://127.0.0.1:18803/api/v1/engines | jq -r '.engines[] | select(.engine == "zeek") | .effective_mtu')"
           echo "auto: initial effective_mtu=${initial_effective}"
           test "${initial_effective}" -eq 1500
 
-          sudo ip link set ndpi-out mtu 500
+          sudo ip link set zeek-out mtu 500
           sudo python3 - <<'PYSEND'
           import socket
           import time
@@ -1133,8 +1121,8 @@ jobs:
           mismatch=false
           for _ in $(seq 1 60); do
             engines="$(curl -fsS http://127.0.0.1:18803/api/v1/engines)"
-            state="$(jq -r '.engines[] | select(.engine == "dpi") | .state' <<<"${engines}")"
-            errors="$(jq -r '.engines[] | select(.engine == "dpi") | .mtu_errors' <<<"${engines}")"
+            state="$(jq -r '.engines[] | select(.engine == "zeek") | .state' <<<"${engines}")"
+            errors="$(jq -r '.engines[] | select(.engine == "zeek") | .mtu_errors' <<<"${engines}")"
             if [ "${state}" = "mtu_mismatch" ] && [ "${errors}" -gt 0 ]; then
               mismatch=true
               break
@@ -1149,9 +1137,9 @@ jobs:
           recovered=false
           for _ in $(seq 1 60); do
             engines="$(curl -fsS http://127.0.0.1:18803/api/v1/engines)"
-            state="$(jq -r '.engines[] | select(.engine == "dpi") | .state' <<<"${engines}")"
-            effective="$(jq -r '.engines[] | select(.engine == "dpi") | .effective_mtu' <<<"${engines}")"
-            errors="$(jq -r '.engines[] | select(.engine == "dpi") | .mtu_errors' <<<"${engines}")"
+            state="$(jq -r '.engines[] | select(.engine == "zeek") | .state' <<<"${engines}")"
+            effective="$(jq -r '.engines[] | select(.engine == "zeek") | .effective_mtu' <<<"${engines}")"
+            errors="$(jq -r '.engines[] | select(.engine == "zeek") | .mtu_errors' <<<"${engines}")"
             if [ "${state}" = "available" ] && [ "${effective}" -eq 9000 ] && [ "${errors}" -eq 0 ]; then
               recovered=true
               break
@@ -1161,7 +1149,7 @@ jobs:
           cat "${RUNNER_TEMP}/probe-mtu-auto.log"
           echo "auto: after-raise state=${state} effective_mtu=${effective} mtu_errors=${errors}"
           test "${recovered}" = "true"
-          grep -q 'dispatch: mtu recovered on ndpi-out to 9000' "${RUNNER_TEMP}/probe-mtu-auto.log"
+          grep -q 'dispatch: mtu recovered on zeek-out to 9000' "${RUNNER_TEMP}/probe-mtu-auto.log"
 
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
@@ -1169,7 +1157,7 @@ jobs:
       - name: Verify explicit veth_mtu does not auto-raise
         run: |
           set -euo pipefail
-          engine_veths=(ndpi-out suricata-out zeek-out)
+          engine_veths=(zeek-out)
           cleanup() {
             sudo pkill -TERM -x probe-interface 2>/dev/null || true
             sudo pkill -KILL -x probe-interface 2>/dev/null || true
@@ -1213,29 +1201,29 @@ jobs:
           done
           test "${ready}" = "true"
           for _ in $(seq 1 40); do
-            if sudo ip link show ndpi-in >/dev/null 2>&1; then
+            if sudo ip link show zeek-in >/dev/null 2>&1; then
               break
             fi
             sleep 0.25
           done
-          for peer in ndpi-in suricata-in zeek-in; do
+          for peer in zeek-in; do
             sudo ip link set "${peer}" up
           done
           state=""
           for _ in $(seq 1 40); do
-            state="$(curl -fsS http://127.0.0.1:18804/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .state')"
+            state="$(curl -fsS http://127.0.0.1:18804/api/v1/engines | jq -r '.engines[] | select(.engine == "zeek") | .state')"
             if [ "${state}" = "available" ]; then
               break
             fi
             sleep 0.25
           done
-          echo "explicit: dpi initial state=${state}"
+          echo "explicit: zeek initial state=${state}"
           test "${state}" = "available"
-          initial_effective="$(curl -fsS http://127.0.0.1:18804/api/v1/engines | jq -r '.engines[] | select(.engine == "dpi") | .effective_mtu')"
+          initial_effective="$(curl -fsS http://127.0.0.1:18804/api/v1/engines | jq -r '.engines[] | select(.engine == "zeek") | .effective_mtu')"
           echo "explicit: initial effective_mtu=${initial_effective}"
           test "${initial_effective}" -eq 1500
 
-          sudo ip link set ndpi-out mtu 500
+          sudo ip link set zeek-out mtu 500
           sudo python3 - <<'PYSEND'
           import socket
           import time
@@ -1251,8 +1239,8 @@ jobs:
           mismatch=false
           for _ in $(seq 1 60); do
             engines="$(curl -fsS http://127.0.0.1:18804/api/v1/engines)"
-            state="$(jq -r '.engines[] | select(.engine == "dpi") | .state' <<<"${engines}")"
-            errors="$(jq -r '.engines[] | select(.engine == "dpi") | .mtu_errors' <<<"${engines}")"
+            state="$(jq -r '.engines[] | select(.engine == "zeek") | .state' <<<"${engines}")"
+            errors="$(jq -r '.engines[] | select(.engine == "zeek") | .mtu_errors' <<<"${engines}")"
             if [ "${state}" = "mtu_mismatch" ] && [ "${errors}" -gt 0 ]; then
               mismatch=true
               break
@@ -1266,8 +1254,8 @@ jobs:
           sudo ip link set probe-mtu3-b mtu 9000
           sleep 7
           engines="$(curl -fsS http://127.0.0.1:18804/api/v1/engines)"
-          state="$(jq -r '.engines[] | select(.engine == "dpi") | .state' <<<"${engines}")"
-          effective="$(jq -r '.engines[] | select(.engine == "dpi") | .effective_mtu' <<<"${engines}")"
+          state="$(jq -r '.engines[] | select(.engine == "zeek") | .state' <<<"${engines}")"
+          effective="$(jq -r '.engines[] | select(.engine == "zeek") | .effective_mtu' <<<"${engines}")"
           echo "explicit: after-raise state=${state} effective_mtu=${effective}"
           test "${state}" = "mtu_mismatch"
           test "${effective}" -eq 1500
@@ -1283,7 +1271,7 @@ jobs:
       - name: Verify stop latency under sustained real send I/O
         run: |
           set -euo pipefail
-          engine_veths=(ndpi-out suricata-out zeek-out)
+          engine_veths=(zeek-out)
           cleanup() {
             sudo pkill -TERM -x probe-interface 2>/dev/null || true
             sudo pkill -KILL -x probe-interface 2>/dev/null || true
@@ -1345,17 +1333,17 @@ jobs:
             done
             test "${ready}" = "true"
             for _ in $(seq 1 40); do
-              if sudo ip link show ndpi-in >/dev/null 2>&1; then
+              if sudo ip link show zeek-in >/dev/null 2>&1; then
                 break
               fi
               sleep 0.1
             done
-            for peer in ndpi-in suricata-in zeek-in; do
+            for peer in zeek-in; do
               sudo ip link set "${peer}" up
             done
             state=""
             for _ in $(seq 1 40); do
-              state="$(curl -fsS "http://127.0.0.1:$((18810 + round))/api/v1/engines" | jq -r '.engines[] | select(.engine == "dpi") | .state')"
+              state="$(curl -fsS "http://127.0.0.1:$((18810 + round))/api/v1/engines" | jq -r '.engines[] | select(.engine == "zeek") | .state')"
               if [ "${state}" = "available" ]; then
                 break
               fi
@@ -1367,7 +1355,7 @@ jobs:
             traffic_pid=$!
             sent=0
             for _ in $(seq 1 100); do
-              sent="$(curl -fsS "http://127.0.0.1:$((18810 + round))/api/v1/stats" | jq -r '.engines[] | select(.engine == "dpi") | .sent.packets')"
+              sent="$(curl -fsS "http://127.0.0.1:$((18810 + round))/api/v1/stats" | jq -r '.engines[] | select(.engine == "zeek") | .sent.packets')"
               if [ "${sent}" -ge 1000 ]; then
                 break
               fi
@@ -1391,11 +1379,240 @@ jobs:
               exit 1
             fi
 
-            summary="$(grep -E 'summary: .*; dpi sent [0-9]+/' "${log}" | tail -1 || true)"
+            summary="$(grep -E 'summary: .*; zeek sent [0-9]+/' "${log}" | tail -1 || true)"
             echo "stop-latency round ${round}: ${summary}"
             test -n "${summary}"
-            summary_sent="$(sed -E 's/.*; dpi sent ([0-9]+)\/.*/\1/' <<<"${summary}")"
+            summary_sent="$(sed -E 's/.*; zeek sent ([0-9]+)\/.*/\1/' <<<"${summary}")"
             test "${summary_sent}" -gt 0
             timings="${timings} round${round}=${elapsed_ms}ms"
           done
           echo "stop-latency all rounds:${timings}"
+      - name: Verify zeek peer is created and managed inside a container netns
+        run: |
+          set -euo pipefail
+          engine_veths=(zeek-out)
+          ns_name="probe-zeek-ns"
+          pidfile="${RUNNER_TEMP}/probe-zeek-netns.pid"
+          config="${RUNNER_TEMP}/netns-zeek.json"
+          log="${RUNNER_TEMP}/probe-netns.log"
+          port=18805
+
+          kill_netns_holders() {
+            local pids
+            pids="$(sudo ip netns pids "${ns_name}" 2>/dev/null || true)"
+            while IFS= read -r holder; do
+              [ -n "${holder}" ] || continue
+              sudo kill -KILL "${holder}" 2>/dev/null || true
+            done <<<"${pids}"
+          }
+          cleanup() {
+            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            kill_netns_holders
+            sudo ip netns del "${ns_name}" 2>/dev/null || true
+            for name in "${engine_veths[@]}"; do
+              sudo ip link del "${name}" 2>/dev/null || true
+            done
+            sudo ip link del probe-ns-a 2>/dev/null || true
+            sudo rm -rf /xbits "${pidfile}" "${config}"
+          }
+          trap cleanup EXIT
+
+          start_netns_holder() {
+            sudo ip netns exec "${ns_name}" sleep 600 </dev/null >/dev/null 2>&1 &
+            local holder_pid=""
+            for _ in $(seq 1 50); do
+              holder_pid="$(sudo ip netns pids "${ns_name}" 2>/dev/null | head -n 1 || true)"
+              if [ -n "${holder_pid}" ]; then
+                break
+              fi
+              sleep 0.1
+            done
+            test -n "${holder_pid}"
+            printf '%s\n' "${holder_pid}" | sudo tee "${pidfile}" >/dev/null
+            printf '%s' "${holder_pid}"
+          }
+
+          wait_for_engine() {
+            local target="$1"
+            local engines="" state="" in_netns="" created="" status="" mtu=""
+            for _ in $(seq 1 80); do
+              engines="$(curl -fsS "http://127.0.0.1:${port}/api/v1/engines" 2>/dev/null || true)"
+              if [ -n "${engines}" ]; then
+                state="$(jq -r '.engines[] | select(.engine == "zeek") | .state' <<<"${engines}")"
+                in_netns="$(jq -r '.engines[] | select(.engine == "zeek") | .peer_in_netns' <<<"${engines}")"
+                created="$(jq -r '.engines[] | select(.engine == "zeek") | .created_by_program' <<<"${engines}")"
+                status="$(jq -r '.engines[] | select(.engine == "zeek") | .veth_status' <<<"${engines}")"
+                mtu="$(jq -r '.engines[] | select(.engine == "zeek") | .effective_mtu' <<<"${engines}")"
+                if [ "${target}" = "available" ] && [ "${state}" = "available" ] &&
+                  [ "${in_netns}" = "true" ] && [ "${created}" = "true" ] &&
+                  [ "${status}" = "ok" ] && [ "${mtu}" = "1400" ]; then
+                  return 0
+                fi
+                if [ "${target}" = "netns_unavailable" ] &&
+                  [ "${status}" = "netns_unavailable" ]; then
+                  return 0
+                fi
+              fi
+              sleep 0.25
+            done
+            echo "wait_for_engine ${target} timed out: state=${state} in_netns=${in_netns}" \
+              "created=${created} status=${status} mtu=${mtu}" >&2
+            return 1
+          }
+
+          sudo ip netns del "${ns_name}" 2>/dev/null || true
+          sudo ip netns add "${ns_name}"
+          old_pid="$(start_netns_holder)"
+          echo "container netns holder pid=${old_pid}"
+
+          for name in "${engine_veths[@]}"; do
+            sudo ip link del "${name}" 2>/dev/null || true
+          done
+          sudo ip link del zeek-in 2>/dev/null || true
+          sudo ip link del probe-ns-a 2>/dev/null || true
+          sudo ip link add probe-ns-a type veth peer name probe-ns-b
+          sudo ip link set probe-ns-a mtu 1400
+          sudo ip link set probe-ns-b mtu 1400
+          sudo ip link set probe-ns-a address 02:00:00:00:00:51
+          sudo ip link set probe-ns-b address 02:00:00:00:00:52
+          sudo ip link set probe-ns-a up
+          sudo ip link set probe-ns-b up
+
+          netns_config="{\"dispatch\":{\"veth_mtu\":1400,\"engines\":{\"zeek\":{"
+          netns_config+="\"veth\":\"zeek-out\",\"peer\":\"zeek-in\","
+          netns_config+="\"netns_pidfile\":\"${pidfile}\"}}}}"
+          printf '%s\n' "${netns_config}" >"${config}"
+          sudo ./build/probe-interface --config "${config}" --iface probe-ns-a \
+            --print-config | jq -e --arg pidfile "${pidfile}" \
+            '.dispatch.engines.zeek.netns_pidfile == $pidfile' >/dev/null
+
+          sudo rm -rf /xbits
+          # shellcheck disable=SC2024
+          sudo timeout --signal=TERM 120s ./build/probe-interface \
+            --config "${config}" --iface probe-ns-a \
+            --api "127.0.0.1:${port}" >"${log}" 2>&1 &
+          app_pid=$!
+          ready=false
+          for _ in $(seq 1 80); do
+            if curl -fsS "http://127.0.0.1:${port}/api/v1/health" >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            if ! sudo kill -0 "${app_pid}" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "${ready}" != "true" ]; then
+            echo "netns-mode startup failed" >&2
+            cat "${log}" >&2 || true
+            exit 1
+          fi
+
+          wait_for_engine available
+          test "$(curl -fsS "http://127.0.0.1:${port}/api/v1/engines" | jq '.engines | length')" -eq 1
+          test "$(curl -fsS "http://127.0.0.1:${port}/api/v1/stats" | jq '.engines | length')" -eq 1
+
+          echo "== peer lives only in the container netns; probe configured MTU/up =="
+          sudo ip link show zeek-out >/dev/null
+          if sudo ip link show zeek-in >/dev/null 2>&1; then
+            echo "zeek-in must not be visible in the host netns" >&2
+            exit 1
+          fi
+          sudo ip netns exec "${ns_name}" ip link show zeek-in >/dev/null
+          peer_link="$(sudo ip netns exec "${ns_name}" ip -o link show zeek-in)"
+          echo "container peer: ${peer_link}"
+          grep -qE 'mtu 1400' <<<"${peer_link}"
+          grep -qE '<[^>]*\bUP\b' <<<"${peer_link}"
+          grep -q "created veth pair zeek-out <-> zeek-in (peer in netns ${old_pid})" "${log}"
+          grep -q "configured peer zeek-in in netns ${old_pid} (mtu 1400, up)" "${log}"
+
+          echo "== forwarded frames reach the peer inside the container netns =="
+          # shellcheck disable=SC2024
+          sudo python3 - <<'PYSEND'
+          import socket
+          import time
+
+          sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+          sock.bind(("probe-ns-b", 0))
+          frame = bytes.fromhex("0200000000510200000000520800") + b"E" * 1200
+          for index in range(600):
+              sock.send(frame)
+              time.sleep(0.001)
+          PYSEND
+          sent=0
+          for _ in $(seq 1 80); do
+            sent="$(curl -fsS "http://127.0.0.1:${port}/api/v1/stats" | \
+              jq -r '.engines[] | select(.engine == "zeek") | .sent.packets')"
+            if [ "${sent}" -gt 0 ]; then
+              break
+            fi
+            sleep 0.25
+          done
+          echo "netns forwarding: zeek sent=${sent}"
+          test "${sent}" -gt 0
+          rx=0
+          for _ in $(seq 1 40); do
+            rx="$(sudo ip netns exec "${ns_name}" \
+              cat /sys/class/net/zeek-in/statistics/rx_packets)"
+            if [ "${rx}" -gt 0 ]; then
+              break
+            fi
+            sleep 0.25
+          done
+          echo "netns forwarding: container peer rx_packets=${rx}"
+          test "${rx}" -gt 0
+
+          echo "== stale pidfile after container death is non-fatal and retried =="
+          kill_netns_holders
+          sudo ip netns del "${ns_name}" 2>/dev/null || true
+          wait_for_engine netns_unavailable
+          sudo kill -0 "${app_pid}" 2>/dev/null
+
+          echo "== new container pid: probe recreates the pair and reconfigures the peer =="
+          sudo ip netns add "${ns_name}"
+          new_pid="$(start_netns_holder)"
+          test "${new_pid}" != "${old_pid}"
+          echo "new container netns holder pid=${new_pid}"
+          wait_for_engine available
+          peer_link="$(sudo ip netns exec "${ns_name}" ip -o link show zeek-in)"
+          echo "container peer after restart: ${peer_link}"
+          grep -qE 'mtu 1400' <<<"${peer_link}"
+          grep -qE '<[^>]*\bUP\b' <<<"${peer_link}"
+          grep -q "created veth pair zeek-out <-> zeek-in (peer in netns ${new_pid})" "${log}"
+          grep -q "configured peer zeek-in in netns ${new_pid} (mtu 1400, up)" "${log}"
+          creation_count="$(grep -c 'created veth pair zeek-out <-> zeek-in' "${log}")"
+          echo "pair creation count=${creation_count}"
+          test "${creation_count}" -ge 2
+
+          echo "== forwarding works again through the recreated pair =="
+          # 逐帧慢速注入，覆盖发送侧可能因 ifindex 变化而重开 socket 的窗口。
+          # shellcheck disable=SC2024
+          sudo python3 - <<'PYSEND'
+          import socket
+          import time
+
+          sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+          sock.bind(("probe-ns-b", 0))
+          frame = bytes.fromhex("0200000000510200000000520800") + b"E" * 1200
+          for index in range(500):
+              sock.send(frame)
+              time.sleep(0.01)
+          PYSEND
+          rx=0
+          for _ in $(seq 1 80); do
+            rx="$(sudo ip netns exec "${ns_name}" \
+              cat /sys/class/net/zeek-in/statistics/rx_packets)"
+            if [ "${rx}" -gt 0 ]; then
+              break
+            fi
+            sleep 0.25
+          done
+          echo "netns forwarding after restart: container peer rx_packets=${rx}"
+          test "${rx}" -gt 0
+
+          sudo kill -TERM "${app_pid}" 2>/dev/null || true
+          wait "${app_pid}" 2>/dev/null || true
+          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+          echo "container netns verification passed"
