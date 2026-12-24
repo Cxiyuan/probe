@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 
-# M0 toolchain image: official Zeek 9.0.2 + nDPI 6.0 built as a Zeek C++ plugin.
+# Zeek 9.0.2 + nDPI 6.0 built as a Zeek C++ plugin.
 # The probe data plane is unchanged; the plugin only observes packets Zeek already
-# receives and, once M1 lands, writes per-connection nDPI results into conn.log.
+# receives and writes per-connection nDPI results into conn.log when a connection
+# is removed.
 
 ARG ZEEK_IMAGE=zeek/zeek:9.0.2@sha256:72ce114e08861889004732ca3f65744eb9b5b6ac69940e9633c58a496eb0f320
 ARG NDPI_VERSION=6.0
@@ -87,7 +88,7 @@ COPY scripts/ /opt/zeek-ndpi/scripts/
 COPY tests/ /opt/zeek-ndpi/tests/
 COPY entrypoint.sh /usr/local/bin/zeek-ndpi-entrypoint
 
-RUN chmod 0755 /usr/local/bin/zeek-ndpi-entrypoint /opt/zeek-ndpi/tests/run_smoke.sh \
+RUN chmod 0755 /usr/local/bin/zeek-ndpi-entrypoint /opt/zeek-ndpi/tests/run_m1_pcap.sh \
     && mkdir -p /var/log/zeek
 
 ENV ZEEK_PLUGIN_PATH=/opt/zeek-ndpi/plugin
