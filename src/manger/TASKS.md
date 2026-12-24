@@ -78,16 +78,17 @@
 > 已确认的排期：1) `config/effective` 与 2) `--check-config` 插在 M1–M2 之间；
 > 3) `engines/zeek/check` 跟 M3 前后；4) 本地 Bearer token 独立、随时可插。当前 M1 不做。
 
-- [~] T-30 probe 新增 `GET /api/v1/config/effective`（脱敏）——C++，探针开发会话。
-- [~] T-31 probe 新增 `probe --check-config <path>`（只解析校验，不建目录不建库）——C++，探针开发会话。
-- [~] T-32 probe 新增 `POST /api/v1/engines/zeek/check`（`dispatch_->check_once()`）——C++，探针开发会话。
-- [~] T-33 probe 本地 API 加 Bearer token 鉴权——C++，探针开发会话；BFF 侧只加 header 注入。
+- [x] T-30 probe 新增 `GET /api/v1/config/effective`（脱敏）——探针开发会话，PR #58（19ac98f）已交付并经 QA 复核。
+- [x] T-31 probe 新增 `probe --check-config <path>`——探针开发会话，PR #58。
+- [x] T-32 probe 新增 `POST /api/v1/engines/zeek/check`——探针开发会话，PR #58。
+- [x] T-33 probe 本地 API 加 Bearer token 鉴权——探针开发会话，PR #58；BFF 侧 `MANGER_PROBE_TOKEN`
+      已对所有 probe 调用注入 `Authorization: Bearer`（`ProbeClient(token=...)`）。
 - [ ] T-34 root helper 骨架：`/run/probe-helper.sock`、`root:probe-ui 0660`、`SO_PEERCRED` 校验、固定动作白名单。
-- [ ] T-35 BFF `GET /config`（读 helper/probe 的有效配置）。
+- [x] T-35 BFF `GET /config`：只读透传 probe `config/effective`（写入/应用仍等 T-34）。
 - [ ] T-36 BFF `PUT /config/draft` + `POST /config/validate`（调 probe `--check-config`）。
 - [ ] T-37 BFF `POST /config/apply` + `GET /config/revisions` + `POST /config/revisions/{rev}/rollback`。
 - [ ] T-38 BFF `POST /system/restart`（经 helper）。
-- [ ] T-39 BFF `POST /engines/zeek/check` 透传给 probe。
+- [x] T-39 BFF `POST /engines/zeek/check` 透传给 probe（CSRF 校验，同步返回 check_once 结果）。
 - [ ] T-3A BFF `GET /logs/stream`（SSE，journald `--follow`）。
 - [ ] T-3B 配置草稿的前置校验必须来自 probe，不在 BFF 复刻 schema（防漂移）。
 

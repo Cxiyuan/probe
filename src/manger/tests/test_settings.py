@@ -50,6 +50,7 @@ def test_from_env_parses_values() -> None:
             "MANGER_TRUST_PROXY": "yes",
             "MANGER_PROBE_MAX_CONCURRENCY": "6",
             "MANGER_SAMPLE_PERSIST_RETENTION_S": "7200",
+            "MANGER_PROBE_TOKEN": "x" * 32,
         }
     )
     assert settings.host == "127.0.0.1"
@@ -61,6 +62,7 @@ def test_from_env_parses_values() -> None:
     assert settings.trust_proxy is True
     assert settings.probe_max_concurrency == 6
     assert settings.sample_persist_retention_s == 7200
+    assert settings.probe_token == "x" * 32
 
 
 def test_from_env_defaults() -> None:
@@ -117,6 +119,19 @@ def test_validate_rejects_weak_min_password() -> None:
         replace(Settings(), min_password_len=4).validate()
 
 
+def test_validate_probe_token() -> None:
+    assert Settings().probe_token == ""
+    replace(Settings(), probe_token="x" * 32).validate()
+    for token in (
+        "short",
+        "0123456789abcde ",
+        "x" * 513,
+        "x" * 16 + "\u00e9",
+    ):
+        with pytest.raises(ConfigError):
+            replace(Settings(), probe_token=token).validate()
+
+
 def test_validate_rejects_persist_retention_below_memory() -> None:
     with pytest.raises(ConfigError):
         replace(Settings(), sample_persist_retention_s=60).validate()
@@ -161,8 +176,20 @@ def test_check_mode_does_not_touch_db(
     assert payload["phase"] == "P0"
     assert payload["db_path"] == str(db_path)
     assert payload["sampler"]["persist_retention_s"] == 86400
+    assert payload["probe"]["auth"] == "none"
     assert not db_path.exists()
     assert not db_path.parent.exists()
+
+
+def test_check_mode_never_prints_probe_token(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    token = "x" * 32
+    monkeypatch.setenv("MANGER_PROBE_TOKEN", token)
+    assert main(["--check"]) == 0
+    out = capsys.readouterr().out
+    assert token not in out
+    assert json.loads(out)["probe"]["auth"] == "bearer"
 
 
 def test_check_mode_reports_invalid_config(
