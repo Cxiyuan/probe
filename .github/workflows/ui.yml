@@ -46,7 +46,7 @@ jobs:
             exit 1
           fi
           # shadcn 配置必须存在，避免有人手改组件后丢失 CLI 上下文。
-          grep -q '"base": "base"' ui/components.json
+          grep -q '"style": "base-nova"' ui/components.json
           echo "ui hygiene passed"
 
       - name: Setup Node
