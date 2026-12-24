@@ -124,6 +124,22 @@
 - [x] T-52 离线态约定：`overview.probe.available=false` 时 UI 保留上次成功数据并打标记
       （见 FEATURES「UI 消费约定」）。
 
+## T.7 前端实现（ui/，本期）
+
+- [x] T-60 `ui/` 骨架：Vite + React + TS + Tailwind v4 + shadcn base/base-nova。
+- [x] T-61 应用壳（Sidebar + 路由 + 鉴权守卫）、登录/首次初始化、概览（离线态 + 趋势）。
+- [x] T-65 `.github/workflows/ui.yml`：lint / typecheck / vitest / build / artifact。
+- [ ] T-62 规则页：列表、创建/编辑、批量删除、导入导出。
+- [ ] T-63 日志页：level/since/q/limit 查询与降级。
+- [ ] T-64 设置页：只读参数、capabilities、改口令。
+- [ ] T-66 BFF 静态托管 `ui/dist`（`MANGER_UI_DIR` + SPA fallback）。
+- [ ] T-67 OpenAPI 类型生成与漂移检查。
+- [ ] T-68 Playwright 五闭环 e2e 与截图产物。
+
+纪律例外（owner 批准）：前端线本地允许 `npm install` 与 `npm run dev`
+（可用 Orca 内置浏览器截图）；lint/typecheck/test/build 仍在 CI 执行。
+详见 `src/manger/UI.md`。
+
 ## 依赖图（P0）
 
 ```text
