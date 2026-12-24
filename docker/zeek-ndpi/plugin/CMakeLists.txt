@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20 FATAL_ERROR)
 
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL
+    "Write compile_commands.json for static analysis" FORCE)
+
 find_program(ZEEK_CONFIG zeek-config REQUIRED)
 execute_process(
     COMMAND ${ZEEK_CONFIG} --cmake_dir
@@ -11,6 +14,8 @@ list(PREPEND CMAKE_MODULE_PATH "${zeek_cmake_dir}")
 project(ndpi-zeek-plugin LANGUAGES CXX)
 
 include(ZeekPlugin)
+
+option(NDPI_ZEEK_SANITIZE "Build the Zeek nDPI plugin with ASan+UBSan" OFF)
 
 set(NDPI_ROOT "/opt/ndpi" CACHE PATH "nDPI install prefix")
 find_path(NDPI_INCLUDE_DIR ndpi_api.h
@@ -28,3 +33,13 @@ zeek_add_plugin(
     SOURCES
         src/Plugin.cc
         src/NdpiTap.cc)
+
+if(NDPI_ZEEK_SANITIZE)
+    target_compile_options(NDPI_Zeek PRIVATE
+        -fsanitize=address,undefined
+        -fno-sanitize-recover=all
+        -fno-omit-frame-pointer
+        -g
+        -O1)
+    target_link_options(NDPI_Zeek PRIVATE -fsanitize=address,undefined)
+endif()

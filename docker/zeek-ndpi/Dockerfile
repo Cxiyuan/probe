@@ -69,6 +69,46 @@ RUN zeek-config --version \
         -DNDPI_ROOT=/opt/ndpi \
     && cmake --build build --parallel "$(nproc)" --target NDPI_Zeek
 
+FROM plugin-build AS plugin-tidy
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends clang-tidy \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN cmake -S . -B build-tidy \
+        -DCMAKE_BUILD_TYPE=Debug \
+        -DNDPI_ROOT=/opt/ndpi \
+        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+    && cmake --build build-tidy --parallel "$(nproc)" --target NDPI_Zeek \
+    && clang-tidy --version \
+    && clang-tidy -p build-tidy --warnings-as-errors='*' \
+        src/Plugin.cc src/NdpiTap.cc
+
+FROM plugin-build AS plugin-sanitize-build
+
+RUN cmake -S . -B build-sanitize \
+        -DCMAKE_BUILD_TYPE=Debug \
+        -DNDPI_ROOT=/opt/ndpi \
+        -DNDPI_ZEEK_SANITIZE=ON \
+    && cmake --build build-sanitize --parallel "$(nproc)" --target NDPI_Zeek
+
+FROM plugin-sanitize-build AS plugin-sanitizer
+
+COPY scripts/ /opt/zeek-ndpi/scripts/
+COPY tests/ /opt/zeek-ndpi/tests/
+
+RUN chmod 0755 /opt/zeek-ndpi/tests/run_m1_pcap.sh \
+        /opt/zeek-ndpi/tests/run_plugin_sanitizer.sh \
+    && mkdir -p /var/log/zeek
+
+ENV ZEEK_PLUGIN_PATH=/src/plugin/build-sanitize
+ENV ZEEK_PLUGIN_ACTIVATE=NDPI::Zeek
+ENV LD_LIBRARY_PATH=/opt/ndpi/lib
+
+WORKDIR /var/log/zeek
+
+ENTRYPOINT ["/opt/zeek-ndpi/tests/run_plugin_sanitizer.sh"]
+
 FROM ${ZEEK_IMAGE} AS runtime
 
 RUN apt-get update \
