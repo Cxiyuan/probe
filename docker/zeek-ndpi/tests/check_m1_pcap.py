@@ -19,7 +19,7 @@ CASES = {
     41001: {"master": "TLS", "app": "Google"},
     41002: {"master": "TLS", "app": "Cloudflare"},
     41003: {"master": "Unknown", "app": "TLS"},
-    41004: {"master": "NetBIOS", "app": "SMBv23"},
+    41004: {"master": "NetBIOS", "app": "SMBv1"},
     41005: {"master": "Unknown", "app": "DTLS"},
     41006: {"app": "QUIC"},
     41007: {

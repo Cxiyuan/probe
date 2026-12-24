@@ -422,11 +422,11 @@ def quic_initial():
     return prefix + length + b"\x00" * remaining
 
 
-def smb2_negotiate():
+def smb1_message(command):
     body = bytearray(64)
-    body[0:4] = b"\xfeSMB"
+    body[0:4] = b"\xffSMB"
     struct.pack_into("<H", body, 4, 64)
-    struct.pack_into("<H", body, 12, 1)
+    body[4] = command
     return len(body).to_bytes(3, "big") + bytes(body)
 
 
@@ -513,8 +513,9 @@ def write_edge_cases(writer):
     empty_sni.close()
 
     smb = TcpFlow(writer, 41004, 445)
-    smb.client_data(smb2_negotiate())
-    smb.server_data(smb2_negotiate())
+    smb.client_data(smb1_message(0x72))
+    smb.client_data(smb1_message(0x73))
+    smb.server_data(smb1_message(0x73))
     smb.close()
 
     writer.write(
