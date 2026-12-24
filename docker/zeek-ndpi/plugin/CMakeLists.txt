@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20 FATAL_ERROR)
 
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL
+    "Write compile_commands.json for static analysis" FORCE)
+
 find_program(ZEEK_CONFIG zeek-config REQUIRED)
 execute_process(
     COMMAND ${ZEEK_CONFIG} --cmake_dir

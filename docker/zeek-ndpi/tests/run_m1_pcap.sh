@@ -17,13 +17,23 @@ run_zeek() {
 
 mkdir "${out}/empty"
 cd "${out}/empty"
-run_zeek -C -r ../empty.pcap /opt/zeek-ndpi/scripts/main.zeek >zeek.log 2>&1
+run_zeek -C -r ../empty.pcap /opt/zeek-ndpi/scripts/main.zeek \
+    >zeek.log 2>&1 || {
+    status=$?
+    cat zeek.log
+    exit "${status}"
+}
 cat zeek.log
 grep -Fq 'NDPI::Zeek plugin loaded' zeek.log
 
 mkdir "${out}/m1"
 cd "${out}/m1"
-run_zeek -C -r ../m1.pcap /opt/zeek-ndpi/scripts/main.zeek >zeek.log 2>&1
+run_zeek -C -r ../m1.pcap /opt/zeek-ndpi/scripts/main.zeek \
+    >zeek.log 2>&1 || {
+    status=$?
+    cat zeek.log
+    exit "${status}"
+}
 cat zeek.log
 test -s conn.log
 grep -Fq 'NDPI::Zeek plugin loaded' zeek.log
