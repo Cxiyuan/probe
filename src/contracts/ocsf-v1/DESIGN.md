@@ -45,7 +45,8 @@ v1 使用 OCSF 基类（不启用 optional profile），`class_uid/category_uid/
 - `category_name` 固定：Network Activity 类为 `Network Activity`；Detection Finding 为 `Findings`。`class_name` 按上表。
 - `metadata.version` 固定 `"1.10.0"`；`metadata.product.name="probe"`；`metadata.product.vendor_name="probe"`；`metadata.profiles=[]`。
 - `severity_id`：Network/HTTP/DNS 为 0 (Unknown)；Detection Finding 按 Suricata severity 映射 1–5，未知为 0。
-- 具体字段可选性以 OCSF 1.10.0 class schema 为准；但**本契约列出的必填字段是下限**，validator 必须拒绝缺失。
+- `zeek.files` 使用 Network Activity，但 `files.log` 不是单流日志：`tx_hosts`/`rx_hosts` 是多值集合，没有唯一五元组。v1 用首个 `tx_hosts`/`rx_hosts` 作代表性 `src_endpoint`/`dst_endpoint`，`is_src_dst_assignment_known=false`，完整集合放 `probe.file.tx_hosts/rx_hosts`；`connection_info.protocol_num` 对该 event_type 豁免（解析到唯一 `conn_uids` 协议时才填）。不得把代表性端点当成精确流身份。
+- 具体字段可选性以 OCSF 1.10.0 class schema 为准；但**本契约列出的必填字段是下限**，validator 必须拒绝缺失（`zeek.files` 的上述豁免除外，按 event_type 单独校验）。
 
 ## 3. Topic / key / envelope
 
@@ -113,7 +114,7 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
 
 | class | 追加必填 | 说明 |
 | --- | --- | --- |
-| Network Activity | `src_endpoint.ip`、`dst_endpoint.ip`、`connection_info.protocol_num` | 端口未知时可为 null；conn 用 `traffic.bytes/packets` |
+| Network Activity | `src_endpoint.ip`、`dst_endpoint.ip`、`connection_info.protocol_num` | 端口未知时可为 null；conn 用 `traffic.bytes/packets`。`zeek.files` 例外：OCSF 要求 src/dst 至少一个，取代表性主机（`is_src_dst_assignment_known=false`）；`protocol_num` 可空，完整多值主机放 `probe.file.*` |
 | HTTP Activity | `src_endpoint.ip`、`dst_endpoint.ip`、`http_request.http_method`、`http_request.url.url_string` | 响应日志追加 `http_response.code`；body/敏感头放 `probe.http.*` |
 | DNS Activity | `src_endpoint.ip`、`dst_endpoint.ip`、`query.hostname`、`query.type`、`rcode` | 响应 answers 放 `answers` |
 | Detection Finding | `finding_info.uid`、`finding_info.title`、`severity_id` | Suricata sid/rev/signature 放 `probe.suricata.*`；端点可选 |
@@ -166,7 +167,9 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
 | `version` / `cipher` | `probe.tls.version` / `probe.tls.cipher` |
 | `subject` / `issuer` | `probe.tls.certificate.subject` / `issuer` |
 | `validation_status` | `probe.tls.validation_status` |
-| `id.orig_h` / `id.resp_h` | `src_endpoint.ip` / `dst_endpoint.ip` |
+| `id.orig_h` / `id.orig_p` | `src_endpoint.ip` / `src_endpoint.port` |
+| `id.resp_h` / `id.resp_p` | `dst_endpoint.ip` / `dst_endpoint.port` |
+| （无 `proto` 字段） | `connection_info.protocol_num=6`（TLS 固定 TCP） |
 
 **Zeek `files.log` → Network Activity + `probe.file.*`**
 
@@ -175,7 +178,11 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
 | `fuid` / `filename` | `probe.file.fuid` / `probe.file.name` |
 | `mime_type` / `total_bytes` | `probe.file.mime_type` / `probe.file.size` |
 | `md5` / `sha1` / `sha256` | `probe.file.hashes.md5` / `sha1` / `sha256` |
-| `tx_hosts` / `rx_hosts` | `probe.file.tx_hosts` / `rx_hosts` |
+| `tx_hosts` / `rx_hosts` | `probe.file.tx_hosts` / `rx_hosts`（完整数组） |
+| `conn_uids` | `probe.file.conn_uids`；若能解析到唯一连接，补 `src_endpoint`/`dst_endpoint`/`connection_info.protocol_num` |
+| `tx_hosts[0]` / `rx_hosts[0]` | `src_endpoint.ip` / `dst_endpoint.ip`（代表性兜底，`is_src_dst_assignment_known=false`） |
+
+- `files.log` 没有单一路径五元组，`tx_hosts`/`rx_hosts` 是多值；上述端点是 OCSF `network` 基类“至少一个端点”的兜底，不代表精确流。完整主机集合必须保留在 `probe.file.tx_hosts/rx_hosts`，不得只留代表值。
 
 **Suricata EVE alert → Detection Finding**
 
@@ -276,7 +283,8 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
     "category_name": "Network Activity", "type_uid": 400100,
     "activity_id": 0, "severity_id": 0, "time": 1798202096789,
     "metadata": {"version": "1.10.0", "product": {"name": "probe", "vendor_name": "probe"}, "profiles": []},
-    "src_endpoint": {"ip": "10.0.0.1"}, "dst_endpoint": {"ip": "10.0.0.2", "port": 443},
+    "src_endpoint": {"ip": "10.0.0.1", "port": 51515}, "dst_endpoint": {"ip": "10.0.0.2", "port": 443},
+    "connection_info": {"protocol_num": 6},
     "probe": {"tls": {"sni": "example.test", "version": "TLSv1.3", "cipher": "TLS_AES_128_GCM_SHA256"}}
   },
   "raw": null
@@ -294,7 +302,9 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
     "category_name": "Network Activity", "type_uid": 400100,
     "activity_id": 0, "severity_id": 0, "time": 1798202096789,
     "metadata": {"version": "1.10.0", "product": {"name": "probe", "vendor_name": "probe"}, "profiles": []},
-    "probe": {"file": {"fuid": "F1", "name": "a.bin", "mime_type": "application/octet-stream", "size": 42, "hashes": {"sha256": "..."}}}
+    "src_endpoint": {"ip": "10.0.0.1"}, "dst_endpoint": {"ip": "10.0.0.2"},
+    "is_src_dst_assignment_known": false,
+    "probe": {"file": {"fuid": "F1", "name": "a.bin", "mime_type": "application/octet-stream", "size": 42, "hashes": {"sha256": "..."}, "tx_hosts": ["10.0.0.1", "10.0.0.3"], "rx_hosts": ["10.0.0.2"], "conn_uids": ["C5"]}}
   },
   "raw": null
 }
