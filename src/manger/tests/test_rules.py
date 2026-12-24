@@ -1,0 +1,182 @@
+"""规则：透传语义、导入导出、上游校验透传、无效输入不触达 probe。"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from tests.conftest import API, CSRF_HEADER, FakeProbe
+
+GOOD_RULE: dict[str, Any] = {
+    "src_ip": "any",
+    "dst_ip": "10.0.0.1/32",
+    "dst_port": 443,
+    "proto": "tcp",
+}
+
+
+def _create(client: TestClient, csrf: str, body: dict[str, Any]) -> dict[str, Any]:
+    response = client.post(f"{API}/rules", json=body, headers={CSRF_HEADER: csrf})
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    assert isinstance(payload["rule"], dict)
+    return dict(payload["rule"])
+
+
+def test_create_rule(client: TestClient, csrf: str, fake_probe: FakeProbe) -> None:
+    rule = _create(client, csrf, GOOD_RULE)
+    assert rule["id"] == 1
+    assert rule["dst_port"] == 443
+    assert len(fake_probe.calls("POST", "/api/v1/filters")) == 1
+
+
+def test_list_drops_unknown_params(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    client.get(f"{API}/rules", params={"src_ip": "any", "evil": "1", "id": "1"})
+    call = fake_probe.calls("GET", "/api/v1/filters")[-1]
+    assert dict(call.url.params) == {"src_ip": "any", "id": "1"}
+
+
+def test_rule_crud(client: TestClient, csrf: str, fake_probe: FakeProbe) -> None:
+    created = _create(client, csrf, GOOD_RULE)
+    rule_id = created["id"]
+
+    listed = client.get(f"{API}/rules")
+    assert listed.status_code == 200
+    assert listed.json()["count"] == 1
+
+    single = client.get(f"{API}/rules/{rule_id}")
+    assert single.status_code == 200
+    assert single.json()["rule"]["id"] == rule_id
+
+    updated = client.put(
+        f"{API}/rules/{rule_id}",
+        json={**GOOD_RULE, "dst_port": 8443},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["rule"]["dst_port"] == 8443
+
+    deleted = client.delete(f"{API}/rules/{rule_id}", headers={CSRF_HEADER: csrf})
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] == 1
+
+    missing = client.get(f"{API}/rules/{rule_id}")
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "not_found"
+    assert fake_probe.calls("DELETE", f"/api/v1/filters/{rule_id}")
+
+
+def test_upstream_validation_passthrough(client: TestClient, csrf: str) -> None:
+    response = client.post(
+        f"{API}/rules",
+        json={**GOOD_RULE, "proto": "icmp"},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 400
+    payload = response.json()
+    assert payload["error"]["code"] == "invalid_argument"
+    assert "proto" in payload["error"]["message"]
+
+
+def test_write_requires_csrf(client: TestClient, csrf: str, fake_probe: FakeProbe) -> None:
+    fake_probe.clear()
+    response = client.post(f"{API}/rules", json=GOOD_RULE)
+    assert response.status_code == 403
+    assert fake_probe.calls("POST", "/api/v1/filters") == []
+
+
+def test_batch_delete_validation(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    fake_probe.clear()
+    for ids in ([], ["one"], [1, True], [1.5]):
+        response = client.post(
+            f"{API}/rules/delete", json={"ids": ids}, headers={CSRF_HEADER: csrf}
+        )
+        assert response.status_code == 400, ids
+        assert response.json()["error"]["code"] == "invalid_argument", ids
+    assert fake_probe.calls("POST", "/api/v1/filters/delete") == []
+
+
+def test_batch_delete_ok(client: TestClient, csrf: str) -> None:
+    first = _create(client, csrf, GOOD_RULE)
+    second = _create(client, csrf, {**GOOD_RULE, "dst_port": 53, "proto": "udp"})
+    response = client.post(
+        f"{API}/rules/delete",
+        json={"ids": [first["id"], second["id"]]},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 200
+    assert response.json()["deleted"] == 2
+
+
+def test_export(client: TestClient, csrf: str) -> None:
+    _create(client, csrf, GOOD_RULE)
+    response = client.get(f"{API}/rules/export")
+    assert response.status_code == 200
+    assert "attachment" in response.headers["content-disposition"]
+    document = json.loads(response.text)
+    assert document["schema"] == "probe.rules/v1"
+    assert document["count"] == 1
+    assert document["rules"][0]["dst_port"] == 443
+
+
+def test_import_dry_run(client: TestClient, csrf: str, fake_probe: FakeProbe) -> None:
+    fake_probe.clear()
+    response = client.post(
+        f"{API}/rules/import",
+        json={"rules": [GOOD_RULE], "dry_run": True},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["dry_run"] is True
+    assert payload["count"] == 1
+    assert payload["results"] == [{"index": 0, "ok": True}]
+    assert fake_probe.calls("POST", "/api/v1/filters") == []
+
+
+def test_import_shape_error(client: TestClient, csrf: str, fake_probe: FakeProbe) -> None:
+    fake_probe.clear()
+    bad = {**GOOD_RULE, "evil": True}
+    response = client.post(
+        f"{API}/rules/import",
+        json={"rules": [GOOD_RULE, bad]},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 400
+    payload = response.json()
+    assert payload["error"]["code"] == "invalid_import"
+    assert payload["error"]["detail"]["index"] == 1
+    assert payload["error"]["detail"]["unknown"] == ["evil"]
+    assert fake_probe.calls("POST", "/api/v1/filters") == []
+
+
+def test_import_empty(client: TestClient, csrf: str) -> None:
+    response = client.post(
+        f"{API}/rules/import", json={"rules": []}, headers={CSRF_HEADER: csrf}
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_import"
+
+
+def test_import_partial_failure(client: TestClient, csrf: str) -> None:
+    response = client.post(
+        f"{API}/rules/import",
+        json={
+            "rules": [GOOD_RULE, {**GOOD_RULE, "proto": "icmp"}],
+            "dry_run": False,
+        },
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["created"] == 1
+    assert payload["failed"] == 1
+    assert payload["results"][0]["ok"] is True
+    assert payload["results"][1]["ok"] is False
+    assert payload["results"][1]["error"]["code"] == "invalid_argument"

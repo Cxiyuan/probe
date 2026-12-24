@@ -1,0 +1,36 @@
+[Unit]
+Description=probe-ui local management backend (BFF for probe)
+Documentation=file:/opt/probe-ui/FEATURES.md
+After=network.target probe.service
+Wants=probe.service
+
+[Service]
+Type=simple
+User=probe-ui
+Group=probe-ui
+# 只加 systemd-journal 组用于读日志；不要加 sudo/docker 组。
+SupplementaryGroups=systemd-journal
+WorkingDirectory=/opt/probe-ui
+EnvironmentFile=/etc/probe-ui/env
+ExecStart=/opt/probe-ui/venv/bin/manger
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+# 加固：不持 root、不写系统目录、只允许必要地址族。
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ReadWritePaths=/var/lib/probe-ui
+
+[Install]
+WantedBy=multi-user.target

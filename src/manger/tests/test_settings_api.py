@@ -1,0 +1,148 @@
+"""设置页：只读参数、能力矩阵、管理口令修改与会话轮换。"""
+
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from tests.conftest import ADMIN_PASSWORD, API, CSRF_HEADER
+
+NEW_PASSWORD = "brand-new-passphrase"
+
+BLOCKED_CAPABILITIES = (
+    "edit_config",
+    "apply_config",
+    "restart_probe",
+    "engine_check",
+    "pcap_diagnostics",
+)
+
+
+def test_settings_shape(client: TestClient, csrf: str) -> None:
+    response = client.get(f"{API}/settings")
+    assert response.status_code == 200
+    payload = response.json()
+    assert set(payload) == {
+        "generated_at_ms",
+        "bff",
+        "probe",
+        "security",
+        "sampler",
+        "logs",
+        "capabilities",
+    }
+    assert payload["bff"]["phase"] == "P0"
+    assert payload["bff"]["host"] == "127.0.0.1"
+    assert payload["probe"]["base_url"] == "http://127.0.0.1:8787"
+    assert payload["probe"]["api_scope"] == "loopback-only"
+    assert payload["security"]["password_initialized"] is True
+    assert payload["security"]["active_sessions"] == 1
+    assert payload["security"]["min_password_len"] == 8
+    assert payload["sampler"]["enabled"] is False
+    assert payload["logs"]["limit_max"] == 500
+
+
+def test_settings_capability_matrix(client: TestClient, csrf: str) -> None:
+    capabilities = client.get(f"{API}/settings").json()["capabilities"]
+    by_id = {item["id"]: item for item in capabilities}
+    assert by_id["change_password"]["available"] is True
+    assert by_id["change_password"]["path"] == "/api/ui/v1/settings/password"
+    for blocked in BLOCKED_CAPABILITIES:
+        assert by_id[blocked]["available"] is False
+        assert by_id[blocked]["path"] is None
+        assert by_id[blocked]["requires"]
+
+
+def test_settings_has_no_secrets(client: TestClient, csrf: str) -> None:
+    text = client.get(f"{API}/settings").text
+    assert ADMIN_PASSWORD not in text
+    assert "scrypt$" not in text
+    assert "password_hash" not in text
+
+
+def test_change_password_requires_csrf(client: TestClient, csrf: str) -> None:
+    response = client.post(
+        f"{API}/settings/password",
+        json={"current_password": ADMIN_PASSWORD, "new_password": NEW_PASSWORD},
+    )
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "csrf_invalid"
+
+
+def test_change_password_wrong_current(client: TestClient, csrf: str) -> None:
+    response = client.post(
+        f"{API}/settings/password",
+        json={"current_password": "not-my-password", "new_password": NEW_PASSWORD},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_password"
+    assert client.post(f"{API}/auth/login", json={"password": ADMIN_PASSWORD}).status_code == 200
+
+
+def test_change_password_is_throttled(client: TestClient, csrf: str) -> None:
+    for _ in range(5):
+        response = client.post(
+            f"{API}/settings/password",
+            json={"current_password": "not-my-password", "new_password": NEW_PASSWORD},
+            headers={CSRF_HEADER: csrf},
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_password"
+    blocked = client.post(
+        f"{API}/settings/password",
+        json={"current_password": ADMIN_PASSWORD, "new_password": NEW_PASSWORD},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert blocked.status_code == 429
+    assert blocked.json()["error"]["code"] == "too_many_attempts"
+    assert blocked.headers["retry-after"].isdigit()
+    # 被限速时不能把口令改掉。
+    assert client.post(f"{API}/auth/login", json={"password": NEW_PASSWORD}).status_code == 401
+
+
+def test_change_password_weak(client: TestClient, csrf: str) -> None:
+    response = client.post(
+        f"{API}/settings/password",
+        json={"current_password": ADMIN_PASSWORD, "new_password": "short"},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "weak_password"
+
+
+def test_change_password_same_as_current(client: TestClient, csrf: str) -> None:
+    response = client.post(
+        f"{API}/settings/password",
+        json={"current_password": ADMIN_PASSWORD, "new_password": ADMIN_PASSWORD},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_argument"
+
+
+def test_change_password_rotates_sessions(client: TestClient, csrf: str) -> None:
+    old_csrf = csrf
+    response = client.post(
+        f"{API}/settings/password",
+        json={"current_password": ADMIN_PASSWORD, "new_password": NEW_PASSWORD},
+        headers={CSRF_HEADER: old_csrf},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["authenticated"] is True
+    assert payload["sessions_revoked"] == 1
+    new_csrf = payload["csrf_token"]
+    assert new_csrf != old_csrf
+
+    stale = client.post(
+        f"{API}/rules/delete", json={"ids": [1]}, headers={CSRF_HEADER: old_csrf}
+    )
+    assert stale.status_code == 403
+
+    fresh = client.post(
+        f"{API}/rules/delete", json={"ids": [1]}, headers={CSRF_HEADER: new_csrf}
+    )
+    assert fresh.status_code == 200
+
+    assert client.post(f"{API}/auth/login", json={"password": NEW_PASSWORD}).status_code == 200
+    assert client.post(f"{API}/auth/login", json={"password": ADMIN_PASSWORD}).status_code == 401

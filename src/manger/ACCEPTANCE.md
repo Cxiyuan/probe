@@ -1,0 +1,129 @@
+# probe-ui 验收功能标准
+
+每条标准都必须是**可机检**的：标注自动化手段（pytest 用例名或 CI 步骤）。
+人工验收项单独标注"人工"。
+
+约定：
+
+- 错误封套统一为 `{"error": {"code": "...", "message": "..."}}`。
+- 契约前缀 `/api/ui/v1`。
+- 所有响应 `Content-Type: application/json`，导出接口除外。
+- 探针不可达不算 5xx：UI 必须拿到 200 + `available=false`，以便渲染离线态。
+
+## 当前实测（随 CI 更新）
+
+- `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
+- 146 个测试通过，总覆盖率 89.77%（门禁 65%）。
+- 证据：run 51606170874（2026-12-24，含 T.2 P0 加固）与 run 51605069854（鉴权边界批次）。
+
+## A. 配置与进程
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-01 | `python -m manger --check` 在合法配置下退出码 0，并输出含 `host/port/probe_url/db_path/phase/version` 的 JSON | CI step `Config smoke` |
+| AC-02 | 非法配置退出码 2 且 stderr 含 `error:`：`MANGER_HOST=0.0.0.0`、`probe_url` 指向非回环地址、`MANGER_PORT=0`、`MANGER_SESSION_TTL_S=10` | `tests/test_settings.py::test_validate_rejects_*`、CI step |
+| AC-03 | `--check` 不创建数据库、不需要写权限 | `tests/test_settings.py::test_check_mode_does_not_touch_db`、CI step（只读目录） |
+| AC-04 | 非回环 `Host` 头请求被拒：`400 host_not_allowed`；回环通过 | `tests/test_app.py::test_host_guard_*` |
+
+## B. 身份与会话
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-05 | 未设置口令且未提供 `MANGER_ADMIN_PASSWORD` 时，启动生成一次性 bootstrap token 并写 stderr；`--check` 不生成 | `tests/test_auth.py::test_bootstrap_flow` |
+| AC-06 | 口令长度 < `min_password_len` → `400 weak_password`，且不写入哈希 | `tests/test_auth.py::test_bootstrap_rejects_short_password` |
+| AC-07 | 口令已设置后再次 bootstrap → `409 already_initialized`；错误 token → `401 bootstrap_invalid` | `tests/test_auth.py::test_bootstrap_twice_is_conflict` |
+| AC-08 | 数据库中只出现 `scrypt$16384$8$1$...` 形式哈希，不含明文口令（测试断言 DB 文本） | `tests/test_auth.py::test_password_hash_not_plaintext` |
+| AC-09 | 正确口令登录 → 200，`Set-Cookie` 含 `HttpOnly`、`SameSite=strict`，响应含 `csrf_token` | `tests/test_auth.py::test_login_success` |
+| AC-10 | 错误口令 → `401 unauthenticated`；连续 5 次失败后第 6 次 `429 too_many_attempts` | `tests/test_auth.py::test_login_throttle` |
+| AC-11 | `GET /auth/session` 未登录返回 200 + `authenticated=false`（不是 401） | `tests/test_auth.py::test_session_anonymous` |
+| AC-12 | 会话过期后 `GET /auth/session` 返回 `authenticated=false`，且该会话行被清理 | `tests/test_auth.py::test_session_expires` |
+| AC-13 | 已认证的写请求缺失/错误 `X-CSRF-Token` → `403 csrf_invalid`；GET 不校验 | `tests/test_auth.py::test_csrf_required_for_writes` |
+| AC-14 | `POST /auth/logout` 后旧 Cookie 失效（同一会话再访问写端点 → 401） | `tests/test_auth.py::test_logout_revokes_session` |
+
+## C. 探针状态与聚合
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-15 | `GET /overview` 在探针可达时 200，含 `probe.available=true`、`probe.health.version`、`probe.health.contract`、`probe.engines.engines[0].state`、`probe.stats.captured.packets`、`bff.version` | `tests/test_overview.py::test_overview_healthy` |
+| AC-16 | 探针不可达时 `GET /overview` 仍 200，`probe.available=false`、`probe.error.code=probe_unreachable` | `tests/test_overview.py::test_overview_probe_down` |
+| AC-17 | `GET /stats`、`GET /engines` 报文与 probe 原始报文逐键一致（不做字段改名） | `tests/test_overview.py::test_stats_passthrough_shape` |
+| AC-18 | `GET /stats/history?window=15m` 的 `samples` 按 `ts_ms` 递增、数量 ≤ `window/interval`、含 `captured_packets` 等计数字段 | `tests/test_overview.py::test_history_window` |
+| AC-19 | `window` 非法（`abc`、`0m`、`-5m`、`1d`）→ `400 invalid_window`；超过保留期夹到 `retention_s` 并返回实际 `window_s` | `tests/test_overview.py::test_history_invalid_window` |
+| AC-20 | 采样协程在探针报错时不退出，下一次采样继续 | `tests/test_sampler.py::test_sampler_survives_probe_errors` |
+
+## D. 规则
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-21 | `POST /rules` → 201，响应体与 probe 返回一致，`id` 由 probe 分配 | `tests/test_rules.py::test_create_rule` |
+| AC-22 | `GET /rules?src_ip=...` 只把白名单参数 `id/src_ip/dst_ip/dst_port/proto` 转给 probe，其它参数被丢弃 | `tests/test_rules.py::test_list_drops_unknown_params` |
+| AC-23 | `GET/PUT/DELETE /rules/{id}` 语义与 probe 一致；不存在 id → `404 not_found` | `tests/test_rules.py::test_rule_crud` |
+| AC-24 | 上游校验失败（probe 返回 `400 invalid_argument`）**原样透传**状态码与 code，不变成 502 | `tests/test_rules.py::test_upstream_validation_passthrough` |
+| AC-25 | `POST /rules/delete` 的 `ids` 为空或含非整数 → `400 invalid_argument`，且不调用 probe | `tests/test_rules.py::test_batch_delete_validation` |
+| AC-26 | `GET /rules/export` → 200 + `Content-Disposition: attachment`，body 含 `schema=probe.rules/v1` 与全量 `rules` | `tests/test_rules.py::test_export` |
+| AC-27 | `POST /rules/import` 的 `dry_run=true` 不调用 probe 写接口，返回每条校验结论 | `tests/test_rules.py::test_import_dry_run` |
+| AC-28 | 导入项含未知字段或缺字段 → `400 invalid_import`，响应 `detail.index` 指明第几条 | `tests/test_rules.py::test_import_shape_error` |
+| AC-29 | 正式导入返回 `created` / `failed` 计数与逐条结果，部分失败不影响已创建条目 | `tests/test_rules.py::test_import_partial_failure` |
+
+## E. 日志与系统
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-30 | `GET /logs?limit=10` 返回 ≤ 10 条，字段 `ts/level/unit/message` 齐全 | `tests/test_logs.py::test_logs_limit` |
+| AC-31 | `level=warning` 只返回严重度 ≥ warning（`emerg..warning`），不返回 notice/info/debug | `tests/test_logs.py::test_logs_level_filter` |
+| AC-32 | journalctl 不可用 → `503 logs_unavailable`，不是 500 | `tests/test_logs.py::test_logs_unavailable` |
+| AC-33 | `limit` 越界（`0`、`> log_limit_max`）→ `400 invalid_limit`；`limit` 非整数 → `400 invalid_argument`（统一封套）；`since` 非法格式 → `400 invalid_since`；`level` 未知 → `400 invalid_argument` | `tests/test_logs.py::test_logs_bad_params` |
+| AC-34 | `systemctl`/`journalctl`/`/proc` 缺失时 `GET /system` 仍 200，`degraded=true` 且对应字段为 `null` | `tests/test_system.py::test_system_degrades` |
+| AC-35 | `GET /system` 含 `bff.version`、`bff.phase`、`bff.uptime_s`、`probe_process.pid`（有进程时） | `tests/test_system.py::test_system_shape` |
+
+## F. 契约与门禁
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-36 | `GET /api/ui/v1/openapi.json` 200，且 P0 端点集合完整（21 个操作，固定列表比对） | `tests/test_contract.py::test_openapi_has_p0_endpoints` |
+| AC-37 | 未知路由 404 与请求体校验失败 422 均使用统一错误封套 `{"error":{"code",...}}` | `tests/test_app.py::test_error_envelope_*` |
+| AC-38 | 免鉴权端点仅 `GET /healthz` 与 `/auth/*`、`/openapi.json`；其余未登录一律 401 | `tests/test_app.py::test_endpoints_require_session` |
+| AC-39 | 生产代码（`src/manger/manger/*.py`）中不存在 `shell=True`、`os.setuid/setgid/seteuid/setegid`、`/etc/sudoers`；systemd 单元非 root 且以 `User=probe-ui` 运行 | CI step `Privilege guard` |
+| AC-40 | `ruff check` 0 问题；`mypy` 0 错误；`pytest` 全绿；`--cov-fail-under=65` | CI steps `Ruff`、`Mypy`、`Pytest` |
+| AC-41 | `src/manger` 下只允许 `.py/.md/.toml/.txt/.service/.example` 被跟踪（禁止 `__pycache__`、`.venv`、构建产物） | CI step `Repo hygiene (manger)` |
+| AC-42 | mypy 与 ruff 仅看 `src/manger`；C++ CI（`build-test` 等）不受影响 | CI：`ci` 与 `manger` 两个 workflow 独立 |
+
+## H. 设置（第五个闭环）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-48 | `GET /settings` 200，含 `bff/probe/security/sampler/logs/capabilities` 六段；`security.password_initialized=true`、`active_sessions` 与会话表一致 | `tests/test_settings_api.py::test_settings_shape` |
+| AC-49 | `capabilities` 中 `change_password.available=true` 且给出 `path`；`edit_config/apply_config/restart_probe/engine_check/pcap_diagnostics` 为 `false` 且 `requires` 非空（P1/P2 依赖显式暴露给 UI） | `tests/test_settings_api.py::test_settings_capability_matrix` |
+| AC-50 | 设置响应不含明文口令、`scrypt$` 哈希或 `password_hash` 字段 | `tests/test_settings_api.py::test_settings_has_no_secrets` |
+| AC-51 | `POST /settings/password`：缺 CSRF → `403 csrf_invalid`；当前口令错 → `400 invalid_password`；新口令过短 → `400 weak_password`；新旧相同 → `400 invalid_argument`（失败均不改动口令） | `tests/test_settings_api.py::test_change_password_*` |
+| AC-52 | 改口令成功 → 200 + 新 `csrf_token` + `sessions_revoked`；旧 CSRF 立即失效（403），新会话可用；新口令可登录、旧口令 401 | `tests/test_settings_api.py::test_change_password_rotates_sessions` |
+
+## G. 人工验收（部署侧，不在 CI）
+
+| 编号 | 验收标准 |
+| --- | --- |
+| AC-43 | `systemctl status probe-ui` 显示 `User=probe-ui`、`Restart=on-failure`、bind 于 `127.0.0.1:<port>`（`ss -ltnp`） |
+| AC-44 | BFF 进程 `ps -o user=` 不是 root；`id probe-ui` 无 `sudo`/`docker` 组成员 |
+| AC-45 | 从另一台机器直接访问该端口失败；经 SSH 端口转发可正常登录 |
+| AC-46 | 静态 UI（P0 由前端提供）能完成五个闭环：登录 → 概览 → 规则 → 日志 → 设置（改口令） |
+| AC-47 | 停掉 probe 进程后 UI 显示离线态且不报 500；恢复后自动回到在线 |
+
+
+## I. P0 加固（T.2）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-53 | `GET /logs?q=START` 只返回 message 或 unit 含该子串（大小写不敏感）的条目；`q` 为空/全空白/超 128 字符 → `400 invalid_argument` | `tests/test_logs.py::test_logs_query_filter`、`test_logs_bad_query` |
+| AC-54 | `GET /overview?since_ms=<上次 generated_at_ms>` 且期间无新采样 → 200 + `cached=true`，且**不再调用 probe**（测试断言 FakeProbe 请求数不变） | `tests/test_overview.py::test_overview_serves_cache_when_nothing_new` |
+| AC-55 | `since_ms` 为负 → `400 invalid_since`；非整数 → `400 invalid_argument` | `tests/test_overview.py::test_overview_bad_since_ms` |
+| AC-56 | 采样同时落 `stats_samples`；新实例（模拟重启）没有内存样本也能从库里查出同样的样本 | `tests/test_sampler.py::test_history_reads_persisted_samples` |
+| AC-57 | `GET /stats/history` 超过保留期时夹到 `retention_s`（默认 86400），响应含 `source`=`sqlite`；库不可用时回退 `memory` 并计数 | `tests/test_overview.py::test_history_clamps_to_retention`、`tests/test_sampler.py::test_history_falls_back_to_memory_on_store_error` |
+| AC-58 | 登录失败 5 次后重启 BFF，同 IP 首次登录即 `429`；登录成功会清掉内存桶与库记录 | `tests/test_auth.py::test_login_throttle_survives_restart`、`test_successful_login_clears_persisted_failures` |
+| AC-59 | 写请求 body 非 `application/json` → `415 unsupported_media_type`；`Origin` 不在回环白名单 → `403 origin_not_allowed` | `tests/test_app.py::test_write_requires_json_content_type`、`test_cross_origin_write_rejected` |
+| AC-60 | 未预期异常返回 `500` + `internal_error` 封套（不泄漏异常文本），且不是 PlainText | `tests/test_app.py::test_error_envelope_internal` |
+| AC-61 | 后台维护一次清掉：过期会话、超 `sample_persist_retention_s` 的采样、超滑窗的登录失败记录 | `tests/test_store.py::test_run_maintenance_purges_expired_rows` |
+| AC-62 | 限速桶数上限 1024（超限淘汰最旧），过期桶可被 `sweep()` 回收；scrypt 参数超上限的库行一律校验失败 | `tests/test_security.py::test_throttle_caps_bucket_count`、`test_throttle_sweep_expires_buckets`、`test_verify_rejects_expensive_params` |
+| AC-63 | 库文件权限 0600；自建目录 0700，已存在的公共目录不改权限 | `tests/test_store.py::test_store_file_permissions`、`test_store_keeps_preexisting_parent_permissions` |
+| AC-64 | probe 客户端：未登记方法/路径（含 `..`/`//`/`?`）直接 `ValueError`；超时→504、连接失败→502、非 JSON→`raw`、超大 body 标 `truncated`；并发不超上限 | `tests/test_probe_client.py` |
+| AC-65 | `GET /logs` 的 `limit` 是过滤前抓取上限（文档口径），因此带 `q` 时返回条数可小于 `limit` | 约定项（接口文档 + FEATURES F-1B） |
+

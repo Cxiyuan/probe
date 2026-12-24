@@ -1,0 +1,113 @@
+name: manger
+
+# 只覆盖本机管理后台（src/manger）。C++ 数据面的 ci.yml 不受影响，
+# 两个 workflow 相互独立：manger 红不阻塞 probe 构建，反之亦然。
+on:
+  push:
+    paths:
+      - 'src/manger/**'
+      - '.github/workflows/manger.yml'
+  pull_request:
+    paths:
+      - 'src/manger/**'
+      - '.github/workflows/manger.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manger-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  manger-ci:
+    name: manger-ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: src/manger
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Arch guard (linux/amd64)
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+
+      - name: Repo hygiene (manger)
+        working-directory: .
+        run: |
+          set -euo pipefail
+          tracked="$(git ls-files src/manger)"
+          test -n "${tracked}"
+          bad="$(printf '%s\n' "${tracked}" | grep -vE '\.(py|md|toml|txt|service|example)$' || true)"
+          if [ -n "${bad}" ]; then
+            echo "unexpected tracked files under src/manger:" >&2
+            echo "${bad}" >&2
+            exit 1
+          fi
+          if printf '%s\n' "${tracked}" | grep -qE '__pycache__|\.venv/|\.pyc$|^src/manger/(build|dist)/'; then
+            echo "build artifacts must not be tracked" >&2
+            exit 1
+          fi
+
+      - name: Privilege guard
+        working-directory: .
+        run: |
+          set -euo pipefail
+          # 只扫代码级形态，不扫注释里的自然语言（注释会写到 sudo/journal 这些词）。
+          patterns='shell[[:space:]]*=[[:space:]]*True|os\.set(uid|gid|euid|egid)|/etc/sudoers'
+          if grep -RnE --include='*.py' "${patterns}" src/manger/manger; then
+            echo "privileged calls are not allowed in the BFF" >&2
+            exit 1
+          fi
+          if grep -RnE --include='*.service' '^(User|Group)=root' src/manger/deploy; then
+            echo "the BFF unit must not run as root" >&2
+            exit 1
+          fi
+          grep -q '^User=probe-ui$' src/manger/deploy/probe-ui.service
+          echo "privilege guard passed"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: src/manger/requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Ruff
+        run: python -m ruff check .
+
+      - name: Mypy
+        run: python -m mypy
+
+      - name: Compile check
+        run: python -m compileall -q manger tests
+
+      - name: Config smoke (--check must not create the DB)
+        run: |
+          set -euo pipefail
+          state="${RUNNER_TEMP}/manger-state"
+          MANGER_DB_PATH="${state}/manger.db" python -m manger --check \
+            >"${RUNNER_TEMP}/manger-check.json"
+          jq -e '.status == "ok" and .host == "127.0.0.1" and .phase == "P0"' \
+            "${RUNNER_TEMP}/manger-check.json" >/dev/null
+          test ! -e "${state}"
+          if MANGER_HOST=0.0.0.0 python -m manger --check; then
+            echo "non-loopback host must be rejected" >&2
+            exit 1
+          fi
+          echo "config smoke passed"
+
+      - name: Pytest
+        run: |
+          python -m pytest --cov=manger --cov-report=term-missing --cov-fail-under=65
