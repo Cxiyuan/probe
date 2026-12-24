@@ -16,6 +16,10 @@ std::string NameOr(const char* value, const char* fallback) {
     return value;
 }
 
+uint16_t ReadBigEndian16(const unsigned char* data) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(data[0]) << 8) | data[1]);
+}
+
 // Returns the L3 buffer and the number of readable L3 bytes. Zeek's cap_len
 // is the captured length of the whole frame, so it must be used as an upper
 // bound even when the IP header advertises a larger length.
@@ -30,38 +34,60 @@ bool GetL3Buffer(const zeek::Packet& pkt, const unsigned char*& data, unsigned s
     if ( l3 == nullptr )
         return false;
 
-    const uint64_t header_len = pkt.ip_hdr->HdrLen();
-    if ( header_len == 0 )
-        return false;
-
-    uint64_t declared_len = pkt.ip_hdr->TotalLen();
     uint64_t available = 0;
-
-    const uintptr_t frame_begin = reinterpret_cast<uintptr_t>(pkt.data);
-    const uintptr_t l3_addr = reinterpret_cast<uintptr_t>(l3);
-    const uintptr_t frame_end = frame_begin + pkt.cap_len;
 
     if ( pkt.ip_hdr->Reassembled() ) {
         // Zeek reassembled IP fragments into a separate buffer and made
         // cap_len cover it, but pkt.data still points at the last fragment.
-        if ( declared_len == 0 )
-            return false;
-        // Keep the bound valid even if Zeek's reassembly accounting changes:
-        // cap_len is the only capture-level upper bound available here.
-        if ( declared_len > pkt.cap_len )
-            return false;
-        available = declared_len;
+        available = pkt.cap_len;
     }
-    else if ( l3_addr >= frame_begin && l3_addr < frame_end ) {
+    else {
+        const uintptr_t frame_begin = reinterpret_cast<uintptr_t>(pkt.data);
+        const uintptr_t l3_addr = reinterpret_cast<uintptr_t>(l3);
+        const uintptr_t frame_end = frame_begin + pkt.cap_len;
+
+        if ( l3_addr < frame_begin || l3_addr >= frame_end )
+            return false;
+
         available = frame_end - l3_addr;
+    }
+
+    // Do not use IP_Hdr::HdrLen() for IPv4 or TotalLen() for either family:
+    // those accessors dereference the struct ip/ip6_hdr pointer, which lives
+    // at the link-layer payload offset and is not necessarily aligned.
+    uint64_t header_len = 0;
+    uint64_t declared_len = 0;
+    if ( ip4 != nullptr ) {
+        if ( available < 4 )
+            return false;
+
+        header_len = static_cast<uint64_t>(l3[0] & 0x0f) * 4;
+        declared_len = ReadBigEndian16(l3 + 2);
+
         // IPv4 with TSO/GSO may have a zero total-length field. In that case
         // the captured bytes are the only trustworthy length.
-        if ( declared_len == 0 )
+        if ( declared_len == 0 && ! pkt.ip_hdr->Reassembled() )
             declared_len = available;
     }
     else {
-        // The IP header points at a buffer we cannot bound safely.
+        if ( available < 6 )
+            return false;
+
+        // HdrLen() only consults Zeek's parsed IPv6 header chain, not the
+        // unaligned packet buffer, and includes IPv6 extension headers.
+        header_len = pkt.ip_hdr->HdrLen();
+        declared_len = 40 + ReadBigEndian16(l3 + 4);
+    }
+
+    if ( header_len == 0 )
         return false;
+
+    if ( pkt.ip_hdr->Reassembled() ) {
+        // Keep the bound valid even if Zeek's reassembly accounting changes:
+        // cap_len is the only capture-level upper bound available here.
+        if ( declared_len == 0 || declared_len > pkt.cap_len )
+            return false;
+        available = declared_len;
     }
 
     uint64_t usable = declared_len < available ? declared_len : available;
