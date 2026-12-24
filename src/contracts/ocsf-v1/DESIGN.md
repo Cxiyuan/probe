@@ -16,6 +16,8 @@ v1 只冻结稳定核心，不猜完整平台映射：
 
 不在本契约内：平台专用 class/profile、Oracle TNS / Elasticsearch 语义解析（WP10/WP11）、平台消费端 UI、跨层关联。平台层当前 Deferred，v1 只验收到 mock Kafka + 本契约 validator。
 
+**范围提醒：WP10/WP11 仍属 v1 范围**（独立里程碑、不阻塞 A+B 核心切片、不得从 v1 删除）；本文只覆盖核心 provisional 契约，不实现 Oracle/ES 解析器，也不把 v1 读成只有 A+B。
+
 ## 2. 版本与 owner
 
 | 项 | 值 |
@@ -26,7 +28,24 @@ v1 只冻结稳定核心，不猜完整平台映射：
 | 平台 owner | 平台启动后确认；变更走 contract version |
 | 兼容策略 | 见第 7 节；不得静默破坏 v1 字段 |
 
-OCSF 1.10.0 的具体 `class_uid`、profile、字段可选性以官方发布物为准；实现时必须查表/生成，不在本草案里猜 UID。
+### 2.1 本契约 pin 的 class/profile
+
+v1 使用 OCSF 基类（不启用 optional profile），`class_uid/category_uid/type_uid` 按 OCSF 1.10.0 规则固定如下；validator 必须校验这些值，不得由 connector 运行时猜：
+
+| event_type | class_name | class_uid | category_uid | type_uid | activity_id |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `zeek.conn` | Network Activity | 4001 | 4 | 400100 | 0 (Unknown) |
+| `zeek.http` | HTTP Activity | 4002 | 4 | 400200 | 0 (Unknown) |
+| `zeek.dns` | DNS Activity | 4003 | 4 | 400300 | 0 (Unknown) |
+| `zeek.ssl` | Network Activity | 4001 | 4 | 400100 | 0 (Unknown) |
+| `zeek.files` | Network Activity | 4001 | 4 | 400100 | 0 (Unknown) |
+| `suricata.alert` | Detection Finding | 2004 | 2 | 200400 | 0 (Unknown) |
+
+- `activity_id=0` 是 v1 的显式 provisional 选择；未来要区分 Open/Close/Traffic/Request/Response 等，必须升契约版本，不得静默改 `type_uid`。
+- `category_name` 固定：Network Activity 类为 `Network Activity`；Detection Finding 为 `Findings`。`class_name` 按上表。
+- `metadata.version` 固定 `"1.10.0"`；`metadata.product.name="probe"`；`metadata.product.vendor_name="probe"`；`metadata.profiles=[]`。
+- `severity_id`：Network/HTTP/DNS 为 0 (Unknown)；Detection Finding 按 Suricata severity 映射 1–5，未知为 0。
+- 具体字段可选性以 OCSF 1.10.0 class schema 为准；但**本契约列出的必填字段是下限**，validator 必须拒绝缺失。
 
 ## 3. Topic / key / envelope
 
@@ -81,29 +100,230 @@ topic 与 envelope 字段必须一一对应，connector 不靠猜：
 - `observed_at`：RFC3339 UTC，毫秒或微秒精度固定一种。
 - `payload`：OCSF event；映射不完整/失败时可为 null，原始字段放 `raw`。
 - `raw`：原始字段保留对象或 null；不得与 `payload` 重复堆同一字段；体积上限/截断策略在 WP0 定。
-- envelope 与 OCSF `metadata` 的字段归属必须二选一，避免重复；`source`/`event_type`/`event_version`/`event_id`/`observed_at`/`probe_id` 的归属在契约内一次定死。
+- **envelope vs OCSF `metadata`（已冻结）**：envelope 包 OCSF event。`probe_id`/`source`/`event_type`/`event_version`/`event_id`/`observed_at`/`community_id`/`zeek_uid`/`flow_id` 只在 envelope；`payload.metadata` 只放 OCSF 必需的 `version`/`product`/`profiles`，不重复 `probe_id`/`event_id`。`observed_at` 是时间真源，`payload.time` 必须等于它的 epoch 毫秒；`community_id` 不写入 `connection_info`，避免双份。
 - 不把 Kafka topic/partition 放进事件体；由 connector 决定。
+
+### 3.1 必填字段（envelope + payload）
+
+envelope 必填：`probe_id`、`source`、`event_type`、`event_version`、`event_id`、`observed_at`、`payload`；`community_id`/`zeek_uid`/`flow_id`/`raw` 可为 null，但键必须存在（便于消费端稳定解析）。
+
+payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_uid`、`category_name`、`type_uid`、`activity_id`、`severity_id`、`time`、`metadata.version`、`metadata.product.name`、`metadata.product.vendor_name`、`metadata.profiles`。
+
+按 class 追加：
+
+| class | 追加必填 | 说明 |
+| --- | --- | --- |
+| Network Activity | `src_endpoint.ip`、`dst_endpoint.ip`、`connection_info.protocol_num` | 端口未知时可为 null；conn 用 `traffic.bytes/packets` |
+| HTTP Activity | `src_endpoint.ip`、`dst_endpoint.ip`、`http_request.http_method`、`http_request.url.url_string` | 响应日志追加 `http_response.code`；body/敏感头放 `probe.http.*` |
+| DNS Activity | `src_endpoint.ip`、`dst_endpoint.ip`、`query.hostname`、`query.type`、`rcode` | 响应 answers 放 `answers` |
+| Detection Finding | `finding_info.uid`、`finding_info.title`、`severity_id` | Suricata sid/rev/signature 放 `probe.suricata.*`；端点可选 |
 
 ## 4. 映射（v1 核心）
 
-| 来源 | OCSF class | 说明 |
-| --- | --- | --- |
-| Zeek `conn.log` | Network Activity | 五元组/字节/包/时长/社区 ID |
-| Zeek `http.log` | HTTP Activity | 仅明文 HTTP；HTTPS 不承诺 body/auth |
-| Zeek `dns.log` | DNS Activity | 查询/响应/rcode |
-| Zeek `ssl.log` | Network Activity（TLS 扩展） | SNI/证书/版本；不解密 |
-| Zeek `files.log` | Network Activity（file 扩展） | 哈希/MIME/文件名；PII 需策略 |
-| Suricata EVE alert | Detection Finding | severity/signature/flow_id/community_id |
-| 未知/未映射 | raw fallback | 保留原始字段 + 命名空间扩展，不静默丢弃 |
+### 4.1 字段映射
 
-- Oracle/ES 仅保留命名空间化扩展位；WP10/WP11 完成前不得声称已支持。
+下表是 v1 的实现下限；OCSF 没有稳定位置的字段统一放 `probe.*` 命名空间，不硬塞标准字段。字段名以 OCSF 1.10.0 class schema 为准，validator 必须校验。
+
+**Zeek `conn.log` → Network Activity**
+
+| Zeek 字段 | 目标路径 |
+| --- | --- |
+| `id.orig_h` / `id.orig_p` | `src_endpoint.ip` / `src_endpoint.port` |
+| `id.resp_h` / `id.resp_p` | `dst_endpoint.ip` / `dst_endpoint.port` |
+| `proto` | `connection_info.protocol_num`（tcp=6, udp=17） |
+| `orig_bytes` + `resp_bytes` | `traffic.bytes`；分方向放 `probe.zeek.orig_bytes`/`resp_bytes` |
+| `orig_pkts` + `resp_pkts` | `traffic.packets`；分方向放 `probe.zeek.orig_pkts`/`resp_pkts` |
+| `ts` / `ts + duration` | `start_time` / `end_time`（epoch ms）；`duration` 放 `probe.zeek.duration` |
+| `community_id` / `uid` | envelope `community_id` / `zeek_uid`，不写进 payload |
+
+**Zeek `http.log` → HTTP Activity**
+
+| Zeek 字段 | 目标路径 |
+| --- | --- |
+| `method` | `http_request.http_method` |
+| `host` + `uri` | `http_request.url.url_string`；`host` 另放 `http_request.url.hostname` |
+| `user_agent` / `referrer` | `http_request.user_agent` / `http_request.referrer` |
+| 全 headers | `http_request.headers`（数组）；敏感头按 `probe.http.*` 脱敏策略 |
+| 请求 body | `probe.http.request_body`（OCSF 无稳定 body 字段时） |
+| `status_code` / `resp_body_len` | `http_response.code` / `http_response.length` |
+| 响应 body / MIME | `probe.http.response_body` / `probe.http.response_mime_type` |
+| 端点/社区 ID | `src_endpoint`/`dst_endpoint`；`community_id` 只放 envelope |
+
+**Zeek `dns.log` → DNS Activity**
+
+| Zeek 字段 | 目标路径 |
+| --- | --- |
+| `query` / `qtype` | `query.hostname` / `query.type` |
+| `rcode` | `rcode` |
+| `answers` / `TTLs` | `answers`（每条 `answers[].rdata`/`answers[].ttl`） |
+| `id.orig_h` / `id.resp_h` | `src_endpoint.ip` / `dst_endpoint.ip` |
+
+**Zeek `ssl.log` → Network Activity + `probe.tls.*`**
+
+| Zeek 字段 | 目标路径 |
+| --- | --- |
+| `server_name` | `probe.tls.sni` |
+| `version` / `cipher` | `probe.tls.version` / `probe.tls.cipher` |
+| `subject` / `issuer` | `probe.tls.certificate.subject` / `issuer` |
+| `validation_status` | `probe.tls.validation_status` |
+| `id.orig_h` / `id.resp_h` | `src_endpoint.ip` / `dst_endpoint.ip` |
+
+**Zeek `files.log` → Network Activity + `probe.file.*`**
+
+| Zeek 字段 | 目标路径 |
+| --- | --- |
+| `fuid` / `filename` | `probe.file.fuid` / `probe.file.name` |
+| `mime_type` / `total_bytes` | `probe.file.mime_type` / `probe.file.size` |
+| `md5` / `sha1` / `sha256` | `probe.file.hashes.md5` / `sha1` / `sha256` |
+| `tx_hosts` / `rx_hosts` | `probe.file.tx_hosts` / `rx_hosts` |
+
+**Suricata EVE alert → Detection Finding**
+
+| EVE 字段 | 目标路径 |
+| --- | --- |
+| `alert.signature` | `finding_info.title` |
+| `alert.signature_id` / `alert.rev` | `probe.suricata.signature_id` / `probe.suricata.rev` |
+| `alert.severity` | `severity_id`（1–5，未知 0） |
+| `alert.category` / `alert.action` | `probe.suricata.category` / `probe.suricata.action` |
+| `flow_id` / `community_id` | envelope `flow_id` / `community_id` |
+| `src_ip`/`src_port`、`dest_ip`/`dest_port` | `src_endpoint` / `dst_endpoint` |
+| `timestamp` | envelope `observed_at`；payload `time` 同值 |
+| `payload` | `probe.suricata.payload`（大小/敏感策略） |
+
+- Oracle/ES 仅保留 `probe.oracle.*` / `probe.es.*` 扩展位；WP10/WP11 完成前不得声称已支持。
 - `notice.log` 不输出；Zeek 不做告警判断。
 - HTTP v1 仅明文；验收文案必须写“HTTPS 不承诺 body/auth”。
 
+### 4.2 示例事件（provisional）
+
+以下示例只展示契约形状；完整 validator fixture 由 FEAT-05 落地。
+
+```json
+{
+  "probe_id": "probe-01",
+  "source": "zeek",
+  "event_type": "zeek.conn",
+  "event_version": "1.0.0",
+  "event_id": "01J00000000000000000000000",
+  "observed_at": "2026-12-25T12:34:56.789Z",
+  "community_id": "1:abcdef",
+  "zeek_uid": "C1",
+  "flow_id": "f1",
+  "payload": {
+    "class_uid": 4001, "class_name": "Network Activity",
+    "category_uid": 4, "category_name": "Network Activity",
+    "type_uid": 400100, "activity_id": 0, "severity_id": 0,
+    "time": 1766666096789,
+    "metadata": {"version": "1.10.0", "product": {"name": "probe", "vendor_name": "probe"}, "profiles": []},
+    "src_endpoint": {"ip": "10.0.0.1", "port": 51515},
+    "dst_endpoint": {"ip": "10.0.0.2", "port": 443},
+    "connection_info": {"protocol_num": 6},
+    "traffic": {"bytes": 1234, "packets": 12},
+    "start_time": 1766666096000, "end_time": 1766666096789
+  },
+  "raw": null
+}
+```
+
+```json
+{
+  "probe_id": "probe-01", "source": "zeek", "event_type": "zeek.http",
+  "event_version": "1.0.0", "event_id": "01J00000000000000000000001",
+  "observed_at": "2026-12-25T12:34:56.789Z", "community_id": "1:abcdef",
+  "zeek_uid": "C2", "flow_id": "f2",
+  "payload": {
+    "class_uid": 4002, "class_name": "HTTP Activity", "category_uid": 4,
+    "category_name": "Network Activity", "type_uid": 400200,
+    "activity_id": 0, "severity_id": 0, "time": 1766666096789,
+    "metadata": {"version": "1.10.0", "product": {"name": "probe", "vendor_name": "probe"}, "profiles": []},
+    "src_endpoint": {"ip": "10.0.0.1"}, "dst_endpoint": {"ip": "10.0.0.2"},
+    "http_request": {"http_method": "POST", "url": {"url_string": "http://example.test/a", "hostname": "example.test"}, "user_agent": "curl/8"},
+    "http_response": {"code": 200, "length": 42},
+    "probe": {"http": {"request_body": "a=1"}}
+  },
+  "raw": null
+}
+```
+
+```json
+{
+  "probe_id": "probe-01", "source": "zeek", "event_type": "zeek.dns",
+  "event_version": "1.0.0", "event_id": "01J00000000000000000000002",
+  "observed_at": "2026-12-25T12:34:56.789Z", "community_id": null,
+  "zeek_uid": "C3", "flow_id": null,
+  "payload": {
+    "class_uid": 4003, "class_name": "DNS Activity", "category_uid": 4,
+    "category_name": "Network Activity", "type_uid": 400300,
+    "activity_id": 0, "severity_id": 0, "time": 1766666096789,
+    "metadata": {"version": "1.10.0", "product": {"name": "probe", "vendor_name": "probe"}, "profiles": []},
+    "src_endpoint": {"ip": "10.0.0.1"}, "dst_endpoint": {"ip": "10.0.0.53"},
+    "query": {"hostname": "example.test", "type": "A"},
+    "rcode": "NOERROR",
+    "answers": [{"rdata": "93.184.216.34", "ttl": 300}]
+  },
+  "raw": null
+}
+```
+
+```json
+{
+  "probe_id": "probe-01", "source": "zeek", "event_type": "zeek.ssl",
+  "event_version": "1.0.0", "event_id": "01J00000000000000000000003",
+  "observed_at": "2026-12-25T12:34:56.789Z", "community_id": "1:abcdef",
+  "zeek_uid": "C4", "flow_id": "f4",
+  "payload": {
+    "class_uid": 4001, "class_name": "Network Activity", "category_uid": 4,
+    "category_name": "Network Activity", "type_uid": 400100,
+    "activity_id": 0, "severity_id": 0, "time": 1766666096789,
+    "metadata": {"version": "1.10.0", "product": {"name": "probe", "vendor_name": "probe"}, "profiles": []},
+    "src_endpoint": {"ip": "10.0.0.1"}, "dst_endpoint": {"ip": "10.0.0.2", "port": 443},
+    "probe": {"tls": {"sni": "example.test", "version": "TLSv1.3", "cipher": "TLS_AES_128_GCM_SHA256"}}
+  },
+  "raw": null
+}
+```
+
+```json
+{
+  "probe_id": "probe-01", "source": "zeek", "event_type": "zeek.files",
+  "event_version": "1.0.0", "event_id": "01J00000000000000000000004",
+  "observed_at": "2026-12-25T12:34:56.789Z", "community_id": "1:abcdef",
+  "zeek_uid": "C5", "flow_id": "f5",
+  "payload": {
+    "class_uid": 4001, "class_name": "Network Activity", "category_uid": 4,
+    "category_name": "Network Activity", "type_uid": 400100,
+    "activity_id": 0, "severity_id": 0, "time": 1766666096789,
+    "metadata": {"version": "1.10.0", "product": {"name": "probe", "vendor_name": "probe"}, "profiles": []},
+    "probe": {"file": {"fuid": "F1", "name": "a.bin", "mime_type": "application/octet-stream", "size": 42, "hashes": {"sha256": "..."}}}
+  },
+  "raw": null
+}
+```
+
+```json
+{
+  "probe_id": "probe-01", "source": "suricata", "event_type": "suricata.alert",
+  "event_version": "1.0.0", "event_id": "01J00000000000000000000005",
+  "observed_at": "2026-12-25T12:34:56.789Z", "community_id": "1:abcdef",
+  "zeek_uid": null, "flow_id": "12345",
+  "payload": {
+    "class_uid": 2004, "class_name": "Detection Finding", "category_uid": 2,
+    "category_name": "Findings", "type_uid": 200400,
+    "activity_id": 0, "severity_id": 3, "time": 1766666096789,
+    "metadata": {"version": "1.10.0", "product": {"name": "probe", "vendor_name": "probe"}, "profiles": []},
+    "finding_info": {"uid": "suricata:12345:1", "title": "ET TEST signature"},
+    "src_endpoint": {"ip": "10.0.0.1", "port": 51515},
+    "dst_endpoint": {"ip": "10.0.0.2", "port": 80},
+    "probe": {"suricata": {"signature_id": 1, "rev": 1, "category": "Potentially Bad Traffic"}}
+  },
+  "raw": null
+}
+```
+
 ## 5. 未知字段与扩展
 
-- 已知但 OCSF 无位置的字段：放入 `unmapped` 或 `probe.ext.*` 命名空间；不得覆盖 OCSF 标准字段。
-- 未知来源：保留 raw payload + `raw` 标记；validator 不因未知字段失败，但必须可审计。
+- 已知但 OCSF 无位置的字段：放入 `probe.<domain>.<field>` 扩展；映射失败或整条未映射时 `payload=null`，原始字段放 envelope `raw`；不得覆盖 OCSF 标准字段，不得静默丢弃。
+- 未知来源：保留原始 payload + `raw` 标记；validator 不因未知字段失败，但必须可审计。
 - 扩展字段命名：`probe.<domain>.<field>`；版本化；禁止平台专用字段硬编码进核心。
 - PII：明文保留不等于无保护落盘；**v1 必须给出 Kafka TLS/SASL、topic ACL、缓存权限/加密、保留/删除方案**；具体实现与密钥管理在 WP7/SPK-04 定，不得留成“是否加密待定”。
 
@@ -126,20 +346,27 @@ topic 与 envelope 字段必须一一对应，connector 不靠猜：
 
 ## 8. 验收
 
-- [ ] OCSF pin 1.10.0、class/profile、字段可选性有官方依据。
-- [ ] 核心 class 的映射/示例/validator 齐全。
-- [ ] envelope 与 `metadata` 关系明确，无重复字段。
-- [ ] topic/key/分区规则可执行；空键影响有说明。
-- [ ] envelope 含 `source`/`raw`；topic→source/event_type 映射表写死，新增 stream 必须先登记。
-- [ ] 缓存权限/加密/Kafka TLS/SASL/ACL/保留删除是 v1 必选项，不是可选。
-- [ ] 未知字段/扩展/PII 策略明确。
+设计项（本草案已定，合并前由 QA 复核）：
+
+- [x] OCSF pin 1.10.0；class/profile 按 §2.1 写死；不使用 optional profile。
+- [x] envelope 与 `metadata` 关系按 §3 冻结：envelope 包 event，probe 字段不重复进 `metadata`。
+- [x] `source`/`raw` 与 topic→source/event_type 映射按 §3 写死；新增 stream 必须先登记。
+- [x] 核心 class 的字段映射与示例齐全（§4）；`ssl`/`files` 归 Network Activity + `probe.*` 扩展（§4.1）。
+- [x] topic/key/分区规则可执行；空键作为最后 fallback 已说明（§3）。
+- [x] 缓存权限/加密/Kafka TLS/SASL/ACL/保留删除是 v1 必选项（§5），实现归 SPK-04/WP7，但不得降级为可选。
+- [x] 未知字段/扩展/PII 策略明确（§5）。
+
+实现项（FEAT-05 完成，不以本文代替）：
+
+- [ ] JSON Schema/validator 按 §2.1/§3.1 拒绝缺失必填与错误 `type_uid`。
+- [ ] 六个示例进 fixture，mock consumer 可重复消费。
 - [ ] CI contract tests 可重复；不声称平台端到端交付。
 
-## 9. 未决问题
+## 9. 实现前待定参数
 
-1. OCSF 1.10.0 的 Network/HTTP/DNS Activity 与 Detection Finding 具体 profile 选哪个？
-2. `event_id` 生成算法与唯一性边界（单 probe / 多 probe）？
-3. envelope 包 OCSF event，还是把 probe 字段放进 OCSF `metadata`？需一次定死。
-4. Zeek `ssl.log`/`files.log` 放 Network Activity 扩展还是独立 class？避免过度映射。
-5. 空分区键是否可接受？平台消费顺序要求未知。
-6. 原始日志字段大小上限/截断策略；避免 Kafka 消息过大。
+契约语义已冻结；以下仅是实现参数，不改变事件形状，由 FEAT-05/SPK-04 在编码前定值并写入 fixture：
+
+1. `event_id` 生成算法与唯一性边界（ULID/UUIDv7；单 probe 内唯一 vs 全局唯一）。
+2. `raw` 原始字段大小上限/截断策略，避免 Kafka 消息过大；截断必须可审计。
+3. `observed_at` 精度固定为毫秒还是微秒（当前示例用毫秒）。
+4. 缓存密钥管理与轮换的具体实现（KMS/本地密钥文件），以及 retention 的具体天数；这些是实现参数，不是“是否加密”的开关。
