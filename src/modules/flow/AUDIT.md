@@ -1,0 +1,105 @@
+# FEAT-01 只读审计：流级双向副本筛选接入点
+
+> 状态：实现前审计，**不含代码变更**；依赖 SPK-05 结论。
+> 关联：issue #67 / SPK-05 #66 / ADR-0001 D2、OD-1 C 变体。
+> 约束：所有构建/测试走 GitHub Actions，本地不编译。
+
+## 1. 结论摘要
+
+当前 probe 是**逐帧、单向**匹配：每个包独立跑规则，命中后直接 `dispatch`；没有流表，也没有“首包决策、反向包复用”的语义。要实现 FEAT-01，需要新增流级分类层，并让 `App::handle_frame()` 先走流表、再由流表调用现有 `IFilter` 做首包决策。
+
+不建议把双向逻辑硬塞进 `Snapshot::matches()`：该接口按帧无状态、被任意线程调用；把流状态放进去会破坏契约，并让规则热更新/超时/容量不可控。
+
+## 2. 现状审计
+
+### 2.1 收包路径
+
+`src/framework/src/app.cpp`：
+
+- `App::capture_loop()` → `capture_->run([this](FrameView frame) { handle_frame(frame); })`
+- `App::handle_frame()`：
+  1. `frame_empty` 检查
+  2. `stats_->on_captured(frame.size)`
+  3. `filter_->current()->matches(frame)`
+  4. 不命中 → `stats_->on_filtered_out(frame.size)`
+  5. 命中 → `stats_->on_matched(frame.size)` → `dispatch_->submit(frame)`
+
+结论：过滤与转发都在 capture 线程；新增流表不能做阻塞分配/IO，不能反压 capture。
+
+### 2.2 过滤语义
+
+`src/modules/filter/snapshot.cpp`：
+
+- `parse_frame()` 解析单层 VLAN、IPv4、协议、**目的端口**（`dst_port`）；非首分片不解析端口。
+- `rule_matches()` 只比较 `src_ip`、`dst_ip`、`dst_port`、`proto`。
+- `Snapshot::matches()` 逐规则 OR；空规则表走 `default_allow_when_empty`；畸形 IPv4 不命中；非 IPv4 只可能被全通配规则命中。
+- `src/modules/filter/filter_module.cpp` 的 `build()` 生成不可变快照，`replace()` 原子替换；规则热更新已存在。
+
+缺口：
+
+- 没有源端口解析；canonical 5-tuple 需要补。
+- 反向包（B→A）不会自动匹配 `src_ip=A,dst_ip=B` 的规则；需要 canonical 化或双向评估。
+- 没有 flow 生命周期/超时/容量/淘汰。
+- 没有 flow 级统计/审计。
+
+### 2.3 分发/统计
+
+- `src/modules/dispatch/dispatch_module.cpp` 已有队列、健康、MTU、错误计数；`submit()` 在 capture 线程调用。
+- `IStats` 现有 captured/filtered_out/matched 计数；新增 flow 统计需扩展接口或独立计数器，避免破坏 contract-v1.4.0。
+- `IDispatch` 目前只面向 zeek；FEAT-03 会扩展双引擎，FEAT-01 不应把 Suricata 逻辑耦合进来。
+
+## 3. 候选接入方案
+
+### 方案 A：新增流级分类层（推荐）
+
+- 新增 `IFlowClassifier`/`FlowTable`（名称待定），位于 `App::handle_frame()` 与 `IFilter` 之间：
+  - 解析 canonical key；
+  - 查表：命中则复用决策；未命中则调用 `IFilter` 当前快照决策并插入；
+  - allow → `dispatch_->submit()`；deny → stats。
+- 优点：`IFilter` 契约不变；流表可独立测试/限容/超时；后续 Suricata fan-out 可复用。
+- 缺点：需新增接口/模块；capture 线程多一次查表。
+- 需要定：flow key、超时、容量、规则 generation、淘汰策略（SPK-05）。
+
+### 方案 B：扩展 `IFilter` 增加有状态接口
+
+- `IFilter::classify_flow(frame)` 内部维护流表。
+- 优点：调用点少。
+- 缺点：`IFilter` 当前强调不可变快照/任意线程 `matches()`；加状态会破坏契约，且规则服务/测试需要重建。除非 contract 升级，不建议。
+
+### 方案 C：无状态双向评估
+
+- 每帧生成 canonical key，对正/反两个方向各跑一次规则；不建流表。
+- 优点：改动最小，能实现“正反向同规则命中”。
+- 缺点：不是真正流级；无法复用首包决策，无法做 flow 超时/统计/容量；与 ADR 的 flow-level 目标不符。只能作为临时过渡，不作为 FEAT-01 完成标准。
+
+## 4. 建议的实现边界（待 SPK-05 冻结）
+
+- key：`(src_ip, dst_ip, src_port, dst_port, proto)` canonical 化；ICMP/分片策略按 SPK-05。
+- 表：容量上限、超时、淘汰、规则 generation；capture 线程无阻塞分配。
+- 决策：首包用现有 `FilterSnapshot`；反向包复用；规则热更新后旧流失效/重评估。
+- 统计：flow_new/flow_hit/flow_timeout/flow_evict/flow_deny；与现有 stats 分开或扩展。
+- 集成：`App::handle_frame()` 改为调用 classifier；`dispatch_->submit()` 不变；Suricata fan-out 留给 FEAT-03。
+- 失败：表满/分配失败时按保守策略（丢弃/拒绝）并审计，不能静默放行。
+
+## 5. 测试清单（实现时）
+
+- 正反向：A→B 命中规则，B→A 同 flow 复用；反向包不重复建流。
+- 规则：源/目的 IP、目的端口、TCP/UDP/any；空表默认；全通配；非 IPv4/畸形/VLAN/分片。
+- 生命周期：TCP/UDP/ICMP 超时；长连接续期；淘汰；表满。
+- 热更新：新增/删除/修改规则后，旧 flow 不继续用旧 allow；有测试。
+- 并发/性能：capture 线程无阻塞；1 Gbps 方法见 SPK-05；不写虚假数字。
+- 回归：现有 filter/capture/dispatch 测试全绿；API/stats 不破坏。
+
+## 6. 风险
+
+- 在 capture 线程做哈希/分配可能影响 PPS；需要预分配/分片/容量上限。
+- canonical 方向与规则 `src_ip/dst_ip` 语义若定错，会造成放行/误拒。
+- 非首分片/ICMP 处理不当会绕过过滤或误丢。
+- 规则热更新与 flow 缓存不一致会短时绕过新规则。
+- 统计接口扩展可能影响现有 API/contract；需单独评审。
+
+## 7. 本 PR 不做什么
+
+- 不新增流表代码；不修改 `App::handle_frame()`；不扩展 `IFilter`。
+- 不实现 Suricata/fan-out、spool、connector。
+- 不把方案 A 当作已批准；等 SPK-05 结论和评审。
