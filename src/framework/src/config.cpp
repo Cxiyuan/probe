@@ -362,7 +362,7 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
         }
         config.api.port = static_cast<std::uint16_t>(port);
         std::uint64_t max_body = config.api.max_body_bytes;
-        if (!get_uint(section, "max_body_bytes", 1024, 16 * 1024 * 1024, max_body,
+        if (!get_uint(section, "max_body_bytes", 1024, std::uint64_t{16} * 1024 * 1024, max_body,
                       "config.api", error)) {
             return false;
         }
@@ -515,7 +515,8 @@ bool validate_config(const AppConfig& config, std::string& error) {
         error = "api.port must be in range [1, 65535]";
         return false;
     }
-    if (config.api.max_body_bytes < 1024 || config.api.max_body_bytes > 16 * 1024 * 1024) {
+    if (config.api.max_body_bytes < 1024 ||
+        config.api.max_body_bytes > std::size_t{16} * 1024 * 1024) {
         error = "api.max_body_bytes is out of range [1024, 16777216]";
         return false;
     }
