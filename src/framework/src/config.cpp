@@ -166,11 +166,11 @@ bool apply_engine_endpoints(const json& engines, DispatchConfig& dispatch, std::
         error = "config.dispatch.engines must be an object";
         return false;
     }
-    if (!only_keys(engines, {"dpi", "suricata", "zeek"}, "config.dispatch.engines", error)) {
+    if (!only_keys(engines, {"zeek"}, "config.dispatch.engines", error)) {
         return false;
     }
     for (auto it = engines.begin(); it != engines.end(); ++it) {
-        Engine engine = Engine::kDpi;
+        Engine engine = Engine::kZeek;
         if (!engine_from_name(it.key(), engine)) {
             error = "config.dispatch.engines: unknown engine \"" + it.key() + "\"";
             return false;
@@ -180,7 +180,8 @@ bool apply_engine_endpoints(const json& engines, DispatchConfig& dispatch, std::
             return false;
         }
         const std::string context = "config.dispatch.engines." + it.key();
-        if (!only_keys(it.value(), {"veth", "peer"}, context, error)) {
+        if (!only_keys(it.value(), {"veth", "peer", "netns", "netns_pidfile"}, context,
+                       error)) {
             return false;
         }
         auto& endpoint = dispatch.endpoints[engine_index(engine)];
@@ -190,8 +191,30 @@ bool apply_engine_endpoints(const json& engines, DispatchConfig& dispatch, std::
         if (!get_string(it.value(), "peer", endpoint.peer, context, error)) {
             return false;
         }
+        if (!get_string(it.value(), "netns", endpoint.netns, context, error)) {
+            return false;
+        }
+        if (!get_string(it.value(), "netns_pidfile", endpoint.netns_pidfile, context, error)) {
+            return false;
+        }
+        if (!endpoint.netns.empty() && !endpoint.netns_pidfile.empty()) {
+            error = context + ": netns and netns_pidfile are mutually exclusive";
+            return false;
+        }
     }
     return true;
+}
+
+bool valid_netns_target(const std::string& target) {
+    if (target.empty() || target == "." || target == ".." || target.size() > 64 ||
+        target.find('/') != std::string::npos || target.find('\0') != std::string::npos) {
+        return false;
+    }
+    std::uint64_t pid = 0;
+    if (parse_u64(target, pid)) {
+        return pid > 0 && pid <= static_cast<std::uint64_t>(2147483647);
+    }
+    return true;  // 命名 netns
 }
 
 bool apply_json(const json& root, AppConfig& config, std::string& error) {
@@ -456,6 +479,23 @@ bool validate_config(const AppConfig& config, std::string& error) {
                     ": veth and peer names must differ";
             return false;
         }
+        if (!endpoint.netns.empty() && !endpoint.netns_pidfile.empty()) {
+            error = std::string("dispatch engine ") + engine_name(static_cast<Engine>(i)) +
+                    ": netns and netns_pidfile are mutually exclusive";
+            return false;
+        }
+        if (!endpoint.netns.empty() && !valid_netns_target(endpoint.netns)) {
+            error = std::string("dispatch engine ") + engine_name(static_cast<Engine>(i)) +
+                    ": netns must be a PID or a netns name (1..64 chars, no '/')";
+            return false;
+        }
+        if (!endpoint.netns_pidfile.empty() &&
+            (endpoint.netns_pidfile.front() != '/' ||
+             endpoint.netns_pidfile.find('\n') != std::string::npos)) {
+            error = std::string("dispatch engine ") + engine_name(static_cast<Engine>(i)) +
+                    ": netns_pidfile must be an absolute path without newlines";
+            return false;
+        }
     }
     if (config.api.host != "127.0.0.1") {
         error = "api.host must be 127.0.0.1: v1 API only listens on loopback";
@@ -708,6 +748,13 @@ bool config_to_json(const AppConfig& config, std::string& out, std::string& erro
             const auto& endpoint = config.dispatch.endpoints[i];
             root["dispatch"]["engines"][engine_name(engine)]["veth"] = endpoint.veth;
             root["dispatch"]["engines"][engine_name(engine)]["peer"] = endpoint.peer;
+            if (!endpoint.netns.empty()) {
+                root["dispatch"]["engines"][engine_name(engine)]["netns"] = endpoint.netns;
+            }
+            if (!endpoint.netns_pidfile.empty()) {
+                root["dispatch"]["engines"][engine_name(engine)]["netns_pidfile"] =
+                    endpoint.netns_pidfile;
+            }
         }
         root["dispatch"]["queue_capacity"] = config.dispatch.queue_capacity;
         root["dispatch"]["health_interval_ms"] = config.dispatch.health_interval_ms;

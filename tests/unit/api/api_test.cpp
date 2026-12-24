@@ -441,33 +441,29 @@ void test_storage_failure_mapping(Fixture& fixture) {
 }
 
 void test_engines_and_stats(Fixture& fixture) {
-    const probe::EngineState states[] = {probe::EngineState::kAvailable,
-                                         probe::EngineState::kPeerWaitUp,
-                                         probe::EngineState::kMtuMismatch};
-    for (std::size_t index = 0; index < probe::kEngineCount; ++index) {
-        probe::EngineStatus status;
-        status.engine = static_cast<probe::Engine>(index);
-        status.state = states[index];
-        status.local_veth = std::string("veth") + std::to_string(index);
-        status.peer_veth = std::string("peer") + std::to_string(index);
-        status.created_by_program = index == 0;
-        status.peer_up_seen = index == 0;
-        status.effective_mtu = 9000;
-        status.mtu_errors = 2;
-        status.veth_status = probe::VethOpStatus::kOk;
-        status.checked_at_ms = 1000 + static_cast<std::int64_t>(index);
-        fixture.dispatch.statuses[index] = status;
-    }
+    probe::EngineStatus status;
+    status.engine = probe::Engine::kZeek;
+    status.state = probe::EngineState::kAvailable;
+    status.local_veth = "zeek-out";
+    status.peer_veth = "zeek-in";
+    status.created_by_program = true;
+    status.peer_up_seen = true;
+    status.peer_in_netns = true;
+    status.effective_mtu = 9000;
+    status.mtu_errors = 2;
+    status.veth_status = probe::VethOpStatus::kOk;
+    status.checked_at_ms = 1000;
+    fixture.dispatch.statuses[0] = status;
 
     const Response engines = request(fixture, "GET", "/api/v1/engines");
     CHECK_EQ(engines.status, 200);
     const Json body = parse_body(engines);
-    CHECK_EQ(body["engines"].size(), static_cast<std::size_t>(3));
+    CHECK_EQ(body["engines"].size(), static_cast<std::size_t>(1));
     CHECK_EQ(body["checked_at_ms"].get<std::int64_t>(), static_cast<std::int64_t>(1000));
-    CHECK_EQ(body["engines"][0]["engine"].get<std::string>(), std::string("dpi"));
-    CHECK_EQ(body["engines"][1]["state"].get<std::string>(), std::string("peer_wait_up"));
-    CHECK_EQ(body["engines"][2]["state"].get<std::string>(), std::string("mtu_mismatch"));
+    CHECK_EQ(body["engines"][0]["engine"].get<std::string>(), std::string("zeek"));
+    CHECK_EQ(body["engines"][0]["state"].get<std::string>(), std::string("available"));
     CHECK_TRUE(body["engines"][0]["created_by_program"].get<bool>());
+    CHECK_TRUE(body["engines"][0]["peer_in_netns"].get<bool>());
     CHECK_EQ(body["engines"][0]["effective_mtu"].get<int>(), 9000);
     CHECK_EQ(body["engines"][0]["veth_status"].get<std::string>(), std::string("ok"));
 
@@ -485,7 +481,7 @@ void test_engines_and_stats(Fixture& fixture) {
     const Json stats_body = parse_body(stats);
     CHECK_EQ(stats_body["captured"]["packets"].get<int>(), 10);
     CHECK_EQ(stats_body["captured"]["bytes"].get<int>(), 1000);
-    CHECK_EQ(stats_body["engines"].size(), static_cast<std::size_t>(3));
+    CHECK_EQ(stats_body["engines"].size(), static_cast<std::size_t>(1));
     CHECK_EQ(stats_body["engines"][0]["sent"]["packets"].get<int>(), 6);
     CHECK_EQ(stats_body["rates"]["captured"]["last_1s"]["packets"].get<int>(), 0);
     CHECK_EQ(stats_body["engines"][0]["rates"]["last_1s"]["bytes"].get<int>(), 100);

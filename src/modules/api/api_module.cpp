@@ -652,7 +652,7 @@ private:
     void handle_engines(Response& response) {
         Json engines = Json::array();
         std::int64_t earliest = 0;
-        const Engine order[] = {Engine::kDpi, Engine::kSuricata, Engine::kZeek};
+        const Engine order[] = {Engine::kZeek};
         for (const Engine engine : order) {
             const EngineStatus status = dispatch_.status(engine);
             Json item;
@@ -665,6 +665,7 @@ private:
             item["checked_at_ms"] = status.checked_at_ms;
             item["created_by_program"] = status.created_by_program;
             item["peer_up_seen"] = status.peer_up_seen;
+            item["peer_in_netns"] = status.peer_in_netns;
             item["effective_mtu"] = status.effective_mtu;
             item["mtu_errors"] = status.mtu_errors;
             item["veth_status"] = veth_op_status_name(status.veth_status);
@@ -692,7 +693,7 @@ private:
         body["all_down_drops"] = counter_to_json(snapshot.all_down_drops);
         body["rates"] = Json{{"captured", rates_to_json(snapshot.captured_rates)}};
         Json engines = Json::array();
-        const Engine order[] = {Engine::kDpi, Engine::kSuricata, Engine::kZeek};
+        const Engine order[] = {Engine::kZeek};
         for (const Engine engine : order) {
             const EngineCounters& counters = snapshot.engines[engine_index(engine)];
             Json item;

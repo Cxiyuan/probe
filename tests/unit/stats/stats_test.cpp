@@ -80,30 +80,28 @@ void test_counters() {
              snapshot.matched.bytes + snapshot.filtered_out.bytes);
 }
 
-void test_engine_counters_are_separate() {
+void test_engine_counters() {
     NullLogger logger;
     std::unique_ptr<probe::IStats> stats = make_stats(logger);
     if (!stats) {
         return;
     }
-    stats->on_sent(probe::Engine::kSuricata, 500);
-    stats->on_send_error(probe::Engine::kSuricata, 60);
-    stats->on_mtu_error(probe::Engine::kSuricata, 9000);
+    stats->on_sent(probe::Engine::kZeek, 500);
+    stats->on_send_error(probe::Engine::kZeek, 60);
+    stats->on_mtu_error(probe::Engine::kZeek, 9000);
     stats->on_unavailable_drop(probe::Engine::kZeek, 30);
-    stats->on_sent(probe::Engine::kDpi, 100);
+    stats->on_sent(probe::Engine::kZeek, 100);
 
     const probe::StatsSnapshot snapshot = stats->snapshot();
-    const std::size_t suricata = probe::engine_index(probe::Engine::kSuricata);
     const std::size_t zeek = probe::engine_index(probe::Engine::kZeek);
-    const std::size_t dpi = probe::engine_index(probe::Engine::kDpi);
 
-    CHECK_EQ(snapshot.engines[suricata].sent.bytes, static_cast<std::uint64_t>(500));
-    CHECK_EQ(snapshot.engines[suricata].send_errors.bytes, static_cast<std::uint64_t>(60));
+    CHECK_EQ(snapshot.engines.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(snapshot.engines[zeek].sent.bytes, static_cast<std::uint64_t>(600));
+    CHECK_EQ(snapshot.engines[zeek].sent.packets, static_cast<std::uint64_t>(2));
+    CHECK_EQ(snapshot.engines[zeek].send_errors.bytes, static_cast<std::uint64_t>(60));
     // EMSGSIZE 单列，不得计入 send_errors（需求基线 8.3.4）。
-    CHECK_EQ(snapshot.engines[suricata].mtu_errors.bytes, static_cast<std::uint64_t>(9000));
+    CHECK_EQ(snapshot.engines[zeek].mtu_errors.bytes, static_cast<std::uint64_t>(9000));
     CHECK_EQ(snapshot.engines[zeek].unavailable_drops.bytes, static_cast<std::uint64_t>(30));
-    CHECK_EQ(snapshot.engines[zeek].sent.packets, static_cast<std::uint64_t>(0));
-    CHECK_EQ(snapshot.engines[dpi].sent.bytes, static_cast<std::uint64_t>(100));
 }
 
 void test_uptime() {
@@ -129,17 +127,17 @@ void test_sampling_rates() {
     CHECK_TRUE(stats->start_sampling().ok());  // 幂等
 
     stats->on_captured(1500);
-    stats->on_sent(probe::Engine::kDpi, 1500);
+    stats->on_sent(probe::Engine::kZeek, 1500);
     // 第一个采样点只做基线（增量记 0），第二个采样点记录本秒增量。
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     stats->on_captured(1500);
-    stats->on_sent(probe::Engine::kDpi, 1500);
+    stats->on_sent(probe::Engine::kZeek, 1500);
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
 
     const probe::StatsSnapshot snapshot = stats->snapshot();
     CHECK_EQ(snapshot.captured_rates.last_1s.bytes, static_cast<std::uint64_t>(1500));
     CHECK_EQ(snapshot.captured_rates.last_1s.packets, static_cast<std::uint64_t>(1));
-    CHECK_EQ(snapshot.engines[probe::engine_index(probe::Engine::kDpi)].sent_rates.last_1s.bytes,
+    CHECK_EQ(snapshot.engines[probe::engine_index(probe::Engine::kZeek)].sent_rates.last_1s.bytes,
              static_cast<std::uint64_t>(1500));
     // 5s/60s 窗口不足时按已有完整桶平均：两个完整桶 = (0 + 1500) / 2。
     CHECK_EQ(snapshot.captured_rates.last_5s.bytes, static_cast<std::uint64_t>(750));
@@ -188,7 +186,7 @@ void test_concurrent_snapshot() {
 
 int main() {
     test_counters();
-    test_engine_counters_are_separate();
+    test_engine_counters();
     test_uptime();
     test_sampling_rates();
     test_concurrent_snapshot();

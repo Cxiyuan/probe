@@ -1,6 +1,6 @@
 #pragma once
 
-// 平台适配契约（contract-v1.3.1）。
+// 平台适配契约（contract-v1.4.0）。
 //
 // 目的：capture / dispatch 不直接触碰 sysfs、AF_PACKET 或 ip 命令，而是依赖本接口。
 // 模块单测注入替身即可在无 veth、无 CAP_NET_RAW/ADMIN 的 CI 中运行；生产实现由框架提供
@@ -90,7 +90,8 @@ enum class VethOpStatus : std::uint8_t {
     kOk = 0,
     kPermissionDenied, // 无 CAP_NET_ADMIN / EPERM
     kNameConflict,     // 接口名已被占用
-    kUnsupported,      // ip 命令缺失或内核不支持 veth
+    kUnsupported,      // ip/nsenter 命令缺失或内核不支持 veth
+    kNetnsUnavailable, // 目标 netns 不存在、PID 未运行或无法进入
     kIoError,          // 超时或其它失败
 };
 
@@ -120,6 +121,8 @@ inline const char* veth_op_status_name(VethOpStatus status) noexcept {
             return "name_conflict";
         case VethOpStatus::kUnsupported:
             return "unsupported";
+        case VethOpStatus::kNetnsUnavailable:
+            return "netns_unavailable";
         case VethOpStatus::kIoError:
             return "io_error";
     }
@@ -166,16 +169,20 @@ public:
     // 打开未绑定的 AF_PACKET SOCK_RAW 描述符。失败返回 nullptr 并写 error。
     virtual std::unique_ptr<IPacketSocket> open_packet_socket(std::string& error) = 0;
 
-    // 以下三个为 veth 建链原语（生产实现调用 ip，带超时与退出码分类）：
-    //   ip link add <local> type veth peer name <peer>
-    //   ip link set dev <ifname> mtu <mtu>
-    //   ip link set dev <ifname> up
-    // 注意：veth 由内核成对创建；v1.2.1 勘误（item 58）规定 dispatch 建链后**只对本端**
-    // 执行 set_mtu/set_up；对端只创建、不管理（不 up、不改 MTU、不迁 netns、不删除），
-    // 由引擎侧置 up。均为幂等失败安全的单步动作；是否存在/复用/冲突判断由 dispatch 负责。
-    virtual VethOpResult create_veth_pair(const std::string& local, const std::string& peer) = 0;
-    virtual VethOpResult set_mtu(const std::string& ifname, std::uint32_t mtu) = 0;
-    virtual VethOpResult set_up(const std::string& ifname) = 0;
+    // 以下三个为 veth 建链/配置原语（生产实现调用 ip/nsenter，带超时与退出码分类）：
+    //   netns 为空：ip link add <local> type veth peer name <peer>
+    //   netns 非空：ip link add <local> type veth peer name <peer> netns <netns>
+    //   set_mtu/set_up 的 netns 为空：ip link set dev <ifname> ...
+    //   netns 为数字 PID：nsenter -t <pid> -n -- ip link set dev <ifname> ...
+    //   netns 为名称：ip -n <name> link set dev <ifname> ...
+    // v1.4.0 裁定（取代 item 58）：配置了 netns 时，dispatch 在建链后同时配置对端
+    // （MTU/up），两端 MTU 相同；未配置 netns 时仍只配置本端，对端由引擎侧管理。
+    // 均为幂等失败安全的单步动作；是否存在/复用/冲突判断由 dispatch 负责。
+    virtual VethOpResult create_veth_pair(const std::string& local, const std::string& peer,
+                                          const std::string& netns = "") = 0;
+    virtual VethOpResult set_mtu(const std::string& ifname, std::uint32_t mtu,
+                                 const std::string& netns = "") = 0;
+    virtual VethOpResult set_up(const std::string& ifname, const std::string& netns = "") = 0;
 
     // 查询具体接口的四项 offload。成功时填写 out；失败时 out 内容不变。
     // 失败 message 必须包含 ifname、可定位时的 feature 名以及系统返回（errno 文本）。

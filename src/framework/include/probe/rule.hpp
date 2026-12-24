@@ -1,6 +1,6 @@
 #pragma once
 
-// 过滤规则模型（契约 contract-v1.3.1）。
+// 过滤规则模型（契约 contract-v1.4.0）。
 // 规范化与匹配语义见 docs/interfaces/01-rule-model.md。
 
 #include <cstdint>

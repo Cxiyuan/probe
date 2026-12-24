@@ -141,6 +141,7 @@ public:
 class FakeNetwork final : public probe::INetworkSystem {
 public:
     std::map<std::string, FakeLink> links;
+    std::map<std::string, FakeLink> netns_links;  // 容器 netns 内的对端
     std::vector<std::string> create_calls;
     std::vector<std::string> set_mtu_calls;
     std::vector<std::string> set_up_calls;
@@ -149,6 +150,9 @@ public:
     probe::VethOpStatus create_status = probe::VethOpStatus::kOk;
     probe::VethOpStatus set_mtu_status = probe::VethOpStatus::kOk;
     probe::VethOpStatus set_up_status = probe::VethOpStatus::kOk;
+    // netns 内对端配置的独立故障注入（不影响宿主侧本端配置）。
+    probe::VethOpStatus netns_set_mtu_status = probe::VethOpStatus::kOk;
+    probe::VethOpStatus netns_set_up_status = probe::VethOpStatus::kOk;
 
     std::uint32_t next_index = 100;
 
@@ -217,37 +221,53 @@ public:
         return socket;
     }
 
-    probe::VethOpResult create_veth_pair(const std::string& local,
-                                         const std::string& peer) override {
-        create_calls.push_back(local + "|" + peer);
+    probe::VethOpResult create_veth_pair(const std::string& local, const std::string& peer,
+                                         const std::string& netns) override {
+        create_calls.push_back(local + "|" + peer +
+                               (netns.empty() ? std::string() : "@" + netns));
         if (create_status != probe::VethOpStatus::kOk) {
             return probe::VethOpResult::failure(create_status, "scripted failure");
         }
         FakeLink local_link;
         local_link.exists = true;
-        local_link.peer_resolved = true;
-        local_link.peer_name = peer;
         local_link.index = next_index++;
         FakeLink peer_link;
         peer_link.exists = true;
-        peer_link.peer_resolved = true;
-        peer_link.peer_name = local;
         peer_link.index = next_index++;
-        links[local] = local_link;
-        links[peer] = peer_link;
+        if (netns.empty()) {
+            local_link.peer_resolved = true;
+            local_link.peer_name = peer;
+            peer_link.peer_resolved = true;
+            peer_link.peer_name = local;
+            links[local] = local_link;
+            links[peer] = peer_link;
+        } else {
+            // 对端在容器 netns：宿主侧解析不到 peer 名，links 里只有本端。
+            local_link.peer_resolved = false;
+            peer_link.peer_resolved = false;
+            links[local] = local_link;
+            netns_links[peer] = peer_link;
+        }
         return probe::VethOpResult::success();
     }
 
-    probe::VethOpResult set_mtu(const std::string& ifname, std::uint32_t mtu) override {
-        set_mtu_calls.push_back(ifname + "=" + std::to_string(mtu));
-        if (set_mtu_status != probe::VethOpStatus::kOk) {
-            return probe::VethOpResult::failure(set_mtu_status, "scripted failure");
+    probe::VethOpResult set_mtu(const std::string& ifname, std::uint32_t mtu,
+                                const std::string& netns) override {
+        set_mtu_calls.push_back(ifname + "=" + std::to_string(mtu) +
+                                (netns.empty() ? std::string() : "@" + netns));
+        if (netns.empty()) {
+            if (set_mtu_status != probe::VethOpStatus::kOk) {
+                return probe::VethOpResult::failure(set_mtu_status, "scripted failure");
+            }
+        } else if (netns_set_mtu_status != probe::VethOpStatus::kOk) {
+            return probe::VethOpResult::failure(netns_set_mtu_status, "scripted failure");
         }
-        const auto iterator = links.find(ifname);
-        if (iterator != links.end()) {
+        auto& table = netns.empty() ? links : netns_links;
+        const auto iterator = table.find(ifname);
+        if (iterator != table.end()) {
             iterator->second.mtu = mtu;
         }
-        if (on_set_mtu) {
+        if (netns.empty() && on_set_mtu) {
             std::function<void()> hook = std::move(on_set_mtu);
             on_set_mtu = nullptr;
             hook();
@@ -255,13 +275,18 @@ public:
         return probe::VethOpResult::success();
     }
 
-    probe::VethOpResult set_up(const std::string& ifname) override {
-        set_up_calls.push_back(ifname);
-        if (set_up_status != probe::VethOpStatus::kOk) {
-            return probe::VethOpResult::failure(set_up_status, "scripted failure");
+    probe::VethOpResult set_up(const std::string& ifname, const std::string& netns) override {
+        set_up_calls.push_back(ifname + (netns.empty() ? std::string() : "@" + netns));
+        if (netns.empty()) {
+            if (set_up_status != probe::VethOpStatus::kOk) {
+                return probe::VethOpResult::failure(set_up_status, "scripted failure");
+            }
+        } else if (netns_set_up_status != probe::VethOpStatus::kOk) {
+            return probe::VethOpResult::failure(netns_set_up_status, "scripted failure");
         }
-        const auto iterator = links.find(ifname);
-        if (iterator != links.end()) {
+        auto& table = netns.empty() ? links : netns_links;
+        const auto iterator = table.find(ifname);
+        if (iterator != table.end()) {
             iterator->second.admin_up = true;
         }
         return probe::VethOpResult::success();
@@ -396,20 +421,18 @@ void test_ensure_creates_pair_and_configures_local_only() {
     }
     dispatch->check_once();
 
-    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(3));
-    CHECK_EQ(harness.network.create_calls[0], std::string("ndpi-out|ndpi-in"));
-    CHECK_EQ(harness.network.create_calls[1], std::string("suricata-out|suricata-in"));
-    CHECK_EQ(harness.network.create_calls[2], std::string("zeek-out|zeek-in"));
-    // 需求基线 §8 / item 58：创建成对，管理只到本端（每路 1 次 set_mtu、1 次 set_up）。
-    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(3));
-    CHECK_EQ(harness.network.set_mtu_calls[0], std::string("ndpi-out=9000"));
-    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(3));
-    CHECK_EQ(harness.network.set_up_calls[0], std::string("ndpi-out"));
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(harness.network.create_calls[0], std::string("zeek-out|zeek-in"));
+    // 未配置 netns：创建成对，管理只到本端（1 次 set_mtu、1 次 set_up）。
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(harness.network.set_mtu_calls[0], std::string("zeek-out=9000"));
+    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(harness.network.set_up_calls[0], std::string("zeek-out"));
     // 对端保持创建后的原状：MTU 未改、未 up。
-    CHECK_EQ(harness.network.links["ndpi-in"].mtu, static_cast<std::uint32_t>(1500));
-    CHECK_FALSE(harness.network.links["ndpi-in"].admin_up);
+    CHECK_EQ(harness.network.links["zeek-in"].mtu, static_cast<std::uint32_t>(1500));
+    CHECK_FALSE(harness.network.links["zeek-in"].admin_up);
 
-    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
     CHECK_TRUE(status.created_by_program);
     CHECK_FALSE(status.peer_up_seen);
     CHECK_EQ(status.effective_mtu, static_cast<std::uint32_t>(9000));
@@ -433,16 +456,16 @@ void test_carrier_up_becomes_available() {
     const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
     CHECK_TRUE(status.state == probe::EngineState::kAvailable);
     CHECK_TRUE(status.peer_up_seen);
+    CHECK_TRUE(status.available());
     CHECK_TRUE(dispatch->any_available());
-    CHECK_FALSE(dispatch->status(probe::Engine::kDpi).available());
 }
 
 void test_reused_pair_is_not_touched() {
     Harness harness;
-    harness.network.preinstall_pair("ndpi-out", "ndpi-in", 1500);
+    harness.network.preinstall_pair("zeek-out", "zeek-in", 1500);
     probe::DispatchConfig config = base_config();
     config.resolved_veth_mtu = 9000;
-    config.create_veth = false;  // 只验证"复用不改动"，其余两路不参与
+    config.create_veth = false;  // 只验证"复用不改动"
     std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
     if (!dispatch) {
         return;
@@ -452,9 +475,9 @@ void test_reused_pair_is_not_touched() {
     CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(0));
     CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(0));
     CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(0));
-    CHECK_EQ(harness.network.links["ndpi-in"].mtu, static_cast<std::uint32_t>(1500));
+    CHECK_EQ(harness.network.links["zeek-in"].mtu, static_cast<std::uint32_t>(1500));
 
-    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
     CHECK_FALSE(status.created_by_program);
     CHECK_EQ(status.effective_mtu, static_cast<std::uint32_t>(1500));
     // 复用链路永远不进 kPeerWaitUp。
@@ -463,8 +486,8 @@ void test_reused_pair_is_not_touched() {
 
 void test_peer_conflict_detected() {
     Harness harness;
-    harness.network.preinstall_pair("ndpi-out", "ndpi-in", 1500);
-    harness.network.links["ndpi-out"].peer_name = "someone-else0";
+    harness.network.preinstall_pair("zeek-out", "zeek-in", 1500);
+    harness.network.links["zeek-out"].peer_name = "someone-else0";
     probe::DispatchConfig config = base_config();
     config.create_veth = false;
     std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
@@ -472,7 +495,7 @@ void test_peer_conflict_detected() {
         return;
     }
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kPeerMissing);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kPeerMissing);
 }
 
 void test_create_disabled_reports_local_missing() {
@@ -485,7 +508,7 @@ void test_create_disabled_reports_local_missing() {
     }
     dispatch->check_once();
     CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(0));
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kLocalMissing);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kLocalMissing);
     CHECK_FALSE(dispatch->any_available());
 }
 
@@ -495,16 +518,18 @@ void test_peer_name_taken_blocks_creation() {
     occupied.index = 40;
     occupied.exists = true;
     occupied.admin_up = true;
-    harness.network.links["ndpi-in"] = occupied;
+    harness.network.links["zeek-in"] = occupied;
     probe::DispatchConfig config = base_config();
     std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
     if (!dispatch) {
         return;
     }
     dispatch->check_once();
-    // ndpi 那一路名字被占 → 不创建；另两路照常创建（单路失败不影响其它路）。
-    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(2));
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kLocalMissing);
+    // zeek 的对端名被占 → 不创建，该路降级。
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(0));
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kLocalMissing);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).veth_status ==
+               probe::VethOpStatus::kNameConflict);
 }
 
 void test_admin_down_and_carrier_loss() {
@@ -515,22 +540,22 @@ void test_admin_down_and_carrier_loss() {
         return;
     }
     dispatch->check_once();  // 先建链，再让链路 up
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kAvailable);
 
     // 见过 up 之后掉 carrier → kPeerDown，不是 kPeerWaitUp。
-    harness.network.set_carrier("ndpi-out", false);
+    harness.network.set_carrier("zeek-out", false);
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kPeerDown);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kPeerDown);
 
     // 本端被管理性 down → kPeerDown。
-    harness.network.links["ndpi-out"].admin_up = false;
+    harness.network.links["zeek-out"].admin_up = false;
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kPeerDown);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kPeerDown);
 }
 
-void test_create_failure_degrades_only_that_engine() {
+void test_create_failure_degrades_engine() {
     Harness harness;
     harness.network.create_status = probe::VethOpStatus::kPermissionDenied;
     probe::DispatchConfig config = base_config();
@@ -541,8 +566,224 @@ void test_create_failure_degrades_only_that_engine() {
     const probe::OpResult started = dispatch->start();
     CHECK_TRUE(started.ok());  // 建链失败不是启动错误
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kLocalMissing);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kLocalMissing);
     CHECK_FALSE(dispatch->any_available());
+    dispatch->stop();
+}
+
+// ---------- netns 直挂（v1.4.0） ----------
+
+void test_netns_creates_peer_inside_and_configures_both() {
+    Harness harness;
+    std::string target = "4242";
+    probe::DispatchConfig config = base_config();
+    config.resolved_veth_mtu = 9000;
+    config.netns_target_provider =
+        [&target](std::string& out, std::string&) {
+            out = target;
+            return true;
+        };
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(harness.network.create_calls[0], std::string("zeek-out|zeek-in@4242"));
+    // 对端不在宿主 netns：宿主 links 里只有本端，对端在 netns_links。
+    CHECK_TRUE(harness.network.links.find("zeek-in") == harness.network.links.end());
+    CHECK_EQ(harness.network.netns_links.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(harness.network.netns_links["zeek-in"].mtu, static_cast<std::uint32_t>(9000));
+    CHECK_TRUE(harness.network.netns_links["zeek-in"].admin_up);
+    CHECK_TRUE(harness.network.links["zeek-out"].admin_up);
+
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(2));
+    CHECK_EQ(harness.network.set_mtu_calls[0], std::string("zeek-out=9000"));
+    CHECK_EQ(harness.network.set_mtu_calls[1], std::string("zeek-in=9000@4242"));
+    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(2));
+    CHECK_EQ(harness.network.set_up_calls[0], std::string("zeek-out"));
+    CHECK_EQ(harness.network.set_up_calls[1], std::string("zeek-in@4242"));
+
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
+    CHECK_TRUE(status.created_by_program);
+    CHECK_TRUE(status.peer_in_netns);
+    CHECK_FALSE(status.peer_up_seen);
+    CHECK_EQ(status.effective_mtu, static_cast<std::uint32_t>(9000));
+    CHECK_TRUE(status.state == probe::EngineState::kPeerWaitUp);
+    CHECK_TRUE(status.detail.find("container netns") != std::string::npos);
+    CHECK_FALSE(dispatch->any_available());
+}
+
+void test_netns_target_unavailable_retries() {
+    Harness harness;
+    std::string target = "4242";
+    bool available = false;
+    probe::DispatchConfig config = base_config();
+    config.resolved_veth_mtu = 9000;
+    config.netns_target_provider =
+        [&target, &available](std::string& out, std::string& error) {
+            if (!available) {
+                error = "cannot read netns pidfile";
+                return false;
+            }
+            out = target;
+            return true;
+        };
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(0));
+    const probe::EngineStatus missing = dispatch->status(probe::Engine::kZeek);
+    CHECK_TRUE(missing.state == probe::EngineState::kLocalMissing);
+    CHECK_TRUE(missing.veth_status == probe::VethOpStatus::kNetnsUnavailable);
+    CHECK_TRUE(missing.detail.find("netns target unavailable") != std::string::npos);
+
+    available = true;
+    dispatch->check_once();
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(harness.network.create_calls[0], std::string("zeek-out|zeek-in@4242"));
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).peer_in_netns);
+}
+
+// 跨 netns 的 peer 名在宿主不可解析属正常现象，不得误报 kPeerMissing。
+void test_netns_carrier_down_is_not_peer_missing() {
+    Harness harness;
+    std::string target = "4242";
+    probe::DispatchConfig config = base_config();
+    config.netns_target_provider =
+        [&target](std::string& out, std::string&) {
+            out = target;
+            return true;
+        };
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state ==
+               probe::EngineState::kPeerWaitUp);
+
+    harness.network.set_carrier("zeek-out", true);
+    dispatch->check_once();
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state ==
+               probe::EngineState::kAvailable);
+
+    harness.network.set_carrier("zeek-out", false);
+    dispatch->check_once();
+    const probe::EngineStatus dropped = dispatch->status(probe::Engine::kZeek);
+    CHECK_TRUE(dropped.state == probe::EngineState::kPeerDown);
+    CHECK_TRUE(dropped.peer_up_seen);
+}
+
+void test_netns_recreates_pair_after_netns_death() {
+    Harness harness;
+    std::string target = "1111";
+    probe::DispatchConfig config = base_config();
+    config.resolved_veth_mtu = 9000;
+    config.netns_target_provider =
+        [&target](std::string& out, std::string&) {
+            out = target;
+            return true;
+        };
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(1));
+
+    // 容器 netns 消亡：内核会连本端一起删除。
+    harness.network.remove_link("zeek-out");
+    harness.network.netns_links.clear();
+    target = "2222";
+    dispatch->check_once();
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(2));
+    CHECK_EQ(harness.network.create_calls[1], std::string("zeek-out|zeek-in@2222"));
+    CHECK_EQ(harness.network.netns_links.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(harness.network.netns_links["zeek-in"].mtu, static_cast<std::uint32_t>(9000));
+    CHECK_TRUE(harness.network.netns_links["zeek-in"].admin_up);
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
+    CHECK_TRUE(status.created_by_program);
+    CHECK_TRUE(status.peer_in_netns);
+    CHECK_FALSE(status.peer_up_seen);
+}
+
+void test_netns_peer_config_retries_without_rebuilding() {
+    Harness harness;
+    std::string target = "4242";
+    probe::DispatchConfig config = base_config();
+    config.resolved_veth_mtu = 9000;
+    config.netns_target_provider =
+        [&target](std::string& out, std::string&) {
+            out = target;
+            return true;
+        };
+    harness.network.netns_set_up_status = probe::VethOpStatus::kIoError;
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    dispatch->check_once();
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(1));
+    CHECK_FALSE(harness.network.netns_links["zeek-in"].admin_up);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).veth_status ==
+               probe::VethOpStatus::kIoError);
+    const std::size_t up_calls = harness.network.set_up_calls.size();
+
+    harness.network.netns_set_up_status = probe::VethOpStatus::kOk;
+    dispatch->check_once();
+    // 不重建，只重试对端配置。
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(1));
+    CHECK_TRUE(harness.network.set_up_calls.size() > up_calls);
+    CHECK_TRUE(harness.network.netns_links["zeek-in"].admin_up);
+}
+
+void test_netns_mtu_recovery_raises_both_ends() {
+    Harness harness;
+    std::string target = "4242";
+    probe::DispatchConfig config = base_config();
+    config.send_error_degrade_threshold = 1;
+    config.veth_mtu = 0;
+    config.resolved_veth_mtu = 1500;
+    config.inherit_mtu_provider = [] { return static_cast<std::uint32_t>(9000); };
+    config.netns_target_provider =
+        [&target](std::string& out, std::string&) {
+            out = target;
+            return true;
+        };
+    std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
+    if (!dispatch) {
+        return;
+    }
+    CHECK_TRUE(dispatch->start().ok());
+    harness.network.set_carrier("zeek-out", true);
+    dispatch->check_once();
+
+    FakeSocket* socket = harness.network.socket(0);
+    if (socket == nullptr) {
+        dispatch->stop();
+        return;
+    }
+    socket->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+    const std::vector<std::uint8_t> frame = make_frame(9000);
+    dispatch->submit(view_of(frame));
+    CHECK_TRUE(wait_until([socket] { return socket->sent_sizes.size() == 1; }));
+
+    harness.network.set_mtu_calls.clear();
+    dispatch->check_once();
+    // 先升对端、再升本端，避免本端大于对端的丢包窗口。
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(2));
+    CHECK_EQ(harness.network.set_mtu_calls[0], std::string("zeek-in=9000@4242"));
+    CHECK_EQ(harness.network.set_mtu_calls[1], std::string("zeek-out=9000"));
+    CHECK_EQ(harness.network.netns_links["zeek-in"].mtu, static_cast<std::uint32_t>(9000));
+    CHECK_EQ(harness.network.links["zeek-out"].mtu, static_cast<std::uint32_t>(9000));
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
+    CHECK_TRUE(status.state == probe::EngineState::kAvailable);
+    CHECK_EQ(status.effective_mtu, static_cast<std::uint32_t>(9000));
+    CHECK_EQ(status.mtu_errors, static_cast<std::uint64_t>(0));
     dispatch->stop();
 }
 
@@ -557,21 +798,19 @@ void test_send_paths_and_counters() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
-    harness.network.set_carrier("suricata-out", true);
     harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
 
-    FakeSocket* dpi = harness.network.socket(0);
-    CHECK_TRUE(dpi != nullptr);
-    if (dpi == nullptr) {
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    CHECK_TRUE(zeek_socket != nullptr);
+    if (zeek_socket == nullptr) {
         dispatch->stop();
         return;
     }
 
     const std::vector<std::uint8_t> frame = make_frame(64);
     dispatch->submit(view_of(frame));
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 1; }));
     // send() 记账早于 on_sent：等 stats 追上再断言，避免偶发少 1（dispatch-repeat 的 flake）。
     const bool first_settled = wait_for_stats(
         harness, [](const probe::StatsSnapshot& current) {
@@ -584,18 +823,18 @@ void test_send_paths_and_counters() {
     CHECK_EQ(snapshot.accepted.packets, static_cast<std::uint64_t>(1));
 
     // kWouldBlock：计 send_error，但不降级。
-    dpi->scripted.push_back(probe::SendStatus::kWouldBlock);
+    zeek_socket->scripted.push_back(probe::SendStatus::kWouldBlock);
     dispatch->submit(view_of(frame));
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 2; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 2; }));
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kAvailable);
 
     // EMSGSIZE 单列 mtu_errors，不计入 send_errors；连续达阈值 → kMtuMismatch。
-    dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
-    dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+    zeek_socket->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+    zeek_socket->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
     dispatch->submit(view_of(frame));
     dispatch->submit(view_of(frame));
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 4; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 4; }));
     dispatch->check_once();
     const bool mtu_settled = wait_for_stats(
         harness, [](const probe::StatsSnapshot& current) {
@@ -606,8 +845,8 @@ void test_send_paths_and_counters() {
     snapshot = harness.stats->snapshot();
     CHECK_EQ(snapshot.engines[0].mtu_errors.packets, static_cast<std::uint64_t>(2));
     CHECK_EQ(snapshot.engines[0].send_errors.packets, static_cast<std::uint64_t>(1));
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kMtuMismatch);
-    CHECK_EQ(dispatch->status(probe::Engine::kDpi).mtu_errors, static_cast<std::uint64_t>(2));
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kMtuMismatch);
+    CHECK_EQ(dispatch->status(probe::Engine::kZeek).mtu_errors, static_cast<std::uint64_t>(2));
     dispatch->stop();
 }
 
@@ -620,27 +859,27 @@ void test_link_errors_reach_send_failing() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
 
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    if (zeek_socket == nullptr) {
         dispatch->stop();
         return;
     }
     const std::vector<std::uint8_t> frame = make_frame(80);
-    dpi->scripted.push_back(probe::SendStatus::kLinkError);
-    dpi->scripted.push_back(probe::SendStatus::kLinkError);
+    zeek_socket->scripted.push_back(probe::SendStatus::kLinkError);
+    zeek_socket->scripted.push_back(probe::SendStatus::kLinkError);
     dispatch->submit(view_of(frame));
     dispatch->submit(view_of(frame));
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 2; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 2; }));
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
-    CHECK_FALSE(dispatch->status(probe::Engine::kDpi).available());
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kSendFailing);
+    CHECK_FALSE(dispatch->status(probe::Engine::kZeek).available());
     dispatch->stop();
 }
 
-void test_unavailable_engines_drop_per_engine() {
+void test_unavailable_engine_drops_as_all_down() {
     Harness harness;
     probe::DispatchConfig config = base_config();
     std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
@@ -648,30 +887,34 @@ void test_unavailable_engines_drop_per_engine() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);  // 只有 dpi 可用
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
 
     const std::vector<std::uint8_t> frame = make_frame(50);
     dispatch->submit(view_of(frame));
-    FakeSocket* dpi = harness.network.socket(0);
-    CHECK_TRUE(wait_until([dpi] { return dpi != nullptr && dpi->sent_sizes.size() == 1; }));
-    const bool settled = wait_for_stats(harness, [](const probe::StatsSnapshot& current) {
-        return current.engines[0].sent.packets >= 1 &&
-               current.engines[1].unavailable_drops.packets >= 1 &&
-               current.engines[2].unavailable_drops.packets >= 1;
-    });
-    CHECK_TRUE(settled);
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket != nullptr && zeek_socket->sent_sizes.size() == 1; }));
+    CHECK_TRUE(wait_for_stats(harness, [](const probe::StatsSnapshot& current) {
+        return current.engines[0].sent.packets >= 1;
+    }));
+
+    // 唯一一路不可用 → 新帧在 submit 入口即计入 all_down_drops。
+    harness.network.set_carrier("zeek-out", false);
+    dispatch->check_once();
+    CHECK_FALSE(dispatch->any_available());
+    const std::uint64_t before = harness.stats->snapshot().all_down_drops.packets;
+    dispatch->submit(view_of(frame));
     const probe::StatsSnapshot snapshot = harness.stats->snapshot();
+    CHECK_EQ(snapshot.all_down_drops.packets, before + 1);
     CHECK_EQ(snapshot.engines[0].sent.packets, static_cast<std::uint64_t>(1));
-    CHECK_EQ(snapshot.engines[1].unavailable_drops.packets, static_cast<std::uint64_t>(1));
-    CHECK_EQ(snapshot.engines[2].unavailable_drops.packets, static_cast<std::uint64_t>(1));
+    CHECK_EQ(snapshot.engines[0].unavailable_drops.packets, static_cast<std::uint64_t>(0));
     dispatch->stop();
 }
 
 void test_all_down_and_queue_limits() {
     Harness harness;
     probe::DispatchConfig config = base_config();
-    config.create_veth = false;  // 三路都不存在 → 全不可用
+    config.create_veth = false;  // 唯一一路不存在 → 全不可用
     config.queue_capacity = 1;
     std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
     if (!dispatch) {
@@ -684,9 +927,9 @@ void test_all_down_and_queue_limits() {
     CHECK_EQ(snapshot.all_down_drops.packets, static_cast<std::uint64_t>(1));
     CHECK_EQ(snapshot.accepted.packets, static_cast<std::uint64_t>(0));
 
-    // 队列满：不启动 worker（不 start），只有 dpi 可用，容量 1 → 1 条入队，其余丢弃。
-    harness.network.preinstall_pair("ndpi-out", "ndpi-in", 1500);
-    harness.network.set_carrier("ndpi-out", true);
+    // 队列满：不启动 worker（不 start），唯一一路可用，容量 1 → 1 条入队，其余丢弃。
+    harness.network.preinstall_pair("zeek-out", "zeek-in", 1500);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
     CHECK_TRUE(dispatch->any_available());
     dispatch->submit(view_of(frame));
@@ -717,28 +960,28 @@ void test_mtu_recovery_grows_local_only() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
 
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    if (zeek_socket == nullptr) {
         dispatch->stop();
         return;
     }
-    dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+    zeek_socket->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
     const std::vector<std::uint8_t> frame = make_frame(9000);
     dispatch->submit(view_of(frame));
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 1; }));
 
     harness.network.set_mtu_calls.clear();
     dispatch->check_once();
     // 恢复只升本端，状态回到可用、mtu_errors 清零。
     CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(1));
     if (!harness.network.set_mtu_calls.empty()) {
-        CHECK_EQ(harness.network.set_mtu_calls[0], std::string("ndpi-out=9000"));
+        CHECK_EQ(harness.network.set_mtu_calls[0], std::string("zeek-out=9000"));
     }
-    CHECK_EQ(harness.network.links["ndpi-in"].mtu, static_cast<std::uint32_t>(1500));
-    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    CHECK_EQ(harness.network.links["zeek-in"].mtu, static_cast<std::uint32_t>(1500));
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
     CHECK_TRUE(status.state == probe::EngineState::kAvailable);
     CHECK_EQ(status.effective_mtu, static_cast<std::uint32_t>(9000));
     CHECK_EQ(status.mtu_errors, static_cast<std::uint64_t>(0));
@@ -757,23 +1000,23 @@ void test_explicit_mtu_disables_recovery() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
 
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    if (zeek_socket == nullptr) {
         dispatch->stop();
         return;
     }
-    dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+    zeek_socket->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
     const std::vector<std::uint8_t> frame = make_frame(9000);
     dispatch->submit(view_of(frame));
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 1; }));
 
     harness.network.set_mtu_calls.clear();
     dispatch->check_once();
     CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(0));
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kMtuMismatch);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kMtuMismatch);
     dispatch->stop();
 }
 
@@ -800,7 +1043,7 @@ void test_veth_status_is_structured() {
             return;
         }
         dispatch->check_once();
-        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).veth_status ==
+        CHECK_TRUE(dispatch->status(probe::Engine::kZeek).veth_status ==
                    probe::VethOpStatus::kPermissionDenied);
     }
     // 设 MTU 失败：记录 io_error，且因提前返回而没有执行 set_up
@@ -814,12 +1057,12 @@ void test_veth_status_is_structured() {
             return;
         }
         dispatch->check_once();
-        const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+        const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
         CHECK_TRUE(status.created_by_program);
         CHECK_TRUE(status.veth_status == probe::VethOpStatus::kIoError);
         // set_mtu 失败即返回：两端都没有被置 up。
-        CHECK_FALSE(harness.network.links["ndpi-out"].admin_up);
-        CHECK_FALSE(harness.network.links["ndpi-in"].admin_up);
+        CHECK_FALSE(harness.network.links["zeek-out"].admin_up);
+        CHECK_FALSE(harness.network.links["zeek-in"].admin_up);
     }
     // 置 up 失败
     {
@@ -830,7 +1073,7 @@ void test_veth_status_is_structured() {
             return;
         }
         dispatch->check_once();
-        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).veth_status ==
+        CHECK_TRUE(dispatch->status(probe::Engine::kZeek).veth_status ==
                    probe::VethOpStatus::kUnsupported);
     }
     // 对端名字被占用
@@ -839,13 +1082,13 @@ void test_veth_status_is_structured() {
         FakeLink occupied;
         occupied.exists = true;
         occupied.admin_up = true;
-        harness.network.links["ndpi-in"] = occupied;
+        harness.network.links["zeek-in"] = occupied;
         std::unique_ptr<probe::IDispatch> dispatch = harness.make(base_config());
         if (!dispatch) {
             return;
         }
         dispatch->check_once();
-        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).veth_status ==
+        CHECK_TRUE(dispatch->status(probe::Engine::kZeek).veth_status ==
                    probe::VethOpStatus::kNameConflict);
     }
     // 失败后成功 → 复位 kOk
@@ -857,11 +1100,11 @@ void test_veth_status_is_structured() {
             return;
         }
         dispatch->check_once();
-        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).veth_status ==
+        CHECK_TRUE(dispatch->status(probe::Engine::kZeek).veth_status ==
                    probe::VethOpStatus::kIoError);
         harness.network.create_status = probe::VethOpStatus::kOk;
         dispatch->check_once();
-        const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+        const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
         CHECK_TRUE(status.created_by_program);
         CHECK_TRUE(status.veth_status == probe::VethOpStatus::kOk);
     }
@@ -878,7 +1121,7 @@ void test_single_end_present_is_not_rebuilt() {
     only_local.carrier = false;
     only_local.peer_resolved = false;
     only_local.mtu = 1500;
-    harness.network.links["ndpi-out"] = only_local;
+    harness.network.links["zeek-out"] = only_local;
 
     probe::DispatchConfig config = base_config();
     std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
@@ -887,20 +1130,12 @@ void test_single_end_present_is_not_rebuilt() {
     }
     dispatch->check_once();
 
-    // 不重建任何 pair，不改 MTU/up，也不删除。
-    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(2));  // 仅另两路
-    for (const std::string& call : harness.network.create_calls) {
-        CHECK_TRUE(call.find("ndpi") == std::string::npos);
-    }
-    // 另两路会被正常创建配置，因此只断言 ndpi 这一路没有被碰过。
-    for (const std::string& call : harness.network.set_mtu_calls) {
-        CHECK_TRUE(call.find("ndpi") == std::string::npos);
-    }
-    for (const std::string& call : harness.network.set_up_calls) {
-        CHECK_TRUE(call.find("ndpi") == std::string::npos);
-    }
-    CHECK_TRUE(harness.network.links.find("ndpi-in") == harness.network.links.end());
-    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    // 不重建 pair，不改 MTU/up，也不删除。
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(0));
+    CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(0));
+    CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(0));
+    CHECK_TRUE(harness.network.links.find("zeek-in") == harness.network.links.end());
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
     CHECK_FALSE(status.available());
     CHECK_FALSE(status.created_by_program);
 }
@@ -915,7 +1150,7 @@ void test_unresolvable_peer_down_is_peer_missing() {
     local_link.peer_resolved = false;
     local_link.index = 10;
     local_link.mtu = 1500;
-    harness.network.links["ndpi-out"] = local_link;
+    harness.network.links["zeek-out"] = local_link;
 
     probe::DispatchConfig config = base_config();
     config.create_veth = false;
@@ -924,12 +1159,12 @@ void test_unresolvable_peer_down_is_peer_missing() {
         return;
     }
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kPeerMissing);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kPeerMissing);
 
     // carrier 起来后不再是 peer_missing（peer 跨 netns 属正常部署）。
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kAvailable);
 }
 
 // §9.1：本端消失后 peer_up_seen / created_by_program 复位，socket 关闭。
@@ -940,15 +1175,15 @@ void test_peer_up_seen_resets_when_local_disappears() {
         return;
     }
     dispatch->check_once();
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
-    probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
     CHECK_TRUE(status.peer_up_seen);
     CHECK_TRUE(status.created_by_program);
 
-    harness.network.remove_link("ndpi-out");
+    harness.network.remove_link("zeek-out");
     dispatch->check_once();
-    status = dispatch->status(probe::Engine::kDpi);
+    status = dispatch->status(probe::Engine::kZeek);
     CHECK_TRUE(status.state == probe::EngineState::kLocalMissing);
     CHECK_FALSE(status.peer_up_seen);
     CHECK_FALSE(status.created_by_program);
@@ -962,21 +1197,21 @@ void test_socket_reopened_when_ifindex_changes() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
     const std::size_t before = harness.network.opened_sockets();
     CHECK_TRUE(before >= 1);
 
     // 模拟"本端被删后重建"：ifindex 变化，socket 必须重新打开。
-    harness.network.links["ndpi-out"].index = 777;
+    harness.network.links["zeek-out"].index = 777;
     dispatch->check_once();
     CHECK_TRUE(harness.network.opened_sockets() > before);
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kAvailable);
 
-    FakeSocket* dpi = harness.network.socket(harness.network.opened_sockets() - 1);
+    FakeSocket* zeek_socket = harness.network.socket(harness.network.opened_sockets() - 1);
     const std::vector<std::uint8_t> frame = make_frame(64);
     dispatch->submit(view_of(frame));
-    CHECK_TRUE(wait_until([dpi] { return dpi != nullptr && dpi->sent_sizes.size() == 1; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket != nullptr && zeek_socket->sent_sizes.size() == 1; }));
     dispatch->stop();
 }
 
@@ -990,33 +1225,27 @@ void test_peer_never_receives_mtu_or_up() {
         return;
     }
     dispatch->check_once();
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
 
-    const char* peers[] = {"ndpi-in", "suricata-in", "zeek-in"};
+    const char* peer = "zeek-in";
     for (const std::string& call : harness.network.set_mtu_calls) {
-        for (const char* peer : peers) {
-            CHECK_TRUE(call.find(peer) == std::string::npos);
-        }
+        CHECK_TRUE(call.find(peer) == std::string::npos);
     }
     for (const std::string& call : harness.network.set_up_calls) {
-        for (const char* peer : peers) {
-            CHECK_TRUE(call.find(peer) == std::string::npos);
-        }
+        CHECK_TRUE(call.find(peer) == std::string::npos);
     }
     // 对端保持创建后的状态。
-    for (const char* peer : peers) {
-        CHECK_FALSE(harness.network.links[peer].admin_up);
-        CHECK_EQ(harness.network.links[peer].mtu, static_cast<std::uint32_t>(1500));
-    }
+    CHECK_FALSE(harness.network.links[peer].admin_up);
+    CHECK_EQ(harness.network.links[peer].mtu, static_cast<std::uint32_t>(1500));
 }
 
 // 对端 MTU 只读提示：只进 detail，不加 API 字段，且不改动对端。
 void test_peer_mtu_hint_goes_to_detail_only() {
     Harness harness;
-    harness.network.preinstall_pair("ndpi-out", "ndpi-in", 9000);
-    harness.network.links["ndpi-in"].mtu = 1500;  // 引擎侧 MTU 更小
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.preinstall_pair("zeek-out", "zeek-in", 9000);
+    harness.network.links["zeek-in"].mtu = 1500;  // 引擎侧 MTU 更小
+    harness.network.set_carrier("zeek-out", true);
     probe::DispatchConfig config = base_config();
     config.create_veth = false;
     std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
@@ -1025,10 +1254,10 @@ void test_peer_mtu_hint_goes_to_detail_only() {
     }
     dispatch->check_once();
 
-    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
     CHECK_TRUE(status.state == probe::EngineState::kAvailable);
     CHECK_TRUE(status.detail.find("MTU") != std::string::npos);
-    CHECK_TRUE(status.detail.find("ndpi-in") != std::string::npos);
+    CHECK_TRUE(status.detail.find("zeek-in") != std::string::npos);
     // 只读：没有对任何一端发起 set_mtu / set_up。
     CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(0));
     CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(0));
@@ -1044,7 +1273,7 @@ void test_send_failing_recovers() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
 
     FakeSocket* first = harness.network.socket(0);
@@ -1061,13 +1290,13 @@ void test_send_failing_recovers() {
 
     // 第一轮：如实报告 kSendFailing（运维可见），此时尚未尝试重开。
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
-    CHECK_FALSE(dispatch->status(probe::Engine::kDpi).available());
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kSendFailing);
+    CHECK_FALSE(dispatch->status(probe::Engine::kZeek).available());
     const std::size_t opened_before = harness.network.opened_sockets();
 
     // 第二轮：重开 socket、清零连续计数 → 回到 kAvailable，且确实换了一个新 socket。
     dispatch->check_once();
-    const probe::EngineStatus recovered = dispatch->status(probe::Engine::kDpi);
+    const probe::EngineStatus recovered = dispatch->status(probe::Engine::kZeek);
     CHECK_TRUE(recovered.state == probe::EngineState::kAvailable);
     CHECK_TRUE(recovered.available());
     CHECK_TRUE(harness.network.opened_sockets() > opened_before);
@@ -1082,7 +1311,7 @@ void test_send_failing_recovers() {
     dispatch->submit(view_of(frame));
     CHECK_TRUE(wait_until([latest] { return latest->sent_sizes.size() >= 2; }));
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kAvailable);
     dispatch->stop();
 }
 
@@ -1100,19 +1329,19 @@ void test_config_retry_after_partial_failure() {
     const std::size_t attempts_before = harness.network.set_mtu_calls.size();
     CHECK_TRUE(attempts_before >= 1);
     // set_mtu 失败即返回，本端不会被置 up。
-    CHECK_FALSE(harness.network.links["ndpi-out"].admin_up);
+    CHECK_FALSE(harness.network.links["zeek-out"].admin_up);
     for (const std::string& call : harness.network.set_up_calls) {
-        CHECK_TRUE(call.find("ndpi-out") == std::string::npos);
+        CHECK_TRUE(call.find("zeek-out") == std::string::npos);
     }
 
     // 故障恢复后，下一次健康检查必须重试并完成配置。
     harness.network.set_mtu_status = probe::VethOpStatus::kOk;
     dispatch->check_once();
     CHECK_TRUE(harness.network.set_mtu_calls.size() > attempts_before);
-    CHECK_TRUE(harness.network.links["ndpi-out"].admin_up);
+    CHECK_TRUE(harness.network.links["zeek-out"].admin_up);
     bool configured_up = false;
     for (const std::string& call : harness.network.set_up_calls) {
-        if (call == "ndpi-out") {
+        if (call == "zeek-out") {
             configured_up = true;
         }
     }
@@ -1129,28 +1358,28 @@ void test_mtu_threshold_precedes_socket_check() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
 
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    if (zeek_socket == nullptr) {
         dispatch->stop();
         return;
     }
     const std::vector<std::uint8_t> frame = make_frame(9000);
     // 两个阈值都达到：1 次 EMSGSIZE + 1 次其它发送失败。
-    dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+    zeek_socket->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
     dispatch->submit(view_of(frame));
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
-    dpi->scripted.push_back(probe::SendStatus::kLinkError);
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 1; }));
+    zeek_socket->scripted.push_back(probe::SendStatus::kLinkError);
     dispatch->submit(view_of(frame));
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 2; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 2; }));
 
     // 让 socket 无法重开（ifindex 变化会触发 reset + 重开），此时仍应报 kMtuMismatch。
     harness.network.fail_open_packet_socket = true;
-    harness.network.links["ndpi-out"].index = 999;
+    harness.network.links["zeek-out"].index = 999;
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kMtuMismatch);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kMtuMismatch);
     dispatch->stop();
 }
 
@@ -1171,21 +1400,21 @@ void test_mtu_recovery_rate_limit_and_growth() {
             return;
         }
         CHECK_TRUE(dispatch->start().ok());
-        harness.network.set_carrier("ndpi-out", true);
+        harness.network.set_carrier("zeek-out", true);
         dispatch->check_once();
-        FakeSocket* dpi = harness.network.socket(0);
-        if (dpi == nullptr) {
+        FakeSocket* zeek_socket = harness.network.socket(0);
+        if (zeek_socket == nullptr) {
             dispatch->stop();
             return;
         }
-        dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+        zeek_socket->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
         const std::vector<std::uint8_t> frame = make_frame(9000);
         dispatch->submit(view_of(frame));
-        CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
+        CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 1; }));
         harness.network.set_mtu_calls.clear();
         dispatch->check_once();
         CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(0));
-        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kMtuMismatch);
+        CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kMtuMismatch);
         dispatch->stop();
     }
     // 2) 限频：刚刚恢复过，再失败一次时不得立刻改写 MTU；5 秒后才允许再升。
@@ -1202,50 +1431,50 @@ void test_mtu_recovery_rate_limit_and_growth() {
             return;
         }
         CHECK_TRUE(dispatch->start().ok());
-        harness.network.set_carrier("ndpi-out", true);
+        harness.network.set_carrier("zeek-out", true);
         dispatch->check_once();
-        FakeSocket* dpi = harness.network.socket(0);
-        if (dpi == nullptr) {
+        FakeSocket* zeek_socket = harness.network.socket(0);
+        if (zeek_socket == nullptr) {
             dispatch->stop();
             return;
         }
         const std::vector<std::uint8_t> frame = make_frame(9000);
-        dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+        zeek_socket->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
         dispatch->submit(view_of(frame));
-        CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
+        CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 1; }));
         dispatch->check_once();  // 第一次恢复：1500 → 9000
-        CHECK_EQ(dispatch->status(probe::Engine::kDpi).effective_mtu,
+        CHECK_EQ(dispatch->status(probe::Engine::kZeek).effective_mtu,
                  static_cast<std::uint32_t>(9000));
 
         // 再次超限，但刚恢复过 → 5 秒内不得写设备。
-        dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+        zeek_socket->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
         const bool second_sent = [&] {
             dispatch->submit(view_of(frame));
-            return wait_until([dpi] { return dpi->sent_sizes.size() == 2; });
+            return wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 2; });
         }();
         if (!second_sent) {
             const probe::StatsSnapshot debug = harness.stats->snapshot();
             std::printf("[dispatch] diag: any_available=%d sent=%zu accepted=%llu all_down=%llu "
                         "queue_drops=%llu sockets=%zu state=%s\n",
-                        dispatch->any_available() ? 1 : 0, dpi->sent_sizes.size(),
+                        dispatch->any_available() ? 1 : 0, zeek_socket->sent_sizes.size(),
                         static_cast<unsigned long long>(debug.accepted.packets),
                         static_cast<unsigned long long>(debug.all_down_drops.packets),
                         static_cast<unsigned long long>(debug.queue_drops.packets),
                         harness.network.opened_sockets(),
-                        probe::engine_state_name(dispatch->status(probe::Engine::kDpi).state));
+                        probe::engine_state_name(dispatch->status(probe::Engine::kZeek).state));
         }
         CHECK_TRUE(second_sent);
         harness.network.set_mtu_calls.clear();
         sampled = 16000;
         dispatch->check_once();
         CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(0));
-        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kMtuMismatch);
+        CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kMtuMismatch);
 
         // 超过 5 秒后允许再次升（16000 > 9000）。
         std::this_thread::sleep_for(std::chrono::milliseconds(5200));
         dispatch->check_once();
         CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(1));
-        CHECK_EQ(dispatch->status(probe::Engine::kDpi).effective_mtu,
+        CHECK_EQ(dispatch->status(probe::Engine::kZeek).effective_mtu,
                  static_cast<std::uint32_t>(16000));
         dispatch->stop();
     }
@@ -1261,17 +1490,17 @@ void test_set_up_failure_retries_without_rebuilding() {
         return;
     }
     dispatch->check_once();
-    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(3));  // 三路各建一次
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(1));  // 唯一一路建一次
     const std::size_t up_calls_before = harness.network.set_up_calls.size();
     CHECK_TRUE(up_calls_before >= 1);  // 确实尝试过 set_up 并失败
-    CHECK_FALSE(harness.network.links["ndpi-out"].admin_up);
+    CHECK_FALSE(harness.network.links["zeek-out"].admin_up);
 
     // 故障清除后：只重试本端配置，绝不能再次 create（否则会撞名/重建链路）。
     harness.network.set_up_status = probe::VethOpStatus::kOk;
     dispatch->check_once();
-    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(3));
+    CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(1));
     CHECK_TRUE(harness.network.set_up_calls.size() > up_calls_before);
-    CHECK_TRUE(harness.network.links["ndpi-out"].admin_up);
+    CHECK_TRUE(harness.network.links["zeek-out"].admin_up);
 }
 
 // A48：用行为证明恢复函数确实把连续计数清零（不是靠恢复后的成功发送顺带清零）。
@@ -1284,25 +1513,25 @@ void test_recovery_starts_counting_from_zero() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
 
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    if (zeek_socket == nullptr) {
         dispatch->stop();
         return;
     }
     const std::vector<std::uint8_t> frame = make_frame(96);
-    dpi->scripted.push_back(probe::SendStatus::kLinkError);
-    dpi->scripted.push_back(probe::SendStatus::kLinkError);
+    zeek_socket->scripted.push_back(probe::SendStatus::kLinkError);
+    zeek_socket->scripted.push_back(probe::SendStatus::kLinkError);
     dispatch->submit(view_of(frame));
     dispatch->submit(view_of(frame));
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 2; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 2; }));
 
     dispatch->check_once();  // 第一轮：如实报 kSendFailing
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kSendFailing);
     dispatch->check_once();  // 第二轮：恢复（重开 socket + 计数清零）
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kAvailable);
 
     FakeSocket* latest = harness.network.socket(harness.network.opened_sockets() - 1);
     if (latest == nullptr) {
@@ -1314,14 +1543,14 @@ void test_recovery_starts_counting_from_zero() {
     dispatch->submit(view_of(frame));
     CHECK_TRUE(wait_until([latest] { return latest->sent_sizes.size() >= 1; }));
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kAvailable);
 
     // 第 2 次失败才降级。
     latest->scripted.push_back(probe::SendStatus::kLinkError);
     dispatch->submit(view_of(frame));
     CHECK_TRUE(wait_until([latest] { return latest->sent_sizes.size() >= 2; }));
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kSendFailing);
     dispatch->stop();
 }
 
@@ -1338,26 +1567,26 @@ void test_mtu_recovery_rejudges_state() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
 
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    if (zeek_socket == nullptr) {
         dispatch->stop();
         return;
     }
-    dpi->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
+    zeek_socket->scripted.push_back(probe::SendStatus::kPayloadTooLarge);
     const std::vector<std::uint8_t> frame = make_frame(9000);
     dispatch->submit(view_of(frame));
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 1; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 1; }));
 
     // MTU 恢复（set_mtu）过程中链路掉 carrier：本轮重判必须看到，不能直接报可用。
     harness.network.on_set_mtu = [&harness] {
-        harness.network.set_carrier("ndpi-out", false);
+        harness.network.set_carrier("zeek-out", false);
     };
     harness.network.set_mtu_calls.clear();
     dispatch->check_once();
-    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
     CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(1));  // 恢复确实执行
     CHECK_EQ(status.effective_mtu, static_cast<std::uint32_t>(9000));
     CHECK_TRUE(status.state == probe::EngineState::kPeerDown);  // 重判看到 carrier=0
@@ -1374,7 +1603,7 @@ void test_detail_wording_distinguishes_three_cases() {
             return;
         }
         dispatch->check_once();
-        const probe::EngineStatus waiting = dispatch->status(probe::Engine::kDpi);
+        const probe::EngineStatus waiting = dispatch->status(probe::Engine::kZeek);
         CHECK_TRUE(waiting.state == probe::EngineState::kPeerWaitUp);
         CHECK_TRUE(waiting.created_by_program);
         CHECK_FALSE(waiting.peer_up_seen);
@@ -1385,7 +1614,7 @@ void test_detail_wording_distinguishes_three_cases() {
     // 2) 复用已有链路、本进程从未见过 up → kPeerDown，但文案说明"无法判断"
     {
         Harness harness;
-        harness.network.preinstall_pair("ndpi-out", "ndpi-in", 1500);
+        harness.network.preinstall_pair("zeek-out", "zeek-in", 1500);
         probe::DispatchConfig config = base_config();
         config.create_veth = false;
         std::unique_ptr<probe::IDispatch> dispatch = harness.make(config);
@@ -1393,7 +1622,7 @@ void test_detail_wording_distinguishes_three_cases() {
             return;
         }
         dispatch->check_once();
-        const probe::EngineStatus reused = dispatch->status(probe::Engine::kDpi);
+        const probe::EngineStatus reused = dispatch->status(probe::Engine::kZeek);
         CHECK_TRUE(reused.state == probe::EngineState::kPeerDown);
         CHECK_FALSE(reused.created_by_program);
         CHECK_FALSE(reused.peer_up_seen);
@@ -1409,12 +1638,12 @@ void test_detail_wording_distinguishes_three_cases() {
             return;
         }
         dispatch->check_once();
-        harness.network.set_carrier("ndpi-out", true);
+        harness.network.set_carrier("zeek-out", true);
         dispatch->check_once();
-        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
-        harness.network.set_carrier("ndpi-out", false);
+        CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kAvailable);
+        harness.network.set_carrier("zeek-out", false);
         dispatch->check_once();
-        const probe::EngineStatus dropped = dispatch->status(probe::Engine::kDpi);
+        const probe::EngineStatus dropped = dispatch->status(probe::Engine::kZeek);
         CHECK_TRUE(dropped.state == probe::EngineState::kPeerDown);
         CHECK_TRUE(dropped.peer_up_seen);
         CHECK_TRUE(dropped.detail.find("had been up in this process") != std::string::npos);
@@ -1433,27 +1662,27 @@ void test_mtu_window_detects_interleaved_loss() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    if (zeek_socket == nullptr) {
         dispatch->stop();
         return;
     }
     constexpr std::size_t kTotal = 1000;
     for (std::size_t index = 0; index < kTotal; ++index) {
         // 每 5 个里 1 个 EMSGSIZE = 20% 失败率，且永远不连续。
-        dpi->scripted.push_back(index % 5 == 4 ? probe::SendStatus::kPayloadTooLarge
+        zeek_socket->scripted.push_back(index % 5 == 4 ? probe::SendStatus::kPayloadTooLarge
                                                : probe::SendStatus::kOk);
     }
     const std::vector<std::uint8_t> frame = make_frame(1200);
     for (std::size_t index = 0; index < kTotal; ++index) {
         dispatch->submit(view_of(frame));
     }
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() >= kTotal; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() >= kTotal; }));
 
     dispatch->check_once();
-    const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+    const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
     CHECK_TRUE(status.state == probe::EngineState::kMtuMismatch);
     CHECK_TRUE(status.detail.find("EMSGSIZE") != std::string::npos);
     CHECK_TRUE(status.detail.find("%") != std::string::npos);
@@ -1477,26 +1706,26 @@ void test_mtu_window_ignores_low_loss_rate() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    if (zeek_socket == nullptr) {
         dispatch->stop();
         return;
     }
     constexpr std::size_t kTotal = 1000;
     for (std::size_t index = 0; index < kTotal; ++index) {
-        dpi->scripted.push_back(index == kTotal / 2 ? probe::SendStatus::kPayloadTooLarge
+        zeek_socket->scripted.push_back(index == kTotal / 2 ? probe::SendStatus::kPayloadTooLarge
                                                     : probe::SendStatus::kOk);
     }
     const std::vector<std::uint8_t> frame = make_frame(1200);
     for (std::size_t index = 0; index < kTotal; ++index) {
         dispatch->submit(view_of(frame));
     }
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() >= kTotal; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() >= kTotal; }));
 
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kAvailable);
     dispatch->stop();
 }
 
@@ -1514,44 +1743,44 @@ void test_mtu_window_resets_after_recovery() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    if (zeek_socket == nullptr) {
         dispatch->stop();
         return;
     }
     constexpr std::size_t kTotal = 1000;
     for (std::size_t index = 0; index < kTotal; ++index) {
-        dpi->scripted.push_back(index % 5 == 4 ? probe::SendStatus::kPayloadTooLarge
+        zeek_socket->scripted.push_back(index % 5 == 4 ? probe::SendStatus::kPayloadTooLarge
                                                : probe::SendStatus::kOk);
     }
     const std::vector<std::uint8_t> frame = make_frame(1200);
     for (std::size_t index = 0; index < kTotal; ++index) {
         dispatch->submit(view_of(frame));
     }
-    CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() >= kTotal; }));
+    CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() >= kTotal; }));
 
     // 触发窗口判定并恢复成功（MTU 升到 9000，窗口清空）。
     harness.network.set_mtu_calls.clear();
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kAvailable);
     CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(1));
-    CHECK_EQ(dispatch->status(probe::Engine::kDpi).effective_mtu,
+    CHECK_EQ(dispatch->status(probe::Engine::kZeek).effective_mtu,
              static_cast<std::uint32_t>(9000));
 
     // 恢复后只来 20 个样本（含 4 个失败，比例 20%）：样本数不足下限，不得再判。
-    const std::size_t before = dpi->sent_sizes.size();
+    const std::size_t before = zeek_socket->sent_sizes.size();
     for (std::size_t index = 0; index < 20; ++index) {
-        dpi->scripted.push_back(index % 5 == 4 ? probe::SendStatus::kPayloadTooLarge
+        zeek_socket->scripted.push_back(index % 5 == 4 ? probe::SendStatus::kPayloadTooLarge
                                                : probe::SendStatus::kOk);
     }
     for (std::size_t index = 0; index < 20; ++index) {
         dispatch->submit(view_of(frame));
     }
-    CHECK_TRUE(wait_until([dpi, before] { return dpi->sent_sizes.size() >= before + 20; }));
+    CHECK_TRUE(wait_until([zeek_socket, before] { return zeek_socket->sent_sizes.size() >= before + 20; }));
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kAvailable);
     dispatch->stop();
 }
 
@@ -1575,25 +1804,25 @@ void test_mtu_window_requires_min_errors() {
             return;
         }
         CHECK_TRUE(dispatch->start().ok());
-        harness.network.set_carrier("ndpi-out", true);
+        harness.network.set_carrier("zeek-out", true);
         dispatch->check_once();
-        FakeSocket* dpi = harness.network.socket(0);
-        if (dpi == nullptr) {
+        FakeSocket* zeek_socket = harness.network.socket(0);
+        if (zeek_socket == nullptr) {
             dispatch->stop();
             return;
         }
         const std::vector<std::uint8_t> frame = make_frame(1200);
-        std::size_t target = dpi->sent_sizes.size() + item.samples;
+        std::size_t target = zeek_socket->sent_sizes.size() + item.samples;
         for (std::size_t index = 0; index < item.samples; ++index) {
-            dpi->scripted.push_back(index < item.failures ? probe::SendStatus::kPayloadTooLarge
+            zeek_socket->scripted.push_back(index < item.failures ? probe::SendStatus::kPayloadTooLarge
                                                           : probe::SendStatus::kOk);
         }
         for (std::size_t index = 0; index < item.samples; ++index) {
             dispatch->submit(view_of(frame));
         }
-        wait_until([dpi, target] { return dpi->sent_sizes.size() >= target; });
+        wait_until([zeek_socket, target] { return zeek_socket->sent_sizes.size() >= target; });
         dispatch->check_once();
-        const bool alert = dispatch->status(probe::Engine::kDpi).state ==
+        const bool alert = dispatch->status(probe::Engine::kZeek).state ==
                            probe::EngineState::kMtuMismatch;
         if (alert != item.expect_alert) {
             std::printf("[dispatch] diag limit: samples=%zu failures=%zu alert=%d\n",
@@ -1622,25 +1851,25 @@ void test_mtu_window_ratio_boundary() {
             return;
         }
         CHECK_TRUE(dispatch->start().ok());
-        harness.network.set_carrier("ndpi-out", true);
+        harness.network.set_carrier("zeek-out", true);
         dispatch->check_once();
-        FakeSocket* dpi = harness.network.socket(0);
-        if (dpi == nullptr) {
+        FakeSocket* zeek_socket = harness.network.socket(0);
+        if (zeek_socket == nullptr) {
             dispatch->stop();
             return;
         }
         const std::vector<std::uint8_t> frame = make_frame(1200);
-        const std::size_t target = dpi->sent_sizes.size() + item.samples;
+        const std::size_t target = zeek_socket->sent_sizes.size() + item.samples;
         for (std::size_t index = 0; index < item.samples; ++index) {
-            dpi->scripted.push_back(index < item.failures ? probe::SendStatus::kPayloadTooLarge
+            zeek_socket->scripted.push_back(index < item.failures ? probe::SendStatus::kPayloadTooLarge
                                                           : probe::SendStatus::kOk);
         }
         for (std::size_t index = 0; index < item.samples; ++index) {
             dispatch->submit(view_of(frame));
         }
-        wait_until([dpi, target] { return dpi->sent_sizes.size() >= target; });
+        wait_until([zeek_socket, target] { return zeek_socket->sent_sizes.size() >= target; });
         dispatch->check_once();
-        const bool alert = dispatch->status(probe::Engine::kDpi).state ==
+        const bool alert = dispatch->status(probe::Engine::kZeek).state ==
                            probe::EngineState::kMtuMismatch;
         if (alert != item.expect_alert) {
             std::printf("[dispatch] diag ratio: samples=%zu failures=%zu alert=%d\n",
@@ -1674,34 +1903,34 @@ void test_mtu_window_evicts_old_samples() {
             return;
         }
         CHECK_TRUE(dispatch->start().ok());
-        harness.network.set_carrier("ndpi-out", true);
+        harness.network.set_carrier("zeek-out", true);
         dispatch->check_once();
-        FakeSocket* dpi = harness.network.socket(0);
-        if (dpi == nullptr) {
+        FakeSocket* zeek_socket = harness.network.socket(0);
+        if (zeek_socket == nullptr) {
             dispatch->stop();
             return;
         }
         const std::vector<std::uint8_t> frame = make_frame(1200);
         const std::size_t total = item.failures + item.successes_after;
-        const std::size_t target = dpi->sent_sizes.size() + total;
+        const std::size_t target = zeek_socket->sent_sizes.size() + total;
         for (std::size_t index = 0; index < total; ++index) {
-            dpi->scripted.push_back(index < item.failures ? probe::SendStatus::kPayloadTooLarge
+            zeek_socket->scripted.push_back(index < item.failures ? probe::SendStatus::kPayloadTooLarge
                                                           : probe::SendStatus::kOk);
         }
         for (std::size_t index = 0; index < total; ++index) {
             dispatch->submit(view_of(frame));
         }
-        const bool sent = wait_until([dpi, target] { return dpi->sent_sizes.size() >= target; });
+        const bool sent = wait_until([zeek_socket, target] { return zeek_socket->sent_sizes.size() >= target; });
         if (!sent) {
             std::printf("[dispatch] diag evict: sent=%zu target=%zu map=%s\\n",
-                        dpi->sent_sizes.size(), target, item.what);
+                        zeek_socket->sent_sizes.size(), target, item.what);
             report_failure(__FILE__, __LINE__, "eviction case did not send all frames");
             dispatch->stop();
             continue;
         }
         dispatch->check_once();
         const bool alert =
-            dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kMtuMismatch;
+            dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kMtuMismatch;
         if (alert != item.expect_alert) {
             std::printf("[dispatch] diag evict: map=%s failures=%zu after=%zu alert=%d\\n",
                         item.what, item.failures, item.successes_after, alert ? 1 : 0);
@@ -1724,46 +1953,46 @@ void test_mtu_window_burst_expires_on_read() {
     std::int64_t fake_now = 1000;
     probe::dispatch_testing::set_monotonic_clock([&fake_now] { return fake_now; });
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    if (zeek_socket == nullptr) {
         probe::dispatch_testing::set_monotonic_clock({});
         dispatch->stop();
         return;
     }
     const std::vector<std::uint8_t> frame = make_frame(1200);
     // 200 次发送、半数为 EMSGSIZE，全部落在同一个"秒"里 → burst 计数 100。
-    std::size_t target = dpi->sent_sizes.size() + 200;
+    std::size_t target = zeek_socket->sent_sizes.size() + 200;
     for (std::size_t index = 0; index < 200; ++index) {
-        dpi->scripted.push_back(index % 2 == 0 ? probe::SendStatus::kPayloadTooLarge
+        zeek_socket->scripted.push_back(index % 2 == 0 ? probe::SendStatus::kPayloadTooLarge
                                                : probe::SendStatus::kOk);
     }
     for (std::size_t index = 0; index < 200; ++index) {
         dispatch->submit(view_of(frame));
     }
-    wait_until([dpi, target] { return dpi->sent_sizes.size() >= target; });
+    wait_until([zeek_socket, target] { return zeek_socket->sent_sizes.size() >= target; });
     dispatch->check_once();
-    const std::string before = dispatch->status(probe::Engine::kDpi).detail;
+    const std::string before = dispatch->status(probe::Engine::kZeek).detail;
     CHECK_TRUE(before.find("100 in last 10s") != std::string::npos);
 
     // 9.5 秒后仍在窗口内
     fake_now += 9500;
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).detail.find("100 in last 10s") !=
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).detail.find("100 in last 10s") !=
                std::string::npos);
 
     // 10.5 秒后：没有新发送，burst 必须失效，不得再写"last 10s 里 100 次"
     fake_now += 1000;
     dispatch->check_once();
-    const std::string expired = dispatch->status(probe::Engine::kDpi).detail;
+    const std::string expired = dispatch->status(probe::Engine::kZeek).detail;
     CHECK_TRUE(expired.find(", 0 in last 10s") != std::string::npos);
     CHECK_TRUE(expired.find("100 in last 10s") == std::string::npos);
 
     // 再静默 30 秒仍然是 0
     fake_now += 30000;
     dispatch->check_once();
-    CHECK_TRUE(dispatch->status(probe::Engine::kDpi).detail.find(", 0 in last 10s") !=
+    CHECK_TRUE(dispatch->status(probe::Engine::kZeek).detail.find(", 0 in last 10s") !=
                std::string::npos);
     probe::dispatch_testing::set_monotonic_clock({});
     dispatch->stop();
@@ -1781,20 +2010,20 @@ void test_mtu_window_concurrent_read_write() {
         return;
     }
     CHECK_TRUE(dispatch->start().ok());
-    harness.network.set_carrier("ndpi-out", true);
+    harness.network.set_carrier("zeek-out", true);
     dispatch->check_once();
-    FakeSocket* dpi = harness.network.socket(0);
-    if (dpi == nullptr) {
+    FakeSocket* zeek_socket = harness.network.socket(0);
+    if (zeek_socket == nullptr) {
         dispatch->stop();
         return;
     }
     const std::vector<std::uint8_t> frame = make_frame(1200);
     constexpr std::size_t kTotal = 800;
-    std::size_t target = dpi->sent_sizes.size() + kTotal;
+    std::size_t target = zeek_socket->sent_sizes.size() + kTotal;
     // 失败率 0.5%（低于 1% 阈值且失败次数 4 < 3? 不，4 >= 3 但比例不足）→ 保证全程 available，
     // 否则一旦判定 kMtuMismatch，worker 会停止发送，后面的断言就失去意义。
     for (std::size_t index = 0; index < kTotal; ++index) {
-        dpi->scripted.push_back(index % 200 == 0 ? probe::SendStatus::kPayloadTooLarge
+        zeek_socket->scripted.push_back(index % 200 == 0 ? probe::SendStatus::kPayloadTooLarge
                                                  : probe::SendStatus::kOk);
     }
     for (std::size_t index = 0; index < kTotal; ++index) {
@@ -1805,29 +2034,29 @@ void test_mtu_window_concurrent_read_write() {
     bool valid_states = true;
     // 硬上限 5 秒：卡住就带着诊断失败，绝不让 ctest 被 20 分钟 job timeout 拖死。
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (dpi->sent_sizes.size() < target &&
+    while (zeek_socket->sent_sizes.size() < target &&
            std::chrono::steady_clock::now() < deadline) {
-        const probe::EngineStatus status = dispatch->status(probe::Engine::kDpi);
+        const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
         valid_states = valid_states &&
                        (status.state == probe::EngineState::kAvailable ||
                         status.state == probe::EngineState::kMtuMismatch ||
                         status.state == probe::EngineState::kSendFailing);
         ++reads;
     }
-    const bool finished = dpi->sent_sizes.size() >= target;
+    const bool finished = zeek_socket->sent_sizes.size() >= target;
     if (!finished || !valid_states) {
         std::printf("[dispatch] diag concurrent: sent=%zu/%zu reads=%zu valid_states=%d "
                     "state=%s\\n",
-                    dpi->sent_sizes.size(), target, reads, valid_states ? 1 : 0,
-                    probe::engine_state_name(dispatch->status(probe::Engine::kDpi).state));
+                    zeek_socket->sent_sizes.size(), target, reads, valid_states ? 1 : 0,
+                    probe::engine_state_name(dispatch->status(probe::Engine::kZeek).state));
     }
     CHECK_TRUE(valid_states);
     CHECK_TRUE(finished);  // 5 秒内必须完成
-    const std::size_t dpi_index = probe::engine_index(probe::Engine::kDpi);
+    const std::size_t zeek_index = probe::engine_index(probe::Engine::kZeek);
     // 等 stats 追上（send() 的记录早于 on_sent），然后再做精确断言。
-    const auto attempts_of = [dpi_index](const probe::StatsSnapshot& snapshot) {
-        return snapshot.engines[dpi_index].sent.packets +
-               snapshot.engines[dpi_index].mtu_errors.packets;
+    const auto attempts_of = [zeek_index](const probe::StatsSnapshot& snapshot) {
+        return snapshot.engines[zeek_index].sent.packets +
+               snapshot.engines[zeek_index].mtu_errors.packets;
     };
     const bool stats_settled = wait_for_stats(harness, [&attempts_of, kTotal](
                                                       const probe::StatsSnapshot& snapshot) {
@@ -1835,14 +2064,14 @@ void test_mtu_window_concurrent_read_write() {
     });
     const probe::StatsSnapshot snapshot = harness.stats->snapshot();
     if (!stats_settled || attempts_of(snapshot) != kTotal ||
-        snapshot.engines[dpi_index].unavailable_drops.packets != 0) {
+        snapshot.engines[zeek_index].unavailable_drops.packets != 0) {
         std::printf("[dispatch] diag concurrent stats: attempts=%llu sent=%llu mtu_errors=%llu "
                     "unavailable=%llu queue_drops=%llu settled=%d\n",
                     static_cast<unsigned long long>(attempts_of(snapshot)),
-                    static_cast<unsigned long long>(snapshot.engines[dpi_index].sent.packets),
-                    static_cast<unsigned long long>(snapshot.engines[dpi_index].mtu_errors.packets),
+                    static_cast<unsigned long long>(snapshot.engines[zeek_index].sent.packets),
+                    static_cast<unsigned long long>(snapshot.engines[zeek_index].mtu_errors.packets),
                     static_cast<unsigned long long>(
-                        snapshot.engines[dpi_index].unavailable_drops.packets),
+                        snapshot.engines[zeek_index].unavailable_drops.packets),
                     static_cast<unsigned long long>(snapshot.queue_drops.packets),
                     stats_settled ? 1 : 0);
     }
@@ -1850,7 +2079,7 @@ void test_mtu_window_concurrent_read_write() {
     // 每个发送尝试都必须有归属：kOk 进 sent、EMSGSIZE 进 mtu_errors；总和必须精确等于 kTotal。
     CHECK_EQ(attempts_of(snapshot), static_cast<std::uint64_t>(kTotal));
     // 全程应保持 available：任何 unavailable_drops / queue_drops 都说明中途被判为不可用或队列溢出。
-    CHECK_EQ(snapshot.engines[dpi_index].unavailable_drops.packets,
+    CHECK_EQ(snapshot.engines[zeek_index].unavailable_drops.packets,
              static_cast<std::uint64_t>(0));
     CHECK_EQ(snapshot.queue_drops.packets, static_cast<std::uint64_t>(0));
     dispatch->stop();
@@ -1870,7 +2099,7 @@ void test_stop_is_bounded_and_repeatable() {
             return;
         }
         CHECK_TRUE(dispatch->start().ok());
-        harness.network.set_carrier("ndpi-out", true);
+        harness.network.set_carrier("zeek-out", true);
         dispatch->check_once();
         dispatch->submit(view_of(make_frame(64)));
         const auto begin = std::chrono::steady_clock::now();
@@ -1901,14 +2130,14 @@ void test_send_failing_logs_with_rate_limit() {
             return;
         }
         CHECK_TRUE(dispatch->start().ok());
-        harness.network.set_carrier("ndpi-out", true);
+        harness.network.set_carrier("zeek-out", true);
         dispatch->check_once();
-        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
+        CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kSendFailing);
         const std::string needle = "entered send_failing: cannot open send socket";
         CHECK_EQ(harness.capture.count(probe::LogLevel::kError, needle),
                  static_cast<std::size_t>(1));
-        CHECK_TRUE(harness.capture.count(probe::LogLevel::kError, "engine dpi") >= 1);
-        CHECK_TRUE(harness.capture.count(probe::LogLevel::kError, "veth ndpi-out") >= 1);
+        CHECK_TRUE(harness.capture.count(probe::LogLevel::kError, "engine zeek") >= 1);
+        CHECK_TRUE(harness.capture.count(probe::LogLevel::kError, "veth zeek-out") >= 1);
         // 限频：状态照常每轮成立，但日志不刷屏。
         dispatch->check_once();
         dispatch->check_once();
@@ -1927,22 +2156,22 @@ void test_send_failing_logs_with_rate_limit() {
             return;
         }
         CHECK_TRUE(dispatch->start().ok());
-        harness.network.set_carrier("ndpi-out", true);
+        harness.network.set_carrier("zeek-out", true);
         dispatch->check_once();
-        FakeSocket* dpi = harness.network.socket(0);
-        if (dpi == nullptr) {
+        FakeSocket* zeek_socket = harness.network.socket(0);
+        if (zeek_socket == nullptr) {
             dispatch->stop();
             return;
         }
         const std::vector<std::uint8_t> frame = make_frame(96);
-        dpi->scripted.push_back(probe::SendStatus::kLinkError);
-        dpi->scripted.push_back(probe::SendStatus::kLinkError);
+        zeek_socket->scripted.push_back(probe::SendStatus::kLinkError);
+        zeek_socket->scripted.push_back(probe::SendStatus::kLinkError);
         dispatch->submit(view_of(frame));
         dispatch->submit(view_of(frame));
-        CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 2; }));
+        CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 2; }));
 
         dispatch->check_once();
-        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
+        CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kSendFailing);
         const std::string needle =
             "entered send_failing: consecutive send failures reached threshold";
         CHECK_EQ(harness.capture.count(probe::LogLevel::kError, needle),
@@ -1950,8 +2179,8 @@ void test_send_failing_logs_with_rate_limit() {
         CHECK_TRUE(harness.capture.count(probe::LogLevel::kError, "consecutive_send_errors=2") >= 1);
 
         dispatch->check_once();  // 恢复成功
-        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kAvailable);
-        CHECK_TRUE(harness.capture.count_any_level("send side recovered on ndpi-out") >= 1);
+        CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kAvailable);
+        CHECK_TRUE(harness.capture.count_any_level("send side recovered on zeek-out") >= 1);
         dispatch->stop();
     }
     // 分支 3：重开 socket 失败
@@ -1964,24 +2193,24 @@ void test_send_failing_logs_with_rate_limit() {
             return;
         }
         CHECK_TRUE(dispatch->start().ok());
-        harness.network.set_carrier("ndpi-out", true);
+        harness.network.set_carrier("zeek-out", true);
         dispatch->check_once();
-        FakeSocket* dpi = harness.network.socket(0);
-        if (dpi == nullptr) {
+        FakeSocket* zeek_socket = harness.network.socket(0);
+        if (zeek_socket == nullptr) {
             dispatch->stop();
             return;
         }
         const std::vector<std::uint8_t> frame = make_frame(96);
-        dpi->scripted.push_back(probe::SendStatus::kLinkError);
-        dpi->scripted.push_back(probe::SendStatus::kLinkError);
+        zeek_socket->scripted.push_back(probe::SendStatus::kLinkError);
+        zeek_socket->scripted.push_back(probe::SendStatus::kLinkError);
         dispatch->submit(view_of(frame));
         dispatch->submit(view_of(frame));
-        CHECK_TRUE(wait_until([dpi] { return dpi->sent_sizes.size() == 2; }));
+        CHECK_TRUE(wait_until([zeek_socket] { return zeek_socket->sent_sizes.size() == 2; }));
         dispatch->check_once();  // 首次：分支 2 日志，置"待重试"标记
         // 让重开必然失败，再判一轮 → 分支 3
         harness.network.fail_open_packet_socket = true;
         dispatch->check_once();
-        CHECK_TRUE(dispatch->status(probe::Engine::kDpi).state == probe::EngineState::kSendFailing);
+        CHECK_TRUE(dispatch->status(probe::Engine::kZeek).state == probe::EngineState::kSendFailing);
         const std::string needle = "entered send_failing: send socket reopen failed";
         CHECK_EQ(harness.capture.count(probe::LogLevel::kError, needle),
                  static_cast<std::size_t>(1));
@@ -2034,10 +2263,21 @@ int main() {
     run_case("test_create_disabled_reports_local_missing", &test_create_disabled_reports_local_missing);
     run_case("test_peer_name_taken_blocks_creation", &test_peer_name_taken_blocks_creation);
     run_case("test_admin_down_and_carrier_loss", &test_admin_down_and_carrier_loss);
-    run_case("test_create_failure_degrades_only_that_engine", &test_create_failure_degrades_only_that_engine);
+    run_case("test_create_failure_degrades_engine", &test_create_failure_degrades_engine);
+    run_case("test_netns_creates_peer_inside_and_configures_both",
+             &test_netns_creates_peer_inside_and_configures_both);
+    run_case("test_netns_target_unavailable_retries", &test_netns_target_unavailable_retries);
+    run_case("test_netns_carrier_down_is_not_peer_missing",
+             &test_netns_carrier_down_is_not_peer_missing);
+    run_case("test_netns_recreates_pair_after_netns_death",
+             &test_netns_recreates_pair_after_netns_death);
+    run_case("test_netns_peer_config_retries_without_rebuilding",
+             &test_netns_peer_config_retries_without_rebuilding);
+    run_case("test_netns_mtu_recovery_raises_both_ends",
+             &test_netns_mtu_recovery_raises_both_ends);
     run_case("test_send_paths_and_counters", &test_send_paths_and_counters);
     run_case("test_link_errors_reach_send_failing", &test_link_errors_reach_send_failing);
-    run_case("test_unavailable_engines_drop_per_engine", &test_unavailable_engines_drop_per_engine);
+    run_case("test_unavailable_engine_drops_as_all_down", &test_unavailable_engine_drops_as_all_down);
     run_case("test_all_down_and_queue_limits", &test_all_down_and_queue_limits);
     run_case("test_mtu_recovery_grows_local_only", &test_mtu_recovery_grows_local_only);
     run_case("test_explicit_mtu_disables_recovery", &test_explicit_mtu_disables_recovery);

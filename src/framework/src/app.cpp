@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <ctime>
 #include <exception>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -19,6 +20,54 @@ namespace probe {
 namespace {
 
 constexpr long kShutdownPollNs = 200L * 1000L * 1000L;
+
+std::string trim_whitespace(const std::string& text) {
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return {};
+    }
+    const auto last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+bool is_positive_pid(const std::string& text) {
+    if (text.empty()) {
+        return false;
+    }
+    for (const char c : text) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    return text.find_first_not_of('0') != std::string::npos;
+}
+
+// 每次 ensure 重新读取 pidfile，容器重启换 PID 后自动指向新 netns。
+bool read_netns_target(const std::string& literal, const std::string& pidfile,
+                       std::string& target, std::string& error) {
+    if (!literal.empty()) {
+        target = literal;
+        return true;
+    }
+    std::ifstream input(pidfile);
+    if (!input) {
+        error = "cannot read netns pidfile: " + pidfile;
+        return false;
+    }
+    std::string text;
+    std::getline(input, text);
+    text = trim_whitespace(text);
+    if (text.empty()) {
+        error = "netns pidfile is empty: " + pidfile;
+        return false;
+    }
+    if (!is_positive_pid(text)) {
+        error = "netns pidfile must contain a positive PID: " + pidfile;
+        return false;
+    }
+    target = text;
+    return true;
+}
 
 }  // namespace
 
@@ -101,6 +150,23 @@ bool App::initialize(std::string& error) {
                 "mtu: capture=" + std::to_string(mtu_resolution.capture_mtu) + " veth=" +
                     std::to_string(mtu_resolution.veth_mtu) +
                     (mtu_resolution.inherit ? " (inherit)" : " (explicit)"));
+
+    // 单引擎（zeek）：配置了 netns 时，由 dispatch 把对端建入容器 netns 并配置 MTU/up。
+    const auto& zeek_endpoint =
+        config_.dispatch.endpoints[engine_index(Engine::kZeek)];
+    if (!zeek_endpoint.netns.empty() || !zeek_endpoint.netns_pidfile.empty()) {
+        const std::string literal = zeek_endpoint.netns;
+        const std::string pidfile = zeek_endpoint.netns_pidfile;
+        config_.dispatch.netns_target_provider =
+            [literal, pidfile](std::string& target, std::string& provider_error) {
+                return read_netns_target(literal, pidfile, target, provider_error);
+            };
+        logger_.log(LogLevel::kInfo,
+                    "dispatch: zeek peer " + zeek_endpoint.peer +
+                        " will be created in container netns (" +
+                        (literal.empty() ? "pidfile " + pidfile : "target " + literal) +
+                        "); peer MTU/up managed by program");
+    }
 
     dispatch_ = create_dispatch(config_.dispatch, *network_, *stats_, logger_, error);
     if (!dispatch_) {
