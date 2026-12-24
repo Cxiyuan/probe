@@ -60,7 +60,10 @@ jobs:
           curl -fsSL -o "${RUNNER_TEMP}/gitleaks.tar.gz" \
             "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_x64.tar.gz"
           tar -xzf "${RUNNER_TEMP}/gitleaks.tar.gz" -C "${RUNNER_TEMP}" gitleaks
-          "${RUNNER_TEMP}/gitleaks" git --config .gitleaks.toml --redact --verbose .
+          # gitleaks 默认追加 --all，会扫描 fetch-depth: 0 拉取的所有并行分支；
+          # 限定当前 checkout 可达的历史，避免无关分支的测试用假密钥弄红本 ref。
+          "${RUNNER_TEMP}/gitleaks" git --config .gitleaks.toml --redact --verbose \
+            --log-opts="HEAD" .
 
   e2e-veth-probe:
     name: e2e-veth-probe (non-blocking)
