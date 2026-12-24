@@ -67,8 +67,9 @@ bool parse_cli(int argc, char** argv, CliOptions& options, std::string& error);
 // PROBE_API_TOKEN 非空时覆盖 api.token。
 bool load_config(const CliOptions& options, AppConfig& config, std::string& error);
 
-// 只读校验一个配置文件：解析 + schema/取值校验，不创建目录、不生成默认文件、
-// 不打开数据库、不检查 root。失败返回 false 并写入 error。
+// 只读校验一个配置文件：解析 + schema/取值校验，并应用非空 PROBE_API_TOKEN 覆盖
+// （与 load_config 一致）；不创建目录、不生成默认文件、不打开数据库、不检查 root。
+// 失败返回 false 并写入 error。
 bool check_config_file(const std::string& path, std::string& error);
 
 // 用法文本，以换行结尾。

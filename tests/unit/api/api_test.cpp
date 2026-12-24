@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -167,6 +168,7 @@ class FakeDispatch final : public probe::IDispatch {
 public:
     std::array<probe::EngineStatus, probe::kEngineCount> statuses{};
     int check_calls = 0;
+    bool fail_check_once = false;
 
     probe::OpResult start() override { return probe::OpResult::success(); }
     void stop() override {}
@@ -175,7 +177,12 @@ public:
         const std::size_t index = probe::engine_index(engine);
         return index < probe::kEngineCount ? statuses[index] : probe::EngineStatus{};
     }
-    void check_once() override { ++check_calls; }
+    void check_once() override {
+        ++check_calls;
+        if (fail_check_once) {
+            throw std::runtime_error("check_once failed");
+        }
+    }
     bool any_available() const noexcept override { return true; }
 };
 
@@ -550,6 +557,15 @@ void test_engine_check(Fixture& fixture) {
     const Response wrong_method = request(fixture, "GET", "/api/v1/engines/zeek/check");
     CHECK_EQ(wrong_method.status, 405);
     CHECK_TRUE(wrong_method.allow_header.find("POST") != std::string::npos);
+
+    // check_once 抛异常必须映射为 500 internal_error。
+    fixture.dispatch.fail_check_once = true;
+    const Response failed = request(fixture, "POST", "/api/v1/engines/zeek/check");
+    CHECK_EQ(failed.status, 500);
+    const Json failed_body = parse_body(failed);
+    CHECK_EQ(failed_body["error"]["code"].get<std::string>(),
+             std::string("internal_error"));
+    fixture.dispatch.fail_check_once = false;
 }
 
 void test_bearer_auth() {

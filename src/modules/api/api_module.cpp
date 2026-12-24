@@ -262,14 +262,19 @@ private:
                     std::string("method not allowed; allowed: ") + allow);
     }
 
-    // 定长比较，避免按字节提前返回泄露 token 前缀。
+    // 定长比较：不按长度提前返回，避免用响应时间探测 token 长度/前缀。
     static bool constant_time_equal(const std::string& left, const std::string& right) {
-        if (left.size() != right.size()) {
-            return false;
-        }
-        unsigned char difference = 0;
-        for (std::size_t i = 0; i < left.size(); ++i) {
-            difference |= static_cast<unsigned char>(left[i] ^ right[i]);
+        constexpr std::size_t kMaxTokenLength = 512;  // validate_config 的上限
+        unsigned char difference =
+            static_cast<unsigned char>(left.size() == right.size() ? 0 : 1);
+        for (std::size_t i = 0; i < kMaxTokenLength; ++i) {
+            const unsigned char left_byte =
+                i < left.size() ? static_cast<unsigned char>(left[i])
+                                : static_cast<unsigned char>(0);
+            const unsigned char right_byte =
+                i < right.size() ? static_cast<unsigned char>(right[i])
+                                 : static_cast<unsigned char>(0);
+            difference |= static_cast<unsigned char>(left_byte ^ right_byte);
         }
         return difference == 0;
     }

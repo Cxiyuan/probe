@@ -571,7 +571,35 @@ void test_config_json_output() {
     CHECK(parsed.at("platform").at("sysfs_root") == "/sys");
 }
 
+// 测试结束时恢复调用者的 PROBE_API_TOKEN，避免污染同进程后续用例/外部环境。
+class ScopedEnv {
+public:
+    explicit ScopedEnv(const char* name) : name_(name) {
+        const char* value = std::getenv(name);
+        if (value != nullptr) {
+            had_value_ = true;
+            value_ = value;
+        }
+    }
+    ~ScopedEnv() {
+        if (had_value_) {
+            setenv(name_.c_str(), value_.c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    std::string name_;
+    std::string value_;
+    bool had_value_ = false;
+};
+
 void test_check_config_file() {
+    ScopedEnv env_guard("PROBE_API_TOKEN");
+    unsetenv("PROBE_API_TOKEN");
     std::error_code ec;
     const auto should_not_exist =
         std::filesystem::current_path() / "probe-check-config-should-not-exist";
@@ -603,6 +631,34 @@ void test_check_config_file() {
     CHECK(!error.empty());
     std::filesystem::remove(unknown_key);
 
+    // 非法 JSON。
+    const auto malformed = write_temp_config(
+        "probe-check-config-malformed.json", R"json({"capture":)json");
+    error.clear();
+    CHECK(!probe::check_config_file(malformed.string(), error));
+    CHECK(error.find("config parse error") != std::string::npos);
+    std::filesystem::remove(malformed);
+
+    // 非空 env 覆盖文件 token：短 env 即使文件合法也必须失败。
+    const auto env_file = write_temp_config(
+        "probe-check-config-env.json",
+        R"json({"capture":{"interface":"any"},"api":{"token":"testtesttesttest"}})json");
+    setenv("PROBE_API_TOKEN", "short", 1);
+    error.clear();
+    CHECK(!probe::check_config_file(env_file.string(), error));
+    CHECK(error.find("api.token") != std::string::npos);
+
+    // 非空 env 可覆盖文件中的非法 token（与 load_config 一致）。
+    const auto file_short = write_temp_config(
+        "probe-check-config-env-override.json", R"json({"api":{"token":"short"}})json");
+    setenv("PROBE_API_TOKEN", "envtestenvtesten", 1);
+    error.clear();
+    CHECK(probe::check_config_file(file_short.string(), error));
+    CHECK(error.empty());
+    unsetenv("PROBE_API_TOKEN");
+    std::filesystem::remove(env_file);
+    std::filesystem::remove(file_short);
+
     // 文件不存在。
     error.clear();
     CHECK(!probe::check_config_file("/nonexistent/probe-config.json", error));
@@ -612,6 +668,8 @@ void test_check_config_file() {
 }
 
 void test_api_token_env_override() {
+    ScopedEnv env_guard("PROBE_API_TOKEN");
+    unsetenv("PROBE_API_TOKEN");
     const auto data_dir = std::filesystem::current_path() / "probe-framework-token-data";
     std::error_code ec;
     std::filesystem::remove_all(data_dir, ec);
@@ -634,6 +692,29 @@ void test_api_token_env_override() {
     error.clear();
     CHECK(probe::load_config(options, config, error));
     CHECK(config.api.token == "testtesttesttest");
+    unsetenv("PROBE_API_TOKEN");
+
+    // 非法 env 必须被拒绝：长度、空白、非 ASCII、超长。
+    setenv("PROBE_API_TOKEN", "short", 1);
+    error.clear();
+    CHECK(!probe::load_config(options, config, error));
+    CHECK(error.find("api.token") != std::string::npos);
+
+    setenv("PROBE_API_TOKEN", "envtest envtesten", 1);
+    error.clear();
+    CHECK(!probe::load_config(options, config, error));
+    CHECK(error.find("api.token") != std::string::npos);
+
+    setenv("PROBE_API_TOKEN", "envtest\xC3\xA9testenv", 1);
+    error.clear();
+    CHECK(!probe::load_config(options, config, error));
+    CHECK(error.find("api.token") != std::string::npos);
+
+    const std::string long_token(513, 'a');
+    setenv("PROBE_API_TOKEN", long_token.c_str(), 1);
+    error.clear();
+    CHECK(!probe::load_config(options, config, error));
+    CHECK(error.find("api.token") != std::string::npos);
     unsetenv("PROBE_API_TOKEN");
 
     std::filesystem::remove(path);

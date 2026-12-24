@@ -879,7 +879,17 @@ bool check_config_file(const std::string& path, std::string& error) {
 
     AppConfig config;
     std::string detail;
-    if (!apply_json(root, config, detail) || !validate_config(config, detail)) {
+    if (!apply_json(root, config, detail)) {
+        error = path + ": " + detail;
+        return false;
+    }
+    // 与 load_config 保持一致：非空 PROBE_API_TOKEN 覆盖文件中的 token，
+    // 让部署前预检覆盖环境变量注入场景。
+    const char* env_token = std::getenv("PROBE_API_TOKEN");
+    if (env_token != nullptr && env_token[0] != '\0') {
+        config.api.token = env_token;
+    }
+    if (!validate_config(config, detail)) {
         error = path + ": " + detail;
         return false;
     }
@@ -898,7 +908,8 @@ std::string usage_text() {
         "  --sysfs-root <path>    sysfs root used by interface probes (default: /sys)\n"
         "  --log-level <level>    trace|debug|info|warn|error (default: info)\n"
         "  --print-config         Print effective configuration as JSON and exit (token redacted)\n"
-        "  --check-config <path>  Validate a config file and exit (no dirs/db, no root required)\n"
+        "  --check-config <path>  Validate a config file (incl. PROBE_API_TOKEN) and exit\n"
+        "                         (no dirs/db, no root required)\n"
         "  --version              Print version and exit\n"
         "  -h, --help             Show this help and exit\n"
         "\n"

@@ -21,7 +21,8 @@
 - P1 增补（管理后台依赖，均为加法，`contract-v1.4.0` 不变）：
   - `GET /api/v1/config/effective`：返回启动时合并后的有效配置；启用鉴权时
     `api.token` 脱敏为 `<redacted>`，响应含 `redacted=true` 与 `auth_enabled`。
-  - `probe --check-config <path>`：只解析/校验配置文件，不建目录、不建库、不要求 root。
+  - `probe --check-config <path>`：只解析/校验配置（含非空 `PROBE_API_TOKEN` 覆盖），
+    不建目录、不建库、不要求 root；合法 exit 0，非法 exit 2。
   - `POST /api/v1/engines/zeek/check`：立即执行一次 `check_once()` 并返回最新引擎状态。
   - 本地 API 可选 Bearer 鉴权：配置 `api.token` 或环境变量 `PROBE_API_TOKEN`（非空覆盖）。
     设置后所有 `/api/v1/*` 请求必须带 `Authorization: Bearer <token>`；默认空值保持无鉴权，
