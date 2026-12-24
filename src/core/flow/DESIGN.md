@@ -15,51 +15,57 @@
 - `src/modules/filter/filter_module.cpp` 构建不可变规则快照；热更新通过原子替换，现有语义可复用。
 - 单 capture 线程；`dispatch` 已有队列/健康/MTU 处理，不能在其前面引入阻塞分配。
 
-## 3. 流 key（草案）
+## 3. 流 key（按 ADR 已定语义）
 
-canonical 5-tuple：
+ADR §3.4 的规范五元组是 `{proto, endpoint A(IP,port), endpoint B(IP,port)}`，端点按稳定顺序规范化；已解析 VLAN 时把 **VLAN ID** 作为附加维度；即使 v1 单 capture 接口，也保留 **capture ifindex/session** 维度，避免未来多接口串流。
 
 ```text
-(src_ip, dst_ip, src_port, dst_port, protocol)
+(capture_ifindex/session, optional vlan_id, proto, endpoint A(IP,port), endpoint B(IP,port))
 ```
 
-- 对每个包解析两个方向；按确定性顺序归一化（例如按 IP/端口排序，或固定“较小端为 src”），使 A→B 与 B→A 映射到同一 key。
-- ICMP/无端口协议：`src_port=dst_port=0`，用 type/code 作为扩展（是否纳入 key 由 WP0 定）；不得把不同 ICMP 流误合并。
-- VLAN：单层 802.1Q 沿用现有解析；QinQ/非 IPv4 按现有策略。
-- 分片：首片可解析端口；非首片不能解析端口。候选策略：
-  - A. 非首片丢弃（最保守，可能影响大包）；
-  - B. 用 IP-only 伪流（可能误合并）；
-  - C. 分片重组（v1 不做）。
-  WP0 必须选一个并说明对 Zeek/Suricata 的影响；不能“读不懂就放行”。
+- canonical 化只用于**流身份**，不改变规则语义；规则仍按 client/server 语义评估（见第 5 节）。
+- 首包可以是正向或回程：回程首包通过交换五元组匹配规则并建流，后续正向包复用该流。
+- 非 TCP/UDP（含 ICMP）：按 ADR 4.6，v1 **不做 ICMP 流表**，只允许 `proto=any` 且 `dst_port=any` 的规则逐包放行副本；不扩展 type/code 规则字段。若未来扩展，type/code 只能进流 key 防串流，不能作为 v1 规则字段。
+- VLAN：单层 802.1Q 沿用现有解析；QinQ/IPv6/VXLAN 不在 v1。
+- IPv4 分片：按 ADR §3.4 做**有界分片关联**，不是“非首片直接丢”或“IP-only 伪流”。分片键 `(capture ifindex/session, VLAN ID, src, dst, proto, ip_id)`；非首分片在首分片到达前进入有界短窗口缓存，首片判定后统一放行/丢弃；超时或缓存溢出丢弃副本并审计。**任何未关联分片不得进入 fan-out（fail-closed）。** 只留缓存大小/超时等实现参数给 WP0。
 - 畸形 IPv4：不建流、不命中（沿用现有 `kMalformedIpv4` 策略）。
 
 ## 4. 流表与生命周期
 
-- 每个 flow 保存：key、首次/最后时间、方向状态、规则快照 generation、决策（allow/deny）、计数。
+- 每个 flow 保存：key（含 ifindex/session、VLAN）、首次/最后时间、方向状态、决策（allow/deny）、计数；规则热加载不要求把 snapshot generation 存进 flow。
 - 首包：按当前规则快照决策；反向包：先查表，命中则复用决策；不重复跑规则。
-- 超时（建议默认，WP0 实测/可配置）：
-  - TCP：300 秒（长连接可续期；FIN/RST 后可缩短）
-  - UDP：30 秒
-  - ICMP：30 秒
-  - 非 TCP/UDP：按协议/配置
-- 规则热更新：快照 generation 变化后，旧流在下个包重新决策或整体失效；不能继续用旧 allow 绕过新规则。
-- 容量：最大 flow 数、每流内存、全局内存上限；满时淘汰（LRU/clock），淘汰必须审计；不得无限增长。
-- 并发：v1 单 capture 线程可无锁；健康/统计读取用原子/快照。若未来多 worker，需分片锁，不能全局大锁。
+- **已允许流**：保持到 idle timeout，活跃包刷新；规则删除不主动拆已建流。这是 ADR §3.4 的已 Accepted 语义，避免半流中断。
+- **deny cache**：流一旦拒绝，进入有界短超时 deny cache，避免每包重算；规则热加载时**清空 deny cache**，让新规则尽快生效。新流立即使用新规则。
+- **规则快照失败**：保留旧快照并告警；不得静默切换到空规则/全放行。
+- 超时（建议默认，WP0 实测/可配置）：TCP/UDP/其它协议的空闲超时；probe 流超时应**不小于 Suricata 对应 flow timeout**，避免 Suricata 还在跟踪时 probe 先拆流。具体默认值由 WP0 定，不把建议值写成已验收。
+- 容量：`max_flows` 与内存字节上限；按 idle/LRU 淘汰；淘汰后下一包可重建（回程包也能重建）；不得无限增长。
+- **容量耗尽默认**：新流 **fail-closed + 审计**，已有流继续；是否允许 fail-open 由配置决定，WP1 固化默认值并测试。
+- **筛选器内部错误默认**：不得阻塞 capture；进入 degraded 并**全量放行副本（fail-open）+ 审计/告警**，可配置 fail-closed；默认值 WP1 固化并测试。与“容量耗尽新流 fail-closed”分开，不能混成一个策略。
+- 并发：v1 单 capture 线程可无锁；健康/统计读取用原子/快照；若未来多 capture 线程，按流键分片，包路径不得持有全局锁。
 
-## 5. 规则语义（双向）
+## 5. 规则语义（双向，按 1A/ADR）
 
-现有规则：`src_ip`、`dst_ip`、`dst_port`、`proto`，规则内 AND、规则间 OR。双向筛选建议：
+现有规则：`src_ip`、`dst_ip`、`dst_port`、`proto`，规则内 AND、规则间 OR；不新增 `src_port`。字段解释固定为：
 
-1. 解析包的真实方向字段。
-2. 生成 canonical key；用 canonical 方向评估规则（或对正/反两个方向各评估一次，任一命中即 allow）。
-3. 同一 flow 的反向包直接复用首包决策。
+- `src_ip` = 客户端 IP
+- `dst_ip` = 服务端 IP
+- `dst_port` = 服务端端口
+- `proto` = 协议
 
-必须明确：
+匹配必须按 **client/server 语义做正向 + 交换五元组回程两次评估**，任一命中即允许该流：
 
-- 规则 `src_ip=A, dst_ip=B, dst_port=443` 是否意味着 B→A 也放行？按“流级双向”语义应为是；需在契约/文档写清。
-- 只有源端口/目的端口单边规则时，反向匹配如何映射；不能把源端口当目的端口误匹配。
-- 规则表为空：沿用 `default_allow_when_empty`，但流表仍可建（用于统计）或不建（性能）；需定。
-- 全通配规则、非 IPv4、畸形包策略与现有测试保持一致。
+1. 正向（客户端 → 服务端）：包源 IP ∈ `src_cidr`、包目的 IP ∈ `dst_cidr`、包目的端口 == `dst_port`、`proto` 匹配。
+2. 回程（服务端 → 客户端）：包源 IP ∈ `dst_cidr`、包目的 IP ∈ `src_cidr`、包源端口 == `dst_port`、`proto` 匹配。
+3. 同一 flow 的反向包直接复用首包决策；首包可以是正向或回程。
+
+**canonical key 只用于流表身份，不能按排序后的 canonical 方向评估规则**；否则 `any`/CIDR 组合会把客户端/服务端语义弄错。`any` 字段保持通配：例如 `(any, 10.0.0.1, 443)` 同时匹配 `* → 10.0.0.1:443` 和 `10.0.0.1:443 → *`。
+
+其他：
+
+- 规则表为空：沿用 `default_allow_when_empty`；流表是否建用于统计由性能结论定，但不得改变放行语义。
+- 全通配规则、非 IPv4、畸形包策略与现有测试一致。
+- ICMP 仅 any 规则逐包放行；不做 ICMP 流表，不扩展 type/code 规则字段。
+- 存量规则不改写；行为从“单向匹配”变为“命中后整条流双向放行”，这是已 Accepted 的有意变更。
 
 ## 6. 性能验证
 
@@ -82,18 +88,21 @@ canonical 5-tuple：
 
 ## 8. WP0 退出标准
 
-- [ ] canonical key/双向规则语义冻结到可实现。
-- [ ] 分片/ICMP/非 IPv4/畸形策略明确，且不产生绕过。
-- [ ] 超时/容量/淘汰/规则热更新策略明确。
+- [ ] canonical key（含 ifindex/session、VLAN）与双向规则语义按 ADR 冻结到可实现。
+- [ ] 分片关联（键/缓存/fail-closed）按 ADR 落地；只留缓存大小/超时参数。
+- [ ] ICMP 仅 any 规则、非 IPv4/畸形策略明确，且不产生绕过。
+- [ ] 超时/容量/淘汰/deny cache/热加载语义符合 ADR；不重开已 Accepted 决策。
+- [ ] 容量耗尽（新流 fail-closed）与内部错误（默认 fail-open）分开测试。
 - [ ] 1 Gbps 目标下的内存/耗时估算或实测方法；不写虚假数字。
 - [ ] capture 线程无阻塞分配/IO 的设计证据。
 - [ ] 给出 FEAT-01 的实现清单和测试清单。
 
-## 9. 未决问题
+## 9. 未决问题（仅实现参数，不重开已 Accepted 决策）
 
-1. canonical 排序按 IP 还是按“首包方向 + 反向标志”？前者稳定，后者保留方向语义。
-2. 规则评估用 canonical 方向还是正/反两次？两者对 `src_ip/dst_ip` 语义不同，需一次定死。
-3. 非首分片丢包是否可接受？Zeek/Suricata 对丢分片的行为？
-4. ICMP type/code 是否进 key？ping/tracert 多流如何区分？
-5. 流表满时淘汰 allow 还是 deny？淘汰后下一包重建，是否会造成短时绕过？
-6. 规则热更新时是否清空全表？清空会丢统计/短时重建，需权衡。
+1. canonical 端点的稳定排序实现（按 IP/端口字节序）与哈希函数。
+2. 分片缓存大小/短窗口超时；首片未到时缓存溢出策略的审计字段。
+3. 各协议 idle timeout 默认值；与 Suricata flow timeout 的对齐验证方法。
+4. deny cache TTL/容量；规则热加载清空 deny cache 的并发实现。
+5. 流表淘汰算法（LRU/clock）与 `max_flows`/内存上限的默认值。
+6. 多 capture 线程时的流键分片方式（v1 单线程也要留接口）。
+7. 1 Gbps 压测环境/工具与 p99 目标；不在 WP0 里写虚假实测值。
