@@ -515,6 +515,7 @@ def write_edge_cases(writer):
     smb = TcpFlow(writer, 41004, 445)
     smb.client_data(smb1_message(0x72))
     smb.client_data(smb1_message(0x73))
+    smb.client_data(smb1_message(0x75))
     smb.server_data(smb1_message(0x73))
     smb.close()
 
