@@ -776,8 +776,10 @@ void test_netns_mtu_recovery_raises_both_ends() {
     dispatch->check_once();
     // 先升对端、再升本端，避免本端大于对端的丢包窗口。
     CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(2));
-    CHECK_EQ(harness.network.set_mtu_calls[0], std::string("zeek-in=9000@4242"));
-    CHECK_EQ(harness.network.set_mtu_calls[1], std::string("zeek-out=9000"));
+    if (harness.network.set_mtu_calls.size() == 2) {
+        CHECK_EQ(harness.network.set_mtu_calls[0], std::string("zeek-in=9000@4242"));
+        CHECK_EQ(harness.network.set_mtu_calls[1], std::string("zeek-out=9000"));
+    }
     CHECK_EQ(harness.network.netns_links["zeek-in"].mtu, static_cast<std::uint32_t>(9000));
     CHECK_EQ(harness.network.links["zeek-out"].mtu, static_cast<std::uint32_t>(9000));
     const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
