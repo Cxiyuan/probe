@@ -76,7 +76,9 @@ WP0 需给出：
 - connector 恢复：先健康检查，再直写新数据；同时按 sequence 排空旧缓存。
 - 允许新数据先于旧缓存到达 Kafka 时，消费端必须能按 `event_id` 去重、按 `observed_at`/sequence 处理乱序；probe 不承诺全局有序。
 - 排空失败：保留缓存、重试；不得删除未确认投递的事件。
-- 重复投递优先于丢失；at-least-once 语义需在契约中写明。
+- **仅 connector 崩溃缓存路径**：在缓存保留期内，已缓存且未超过投递窗口的事件尽力不丢（bounded at-least-once）；允许重复投递优先于丢失，但不得写成端到端绝对 at-least-once。
+- **Kafka 不可达路径不承诺**：按已拍板停业务、不缓存、不补送，接受数据缺口并审计；不得把“at-least-once”套到该路径。
+- 整体是 **bounded delivery**：producer delivery report 只是 broker ack，不等于分析平台消费；队列满/缓存溢出/超时允许丢弃并审计。
 - 缓存与直写的切换点必须有 watermark/checkpoint，避免同一事件重复写两份。
 
 ## 7. 审计/健康
