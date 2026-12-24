@@ -16,20 +16,20 @@
 
 ### 1.1 C 状态控制信号（已冻结）
 
-仅靠“数据 UDS 写失败”无法区分 B（connector 崩溃）与 C（connector 活着但 Kafka 不可达）。v1 必须有独立控制面，writer 不猜：
+仅靠“数据 UDS 断连/拒绝”无法区分 B（connector 崩溃）与 C（connector 活着但 Kafka 不可达）。v1 用数据面 `ACK/ERROR` 响应帧（#74 §4.1）+ 独立控制面双重信号，writer 不猜：
 
-- **控制 UDS**：`/run/probe/egress/connector.ctl`（与数据 UDS 分开）。connector 启动后保持监听/订阅；状态帧为一行 JSON：`{"state":"A|C|DRAINING","epoch":<单调递增>,"pid":...,"boot_id":"...","updated_monotonic_ms":...,"reason":"..."}`。
-- **状态文件**：`/run/probe/egress/connector-state.json`，原子写（tmp+rename+fsync）；字段同上。它是排序锚点：connector **先**把状态切到 C 并落盘，**再**对数据 UDS 返回拒绝。
-- **数据面拒绝帧**：C 期间 connector 不关闭数据 UDS，而是对每个写入返回显式 `KAFKA_UNAVAILABLE` 错误帧（带 epoch），不得静默接收后丢弃。writer 收到该帧即走 C，不写缓存。
+- **控制 UDS**：`/run/probe/egress/connector.ctl`（与数据 UDS 分开）。connector 启动后保持监听/订阅；状态帧为一行 JSON：`{"state":"A|C","epoch":<单调递增>,"pid":...,"boot_id":"...","updated_monotonic_ms":...,"reason":"..."}`。v1 不定义 `DRAINING` 控制状态；优雅停机用数据面 `CONNECTOR_STOPPING` 错误帧（#74 §4.1）表达，按 B 处理并写有界缓存，不得记成 C。
+- **状态文件**：`/run/probe/egress/connector-state.json`，原子写（tmp+rename+fsync）；字段同上。它是排序锚点：connector 先把状态切到 C 并落盘，再发 `KAFKA_UNAVAILABLE` 错误帧，最后拒绝/关闭数据连接。
+- **数据面拒绝帧**：C 期间 connector 不关闭数据 UDS，而是对每个写入返回显式 `KAFKA_UNAVAILABLE` 错误帧（带 epoch/seq，见 #74 §4.1），不得静默接收后丢弃。writer 收到该帧即走 C，不写缓存；该帧是 C 的权威信号，控制面缺失时仍按 C。
 - **心跳/TTL**：connector 每 1s 更新状态文件/控制帧；writer 超过 3 个周期未更新视为控制面失效。`pid`/`boot_id` 不匹配视为旧状态。
 - **writer 判定顺序（冻结）**：
   1. 数据 UDS 可写 → 直写（A），**不缓存**；即使控制面缺失/过期，也只审计 `CONTROL_PLANE_DEGRADED`，不得因控制面本身进入 B。
   2. 数据写入失败/拒绝，且收到 `KAFKA_UNAVAILABLE` 或控制状态新鲜 C → C，不缓存，通知控制器停业务。
   3. 数据写入失败/拒绝，且控制状态新鲜 A → connector 数据面故障，按 B 缓存并审计 `CLASSIFIED_B`。
-  4. 数据写入失败/拒绝，且控制面缺失/过期/不匹配 → 仅因数据面不可用而按 B 缓存，审计 `STATE_UNKNOWN`；不得把“控制面缺失”单独当作 B 的证据。
+  4. 数据写入失败/拒绝，且控制面缺失/过期/不匹配：若数据面收到 `KAFKA_UNAVAILABLE` 错误帧（#74 §4.1），即使控制面缺失也按 C，不缓存；只有连该错误帧都没有时，才因数据面不可用按 B 缓存并审计 `STATE_UNKNOWN`。
   5. 控制状态为 C 但数据 UDS 仍可写 → 按 C 处理（停止写入、不缓存、告警 connector 违约），不得继续直写。
-- **唯一缓存入口**：数据 UDS 写入失败/连接拒绝。数据 UDS 可写时，任何控制面异常都不触发缓存；只有数据面不可用才允许 B 缓存。C 与非 C 的区别只在于“数据面失败是否由显式 C 信号授权”。
-- **connector 义务**：Kafka 探测失败后必须在 1 个心跳周期内发布 C 状态，再拒绝数据；违反此顺序属于 connector 缺陷，由 F10 覆盖。控制面自身故障不得被当成 C。
+- **唯一缓存入口 + C 优先级**：数据 UDS 写入失败/连接拒绝才允许缓存；但 `KAFKA_UNAVAILABLE` 错误帧的优先级高于控制面缺失：收到即 C、不缓存。数据 UDS 可写时，任何控制面异常都不触发缓存；`STATE_UNKNOWN→B` 只覆盖“数据面不可用且没有 C 证据”的 connector 故障，不覆盖 Kafka 不可达。
+- **connector 义务**：Kafka 探测失败后必须先在数据面发送 `KAFKA_UNAVAILABLE`（并更新控制状态），再拒绝/关闭数据连接；违反此顺序属于 connector 缺陷，由 F10 覆盖。控制面自身故障不得被当成 C。
 
 ## 2. 阈值与恢复（已拍板）
 
@@ -60,7 +60,7 @@
 建议：
 
 - 分段追加，段状态固定为 `open` / `committed` / `delivered`；manifest 记录段号、字节数、事件数、`last_sequence`、状态、`key_id`、校验和。
-- 写入流程：写临时文件 → fsync → rename/原子提交 → 更新 manifest；崩溃恢复只认 `committed` 段。`open` 段永远是“未提交段”，任何情况下不得删除。
+- 写入流程：写临时文件 → fsync → rename/原子提交 → 更新 manifest；崩溃恢复只认 `committed` 段。`open` 段是“未提交段”：**不得为腾空间删除**；崩溃恢复时直接截断/丢弃（不投递、不计数为已投递）。
 - **清理与满盘（冻结，解决“覆盖最旧”与“不得删除未提交段”的冲突）**：
   1. 正常清理只删 `delivered` 段（已确认投递）。
   2. 空间不足时，先删最旧的 `committed + delivered` 段。
@@ -102,7 +102,7 @@ WP0 需给出：
 
 - connector 恢复：先健康检查，再直写新数据；同时按 sequence 排空旧缓存。
 - 允许新数据先于旧缓存到达 Kafka 时，消费端必须能按 `event_id` 去重、按 `observed_at`/sequence 处理乱序；probe 不承诺全局有序。
-- 排空失败：保留缓存、重试；不得删除未确认投递的事件。
+- 排空失败：默认保留缓存、重试；**仅磁盘满时**按 §4 的 bounded delivery 淘汰 `committed + undelivered` 段，必须审计 `CACHE_EVICT_UNDELIVERED`；正常排空失败不得删除未确认投递的事件。
 - **仅 connector 崩溃缓存路径**：在缓存保留期内，已缓存且未超过投递窗口的事件尽力不丢（bounded at-least-once）；允许重复投递优先于丢失，但不得写成端到端绝对 at-least-once。
 - **Kafka 不可达路径不承诺**：按已拍板停业务、不缓存、不补送，接受数据缺口并审计；不得把“at-least-once”套到该路径。
 - 整体是 **bounded delivery**：producer delivery report 只是 broker ack，不等于分析平台消费；队列满/缓存溢出/超时允许丢弃并审计。
@@ -126,21 +126,24 @@ WP0 需给出：
 | F5 | Kafka 恢复 | 3 次/30 秒后自动拉起；顺序/健康正确 |
 | F6 | 缓存盘满 | 按顺序淘汰：已投递 → 已提交未投递（审计）→ `CACHE_DROP_NEW`；`open` 段不删；capture 不被反压 |
 | F7 | 缓存写失败/只读 | 停止缓存、上报；不崩溃 |
-| F8 | 崩溃恢复（manifest 半写） | 只恢复 `committed` 段；无重复/损坏；`open` 段不参与投递 |
+| F8 | 崩溃恢复（manifest 半写） | 只恢复 `committed` 段；`open` 段截断丢弃、不投递；无重复/损坏 |
 | F9 | 同盘 spool 挤占 | 按默认顺序降级；审计分开 |
 | F10 | Kafka 不可达但 connector 活着 | 控制面先发 C，数据面返回 `KAFKA_UNAVAILABLE`；writer 不写缓存，停业务 |
-| F11 | 控制面缺失/过期，数据 UDS 拒绝 | 归 B 缓存并审计 `STATE_UNKNOWN`；不得误报 C |
+| F11 | 控制面缺失/过期，数据 UDS 拒绝且无 `KAFKA_UNAVAILABLE` | 归 B 缓存并审计 `STATE_UNKNOWN`；不得误报 C |
 | F12 | 控制面缺失/过期，数据 UDS 仍可写 | 继续直写、不缓存，审计 `CONTROL_PLANE_DEGRADED` |
-| F13 | 缓存密钥缺失/错误 | 禁止明文降级；`cache_unavailable`；丢新事件并审计 |
+| F13 | 控制面缺失/过期，数据 UDS 拒绝但先收到 `KAFKA_UNAVAILABLE` | 按 C，不缓存；错误帧优先于控制面缺失 |
+| F14 | connector 优雅停机（`CONNECTOR_STOPPING`） | 按 B 有界缓存，不误判 C |
+| F15 | 缓存密钥缺失/错误 | 禁止明文降级；`cache_unavailable`；丢新事件并审计 |
 
 ## 9. WP0 退出标准
 
 - [ ] 三状态判定条件、阈值、恢复条件可测试。
 - [ ] C 期间不写缓存有测试/证据（F4/F10）。
-- [ ] 控制 UDS/状态文件/拒绝帧契约可执行；B/C 误判有测试（F10/F11/F12）。
+- [ ] 控制 UDS/状态文件/拒绝帧契约可执行；B/C 误判有测试（F10/F11/F12/F13/F14）。
+- [ ] 数据面 `KAFKA_UNAVAILABLE`/`CONNECTOR_STOPPING` 响应帧与 #74 §4.1 协议一致，跨 PR 无冲突。
 - [ ] 缓存格式/manifest/原子写/fsync/清理明确。
 - [ ] 满盘淘汰顺序与 `open` 段保护有测试（F6/F8）。
-- [ ] 缓存 AES-256-GCM、密钥管理/轮换、目录/文件权限与 Kafka TLS/SASL/ACL/retention 是 v1 交付与验收项（F13），不留“是否加密”待定。
+- [ ] 缓存 AES-256-GCM、密钥管理/轮换、目录/文件权限与 Kafka TLS/SASL/ACL/retention 是 v1 交付与验收项（F15），不留“是否加密”待定。
 - [ ] 磁盘预算公式和降级顺序明确；数值可实测。
 - [ ] 恢复乱序/重复/去重方案明确。
 - [ ] 审计/健康字段可供 BFF 使用。
