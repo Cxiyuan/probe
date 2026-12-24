@@ -178,8 +178,22 @@ jobs:
           grep -Fq 'Usage: probe [options]' <<<"${help}"
           grep -Fq 'default: /xbits/etc/probe.json' <<<"${help}"
           grep -Fq 'default: /xbits/data/filters.db' <<<"${help}"
+          grep -Fq -- '--check-config' <<<"${help}"
           version="$(./build/probe --version)"
           grep -Fq 'contract-v1.4.0' <<<"${version}"
+      - name: Verify --check-config has no side effects and no root requirement
+        run: |
+          set -euo pipefail
+          cfg="${RUNNER_TEMP}/probe-check-config.json"
+          printf '{"capture":{"interface":"any"},"store":{"path":"%s/probe-should-not-exist/filters.db"}}\n' \
+            "${RUNNER_TEMP}" > "${cfg}"
+          ./build/probe --check-config "${cfg}"
+          test ! -e "${RUNNER_TEMP}/probe-should-not-exist"
+          if ./build/probe --check-config "${RUNNER_TEMP}/probe-missing-config.json" \
+            >/dev/null 2>&1; then
+            echo "missing config must fail" >&2
+            exit 1
+          fi
       - name: Static analysis
         run: |
           set -euo pipefail

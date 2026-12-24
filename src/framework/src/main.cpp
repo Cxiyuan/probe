@@ -29,6 +29,16 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // --check-config 只做解析/校验：不要求 root，不创建 /xbits 目录，不打开 SQLite。
+    if (!cli.check_config_path.empty()) {
+        if (!probe::check_config_file(cli.check_config_path, error)) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 2;
+        }
+        std::printf("config ok: %s\n", cli.check_config_path.c_str());
+        return 0;
+    }
+
     // 必须在创建 /xbits 目录、打开 SQLite 之前校验 root。
     const std::string root_error =
         probe::root_privilege_error(static_cast<std::uint64_t>(::geteuid()));

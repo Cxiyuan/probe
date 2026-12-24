@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -431,10 +432,14 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
             error = "config.api must be an object";
             return false;
         }
-        if (!only_keys(section, {"host", "port", "max_body_bytes"}, "config.api", error)) {
+        if (!only_keys(section, {"host", "port", "max_body_bytes", "token"}, "config.api",
+                       error)) {
             return false;
         }
         if (!get_string(section, "host", config.api.host, "config.api", error)) {
+            return false;
+        }
+        if (!get_string(section, "token", config.api.token, "config.api", error)) {
             return false;
         }
         std::uint64_t port = config.api.port;
@@ -623,6 +628,19 @@ bool validate_config(const AppConfig& config, std::string& error) {
         error = "api.max_body_bytes is out of range [1024, 16777216]";
         return false;
     }
+    if (!config.api.token.empty()) {
+        if (config.api.token.size() < 16 || config.api.token.size() > 512) {
+            error = "api.token must be 16..512 bytes when set";
+            return false;
+        }
+        for (const char value : config.api.token) {
+            const auto byte = static_cast<unsigned char>(value);
+            if (byte < 0x21 || byte > 0x7e) {
+                error = "api.token must contain printable non-space ASCII characters only";
+                return false;
+            }
+        }
+    }
     if (config.platform.sysfs_root.empty()) {
         error = "platform.sysfs_root must not be empty";
         return false;
@@ -693,6 +711,10 @@ bool parse_cli(int argc, char** argv, CliOptions& options, std::string& error) {
                 return false;
             }
             options.print_config = true;
+        } else if (option == "--check-config") {
+            if (!take_value(options.check_config_path)) {
+                return false;
+            }
         } else if (option == "--config") {
             if (!take_value(options.config_path)) {
                 return false;
@@ -821,6 +843,13 @@ bool load_config(const CliOptions& options, AppConfig& config, std::string& erro
         config.log_level = level;
     }
 
+    // 部署侧通常无法安全读取 root 的配置文件，因此允许用环境变量注入 token。
+    // 空值不覆盖，避免空字符串意外关闭/清空已配置的 token。
+    const char* env_token = std::getenv("PROBE_API_TOKEN");
+    if (env_token != nullptr && env_token[0] != '\0') {
+        config.api.token = env_token;
+    }
+
     if (!config.store.path.empty()) {
         if (!ensure_directory(std::filesystem::path(config.store.path).parent_path(), error)) {
             return false;
@@ -828,6 +857,33 @@ bool load_config(const CliOptions& options, AppConfig& config, std::string& erro
     }
 
     return validate_config(config, error);
+}
+
+bool check_config_file(const std::string& path, std::string& error) {
+    if (path.empty()) {
+        error = "config path must not be empty";
+        return false;
+    }
+    std::ifstream input(path);
+    if (!input) {
+        error = "cannot open config file: " + path;
+        return false;
+    }
+    json root;
+    try {
+        input >> root;
+    } catch (const std::exception& ex) {
+        error = "config parse error in " + path + ": " + std::string(ex.what());
+        return false;
+    }
+
+    AppConfig config;
+    std::string detail;
+    if (!apply_json(root, config, detail) || !validate_config(config, detail)) {
+        error = path + ": " + detail;
+        return false;
+    }
+    return true;
 }
 
 std::string usage_text() {
@@ -841,11 +897,16 @@ std::string usage_text() {
         "  --api <host:port>      API endpoint (default: 127.0.0.1:8787; host must be 127.0.0.1)\n"
         "  --sysfs-root <path>    sysfs root used by interface probes (default: /sys)\n"
         "  --log-level <level>    trace|debug|info|warn|error (default: info)\n"
-        "  --print-config         Print effective configuration as JSON and exit\n"
+        "  --print-config         Print effective configuration as JSON and exit (token redacted)\n"
+        "  --check-config <path>  Validate a config file and exit (no dirs/db, no root required)\n"
         "  --version              Print version and exit\n"
         "  -h, --help             Show this help and exit\n"
         "\n"
-        "Must run as root (euid=0); /xbits/etc and /xbits/data are created as needed.\n";
+        "Environment:\n"
+        "  PROBE_API_TOKEN        Bearer token for the local API (overrides api.token)\n"
+        "\n"
+        "Must run as root (euid=0), except for --help, --version and --check-config;\n"
+        "/xbits/etc and /xbits/data are created as needed.\n";
 }
 
 bool config_to_json(const AppConfig& config, std::string& out, std::string& error) {
@@ -889,6 +950,11 @@ bool config_to_json(const AppConfig& config, std::string& out, std::string& erro
         root["api"]["host"] = config.api.host;
         root["api"]["port"] = config.api.port;
         root["api"]["max_body_bytes"] = config.api.max_body_bytes;
+        // 永不输出真实 token。仅在实际启用时输出不可加载的占位符，避免误当作配置复用；
+        // 未启用时保持默认 JSON 不变（兼容既有全量默认配置断言）。
+        if (!config.api.token.empty()) {
+            root["api"]["token"] = "<redacted>";
+        }
         root["platform"]["sysfs_root"] = config.platform.sysfs_root;
         root["log"]["level"] = log_level_name(config.log_level);
         out = root.dump(2);
