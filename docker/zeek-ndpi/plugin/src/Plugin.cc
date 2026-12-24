@@ -27,7 +27,10 @@ zeek::plugin::Configuration Plugin::Configure() {
 void Plugin::InitPostScript() {
     zeek::plugin::Plugin::InitPostScript();
 
-    ndpi_module_ = ndpi_init_detection_module(nullptr, NDPI_LICENSE_FOR_PROFIT_LGPL);
+    // The probe is deployed for self-use / non-commercial use. nDPI 6.0 only
+    // loads the dual-licensed TLS, DNS and QUIC dissectors with this license
+    // tier; the LGPL-only tier reduces those flows to port guessing.
+    ndpi_module_ = ndpi_init_detection_module(nullptr, NDPI_LICENSE_NOT_FOR_PROFIT_LGPL);
     if ( ndpi_module_ == nullptr )
         zeek::reporter->FatalError("NDPI::Zeek: nDPI detection module initialization failed");
 
