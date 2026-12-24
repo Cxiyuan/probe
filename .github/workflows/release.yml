@@ -101,8 +101,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          prerelease_args=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            prerelease_args+=(--prerelease --latest=false)
+          fi
           gh release create "${GITHUB_REF_NAME}" \
             dist/probe \
             dist/probe.sha256 \
             --title "统一抓包入口 ${GITHUB_REF_NAME}" \
-            --notes-file src/framework/release-notes-v1.md
+            --notes-file src/framework/release-notes-v1.md \
+            "${prerelease_args[@]}"
