@@ -42,19 +42,19 @@ WP0 默认按 UDS 设计；Broker 仅在 UDS 无法满足（如跨主机）时�
 
 ```text
 请求（writer → connector）:
-+--------+--------+--------+--------+-----------+----------+--------+-------------+---------+
-| len u32| ver u8 | type u8| seq u64| stream_len| stream   | plen   | payload     | padding |
-|        |        | 0x01   |        | u16       | (UTF-8)  | u32    | (JSON)      |         |
-+--------+--------+--------+--------+-----------+----------+--------+-------------+---------+
++--------+--------+--------+--------+-----------+----------+--------+-------------+
+| len u32| ver u8 | type u8| seq u64| stream_len| stream   | plen   | payload     |
+|        |        | 0x01   |        | u16       | (UTF-8)  | u32    | (JSON)      |
++--------+--------+--------+--------+-----------+----------+--------+-------------+
 
 响应（connector → writer）:
-+--------+--------+--------+--------+--------+--------+--------+---------+---------+
-| len u32| ver u8 | type u8| seq u64| epoch  | code   | mlen   | message | padding |
-|        |        |0x02/03 |        | u64    | u16    | u16    | (UTF-8) |         |
-+--------+--------+--------+--------+--------+--------+--------+---------+---------+
++--------+--------+--------+--------+--------+--------+--------+---------+
+| len u32| ver u8 | type u8| seq u64| epoch  | code   | mlen   | message |
+|        |        |0x02/03 |        | u64    | u16    | u16    | (UTF-8) |
++--------+--------+--------+--------+--------+--------+--------+---------+
 ```
 
-- `len` = 后续字节数；请求上限 1 MiB，响应上限 8 KiB；超限/非法长度关闭连接并审计。
+- `len` = 后续字节数（请求：ver+type+seq+stream_len+stream+plen+payload；响应：ver+type+seq+epoch+code+mlen+message）；请求上限 1 MiB，响应上限 8 KiB；超限/非法长度关闭连接并审计。
 - `type`：`0x01` DATA、`0x02` ACK、`0x03` ERROR。`seq` 单连接单调递增，响应回显请求 `seq`；连接级 unsolicited ERROR 用 `seq=0`。重连后 `seq` 重置，事件去重靠 `event_id`，不靠 `seq`。
 - `epoch` 是 connector 启动代次；writer 在重连后校验 epoch，拒绝旧连接残留响应。
 - `code`：`0 OK`、`1 KAFKA_UNAVAILABLE`、`2 BACKPRESSURE`、`3 INTERNAL`、`4 PROTOCOL`、`5 CONNECTOR_STOPPING`。`message` 是脱敏、限长 UTF-8 文本，不放大 payload。
@@ -67,7 +67,7 @@ WP0 默认按 UDS 设计；Broker 仅在 UDS 无法满足（如跨主机）时�
 
 - 每个连接一个独立 reader 线程；writer 发送线程不得阻塞等 ACK。reader 负责解码响应、校验 `len/ver/type/seq/epoch`、更新错误状态；非法/超长/截断响应 → 关闭连接、审计、按 connector 不可用处理。
 - ACK 可选：connector 每 64 帧或每 1 秒回一次 `0 OK`；ACK 只用于流控/诊断，不作为投递语义（broker ack 也不等于平台消费）。
-- `KAFKA_UNAVAILABLE` 必须由 connector 在拒绝/关闭数据连接**之前**发送；writer 收到后立即走 SPK-04 的 C 状态：**不写缓存、停业务**。该错误帧是 C 的权威信号，即使控制面状态文件缺失/过期也按 C 处理。
+- `KAFKA_UNAVAILABLE` 必须由 connector 在拒绝数据写入**之前**发送；SPK-04 要求 C 期间保持数据 UDS 打开并逐帧返回该错误。writer 收到后立即走 SPK-04 的 C 状态：**不写缓存、停业务**。该错误帧是 C 的权威信号，即使控制面状态文件缺失/过期也按 C 处理。
 - `CONNECTOR_STOPPING`：connector 优雅停机/排空，writer 按 connector 不可用处理（B：有界缓存），不得误判为 C。
 - `BACKPRESSURE`：保留未发送帧、退避重试；不因单次背压写缓存；持续背压按 connector 不可用策略处理并审计。
 - `INTERNAL`/`PROTOCOL`：关闭连接并审计；控制面新鲜 C 时按 C，否则按 B。
@@ -92,7 +92,7 @@ WP0 默认按 UDS 设计；Broker 仅在 UDS 无法满足（如跨主机）时�
 | connector 进程崩溃后重启 | 重连；直写新数据，按序排空缓存 | 恢复期间是 | 记录恢复/排空/重复 |
 | UDS 慢读者/队列满 | 有界队列；满则丢新并审计 | 不因慢读单独写缓存；持续超时按 connector 不可用处理 | 记录队列深度/丢弃 |
 | UDS 写部分成功/断连，无 `KAFKA_UNAVAILABLE` | 保留未完成帧，重连后重发或丢弃（按 WP0 决策）；读控制状态 | 新鲜 C 则否；否则 connector 不可用则缓存 | 记录半帧/重连/`STATE_UNKNOWN` |
-| **Kafka 不可达（connector 仍活着）** | connector 先发 `KAFKA_UNAVAILABLE` 错误帧，再拒绝/关闭数据连接；writer 停业务 | **否** | 由 connector/BFF 上报 |
+| **Kafka 不可达（connector 仍活着）** | connector 先发 `KAFKA_UNAVAILABLE` 错误帧，再拒绝数据写入；C 期间保持数据 UDS 打开；writer 停业务 | **否** | 由 connector/BFF 上报 |
 | `CONNECTOR_STOPPING` | 优雅停机/排空；writer 停止新写入 | **是**（按 B 有界缓存） | 记录停机/排空 |
 | `BACKPRESSURE` | 保留未发送帧、退避重试 | 单次背压否；持续不可用按 B | 记录背压时长/深度 |
 | 缓存盘满 | 按 SPK-04 的淘汰/丢弃顺序并审计 | 是 | 必须审计 |
