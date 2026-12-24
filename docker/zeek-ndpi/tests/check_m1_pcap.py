@@ -20,7 +20,7 @@ CASES = {
     41002: {"master": "TLS", "app": "Cloudflare"},
     41003: {"master": "Unknown", "app": "TLS"},
     41004: {"master": "NetBIOS", "app": "SMBv23"},
-    41005: {"master": "DTLS", "app": "DTLS"},
+    41005: {"master": "Unknown", "app": "DTLS"},
     41006: {"app": "QUIC"},
     41007: {
         "master": "Unknown",
@@ -39,6 +39,7 @@ CASES = {
         "confidence": "Unknown",
         "guessed": "F",
     },
+    41013: {"app": "HTTP"},
 }
 
 

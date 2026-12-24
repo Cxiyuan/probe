@@ -133,8 +133,7 @@ def network_frame(writer, src_ip, dst_ip, protocol, payload, vlan=None,
     return ethernet_frame(src_ip, ip, ethertype, vlan=vlan, trailer=trailer)
 
 
-def tcp_frame(writer, src_ip, dst_ip, sport, dport, seq, ack, flags,
-              payload=b"", vlan=None, ipv4_total_len=None, trailer=b""):
+def tcp_segment(src_ip, dst_ip, sport, dport, seq, ack, flags, payload=b""):
     tcp = struct.pack(
         "!HHIIBBHHH",
         sport,
@@ -151,6 +150,12 @@ def tcp_frame(writer, src_ip, dst_ip, sport, dport, seq, ack, flags,
         l4_pseudo_header(src_ip, dst_ip, 6, len(tcp)) + tcp
     )
     tcp = tcp[:16] + struct.pack("!H", tcp_checksum) + tcp[18:]
+    return tcp
+
+
+def tcp_frame(writer, src_ip, dst_ip, sport, dport, seq, ack, flags,
+              payload=b"", vlan=None, ipv4_total_len=None, trailer=b""):
+    tcp = tcp_segment(src_ip, dst_ip, sport, dport, seq, ack, flags, payload)
     return network_frame(
         writer,
         src_ip,
@@ -508,7 +513,6 @@ def write_edge_cases(writer):
     empty_sni.close()
 
     smb = TcpFlow(writer, 41004, 445)
-    smb.handshake()
     smb.client_data(smb2_negotiate())
     smb.server_data(smb2_negotiate())
     smb.close()
@@ -558,6 +562,9 @@ def write_edge_cases(writer):
         struct.pack("!HHHH", 41009, 53, len(dns_query()) + 8, 0) + dns_query(),
         reverse=True,
     )
+    writer.write(
+        udp_frame(writer, SERVER_IP, CLIENT_IP, 53, 41009, dns_response())
+    )
 
     tso_http = TcpFlow(writer, 41010, 80, ipv4_total_len=0)
     tso_http.handshake()
@@ -575,6 +582,25 @@ def write_edge_cases(writer):
 
     writer.write(
         udp_frame(writer, CLIENT_IP, SERVER_IP, 41012, 53535, b"\x00" * 12)
+    )
+
+    fragmented_http = tcp_segment(
+        CLIENT_IP,
+        SERVER_IP,
+        41013,
+        80,
+        900000,
+        1,
+        0x18,
+        b"GET /fragmented HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    )
+    write_ipv4_fragments(
+        writer,
+        CLIENT_IP,
+        SERVER_IP,
+        6,
+        fragmented_http,
+        reverse=True,
     )
 
 
