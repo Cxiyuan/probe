@@ -23,6 +23,11 @@ SCRYPT_DKLEN = 32
 SCRYPT_MAXMEM = 64 * 1024 * 1024
 SCRYPT_PREFIX = "scrypt"
 
+# 校验时约束上限：库行被篡改或损坏也不能把单次登录变成 CPU/内存炸弹。
+MAX_VERIFY_N = 1 << 20
+MAX_VERIFY_R = 32
+MAX_VERIFY_P = 16
+
 
 def _b64e(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
@@ -81,7 +86,9 @@ def verify_password(password: str, encoded: str) -> bool:
         expected = _b64d(parts[5])
     except (ValueError, TypeError):
         return False
-    if n <= 1 or r < 1 or p < 1 or not salt or not expected:
+    if n <= 1 or n > MAX_VERIFY_N or r < 1 or r > MAX_VERIFY_R or p < 1 or p > MAX_VERIFY_P:
+        return False
+    if len(salt) < 8 or len(expected) != SCRYPT_DKLEN:
         return False
     try:
         actual = hashlib.scrypt(
@@ -116,14 +123,18 @@ class AttemptThrottle:
         max_failures: int = 5,
         window_s: float = 300.0,
         clock: Callable[[], float] = time.monotonic,
+        max_keys: int = 1024,
     ) -> None:
         if max_failures < 1:
             raise ValueError("max_failures must be >= 1")
         if window_s <= 0:
             raise ValueError("window_s must be > 0")
+        if max_keys < 1:
+            raise ValueError("max_keys must be >= 1")
         self._max_failures = max_failures
         self._window_s = window_s
         self._clock = clock
+        self._max_keys = max_keys
         self._failures: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
 
@@ -166,7 +177,33 @@ class AttemptThrottle:
             while bucket and now - bucket[0] > self._window_s:
                 bucket.popleft()
             bucket.append(now)
+            if len(self._failures) > self._max_keys:
+                self._prune_all(now)
+            while len(self._failures) > self._max_keys:
+                self._evict_oldest()
             return self._state_of(bucket, now)
+
+    def _prune_all(self, now: float) -> None:
+        for key in list(self._failures):
+            self._pruned(key, now)
+
+    def _evict_oldest(self) -> None:
+        """桶数超上限时淘汰最近一次失败最早的 key（防跨 IP 内存膨胀）。"""
+
+        oldest_key = min(
+            self._failures,
+            key=lambda item: self._failures[item][-1] if self._failures[item] else 0.0,
+        )
+        self._failures.pop(oldest_key, None)
+
+    def sweep(self) -> int:
+        """回收所有过期桶，返回被回收的 key 数（供后台维护协程调用）。"""
+
+        now = self._clock()
+        with self._lock:
+            before = len(self._failures)
+            self._prune_all(now)
+            return before - len(self._failures)
 
     def reset(self, key: str) -> None:
         with self._lock:

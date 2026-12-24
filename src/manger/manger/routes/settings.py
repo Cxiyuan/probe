@@ -15,8 +15,14 @@ from pydantic import BaseModel, Field
 from manger import CONTRACT, PHASE, __version__
 from manger.errors import ApiError
 from manger.routes.auth import issue_session, session_payload, set_session_cookie
-from manger.routes.deps import client_ip, get_state, require_csrf
-from manger.security import hash_password, verify_password
+from manger.routes.deps import (
+    client_ip,
+    get_state,
+    hash_password_guarded,
+    raise_too_many,
+    require_csrf,
+    verify_password_guarded,
+)
 
 router = APIRouter(
     prefix="/api/ui/v1",
@@ -112,6 +118,7 @@ async def read_settings(request: Request) -> dict[str, Any]:
             "source": "journald",
             "unit": settings.probe_unit,
             "limit_max": settings.log_limit_max,
+            "query_max_len": 128,
         },
         "capabilities": [dict(item) for item in CAPABILITIES],
     }
@@ -124,12 +131,20 @@ async def change_password(
     body: PasswordChangeBody,
 ) -> dict[str, Any]:
     state = get_state(request)
+    ip = client_ip(request)
+    key = f"password:{ip}"
+    if state.throttle.state(key).blocked_for_s > 0:
+        raise_too_many(state, key)
+
     encoded = state.store.password_hash()
     if encoded is None:
         raise ApiError(409, "not_initialized", "admin password is not set")
 
-    if not verify_password(body.current_password, encoded):
+    if not await verify_password_guarded(state, body.current_password, encoded):
+        # 改口令不要求已登录口令验证以外的凭证，所以要跟登录共用滑窗限速。
+        state.throttle.record_failure(key)
         raise ApiError(400, "invalid_password", "current password is incorrect")
+    state.throttle.reset(key)
     if len(body.new_password) < state.settings.min_password_len:
         raise ApiError(
             400,
@@ -142,7 +157,7 @@ async def change_password(
         )
 
     # 改口令等于凭据轮换：旧会话全部作废，再给当前浏览器下发新会话。
-    state.store.set_password_hash(hash_password(body.new_password))
+    state.store.set_password_hash(await hash_password_guarded(state, body.new_password))
     revoked = state.store.delete_all_sessions()
     issued = issue_session(state, client_ip(request))
     set_session_cookie(response, state, issued.token)

@@ -65,6 +65,45 @@ def test_logs_level_filter(
     assert captured["min_rank"] == 4
 
 
+def test_logs_query_filter(
+    client: TestClient, csrf: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+    entries = [
+        LogEntry(ts="t0", level="info", unit="probe.service", message="startup complete"),
+        LogEntry(ts="t1", level="warning", unit="probe.service", message="ENGINE start"),
+        LogEntry(ts="t2", level="info", unit="probe.service", message="nothing here"),
+    ]
+    _patch(monkeypatch, entries, captured)
+
+    response = client.get(f"{API}/logs", params={"q": "START"})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["q"] == "start"
+    assert [entry["message"] for entry in payload["entries"]] == [
+        "startup complete",
+        "ENGINE start",
+    ]
+
+
+def test_logs_query_matches_unit(
+    client: TestClient, csrf: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+    _patch(monkeypatch, ENTRIES, captured)
+
+    response = client.get(f"{API}/logs", params={"q": "probe.ser"})
+    assert response.status_code == 200
+    assert response.json()["count"] == len(ENTRIES)
+
+
+def test_logs_bad_query(client: TestClient, csrf: str) -> None:
+    for q in ("", "   ", "x" * 129):
+        response = client.get(f"{API}/logs", params={"q": q})
+        assert response.status_code == 400, q
+        assert response.json()["error"]["code"] == "invalid_argument", q
+
+
 def test_logs_unavailable(
     client: TestClient, csrf: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

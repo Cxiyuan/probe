@@ -79,6 +79,27 @@ def test_change_password_wrong_current(client: TestClient, csrf: str) -> None:
     assert client.post(f"{API}/auth/login", json={"password": ADMIN_PASSWORD}).status_code == 200
 
 
+def test_change_password_is_throttled(client: TestClient, csrf: str) -> None:
+    for _ in range(5):
+        response = client.post(
+            f"{API}/settings/password",
+            json={"current_password": "not-my-password", "new_password": NEW_PASSWORD},
+            headers={CSRF_HEADER: csrf},
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_password"
+    blocked = client.post(
+        f"{API}/settings/password",
+        json={"current_password": ADMIN_PASSWORD, "new_password": NEW_PASSWORD},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert blocked.status_code == 429
+    assert blocked.json()["error"]["code"] == "too_many_attempts"
+    assert blocked.headers["retry-after"].isdigit()
+    # 被限速时不能把口令改掉。
+    assert client.post(f"{API}/auth/login", json={"password": NEW_PASSWORD}).status_code == 401
+
+
 def test_change_password_weak(client: TestClient, csrf: str) -> None:
     response = client.post(
         f"{API}/settings/password",

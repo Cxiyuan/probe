@@ -70,6 +70,53 @@ def test_error_envelope_method_not_allowed(client: TestClient, csrf: str) -> Non
     assert response.json()["error"]["code"] == "method_not_allowed"
 
 
+def test_error_envelope_internal(settings: Settings, fake_probe: FakeProbe) -> None:
+    def boom() -> dict[str, str]:
+        raise RuntimeError("kaboom")
+
+    probe = ProbeClient(
+        settings.probe_url, transport=httpx.MockTransport(fake_probe.handler)
+    )
+    app = create_app(settings, probe=probe)
+    app.router.add_api_route(f"{API}/boom", boom, methods=["GET"])
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get(f"{API}/boom")
+    assert response.status_code == 500
+    payload = response.json()
+    assert payload["error"]["code"] == "internal_error"
+    assert "kaboom" not in payload["error"]["message"]
+
+
+def test_write_requires_json_content_type(client: TestClient) -> None:
+    response = client.post(
+        f"{API}/auth/login",
+        content="password=x",
+        headers={"content-type": "text/plain"},
+    )
+    assert response.status_code == 415
+    assert response.json()["error"]["code"] == "unsupported_media_type"
+
+
+def test_cross_origin_write_rejected(client: TestClient) -> None:
+    response = client.post(
+        f"{API}/auth/login",
+        json={"password": "anything-long"},
+        headers={"origin": "http://evil.example"},
+    )
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "origin_not_allowed"
+
+
+def test_same_origin_write_allowed(client: TestClient) -> None:
+    response = client.post(
+        f"{API}/auth/login",
+        json={"password": "wrong-password"},
+        headers={"origin": "http://testserver"},
+    )
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthenticated"
+
+
 def test_endpoints_require_session(client: TestClient) -> None:
     for path in PROTECTED:
         response = client.get(path)

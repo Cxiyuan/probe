@@ -17,6 +17,8 @@ router = APIRouter(
     dependencies=[Depends(require_csrf)],
 )
 
+MAX_QUERY_LEN = 128
+
 
 @router.get("/logs")
 async def logs(
@@ -24,11 +26,23 @@ async def logs(
     limit: int = 100,
     level: str | None = None,
     since: str | None = None,
+    q: str | None = None,
 ) -> dict[str, Any]:
     state = get_state(request)
     max_limit = state.settings.log_limit_max
     if limit < 1 or limit > max_limit:
         raise ApiError(400, "invalid_limit", f"limit must be within 1..{max_limit}")
+
+    needle = ""
+    if q is not None:
+        needle = q.strip()
+        if not needle or len(needle) > MAX_QUERY_LEN:
+            raise ApiError(
+                400,
+                "invalid_argument",
+                f"q must be 1..{MAX_QUERY_LEN} characters",
+            )
+        needle = needle.lower()
 
     min_rank: int | None = None
     if level is not None:
@@ -55,9 +69,18 @@ async def logs(
     except JournalUnavailable as exc:
         raise ApiError(503, "logs_unavailable", str(exc)) from exc
 
+    if needle:
+        # 纯子串匹配（大小写不敏感），故意不用 PCRE/正则：q 是用户输入。
+        entries = [
+            entry
+            for entry in entries
+            if needle in entry.message.lower() or needle in entry.unit.lower()
+        ]
+
     return {
         "unit": state.settings.probe_unit,
         "source": "journald",
+        "q": needle or None,
         "count": len(entries),
         "entries": [entry.to_dict() for entry in entries],
     }

@@ -30,6 +30,8 @@ ERROR_CODES = frozenset(
         "invalid_password",
         "logs_unavailable",
         "host_not_allowed",
+        "origin_not_allowed",
+        "unsupported_media_type",
         "not_found",
         "method_not_allowed",
         "http_error",

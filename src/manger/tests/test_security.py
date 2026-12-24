@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+
 import pytest
 
 from manger.security import (
@@ -67,8 +69,41 @@ def test_throttle_reset() -> None:
     assert throttle.size() == 0
 
 
+def test_verify_rejects_expensive_params() -> None:
+    salt = base64.b64encode(b"0" * 16).decode("ascii")
+    digest = base64.b64encode(b"0" * 32).decode("ascii")
+    # 被篡改/损坏的库行不能把单次登录变成 CPU/内存炸弹。
+    assert not verify_password("x", f"scrypt${1 << 21}$8$1${salt}${digest}")
+    assert not verify_password("x", f"scrypt$16384$999$1${salt}${digest}")
+    assert not verify_password("x", f"scrypt$16384$8$99${salt}${digest}")
+    assert not verify_password("x", f"scrypt$16384$8$1${salt}$short")
+
+
+def test_throttle_caps_bucket_count() -> None:
+    throttle = AttemptThrottle(
+        max_failures=5, window_s=60.0, clock=lambda: 0.0, max_keys=2
+    )
+    for key in ("a", "b", "c"):
+        throttle.record_failure(key)
+    assert throttle.size() == 2
+
+
+def test_throttle_sweep_expires_buckets() -> None:
+    now = [0.0]
+    throttle = AttemptThrottle(
+        max_failures=5, window_s=10.0, clock=lambda: now[0], max_keys=10
+    )
+    throttle.record_failure("a")
+    throttle.record_failure("b")
+    now[0] = 11.0
+    assert throttle.sweep() == 2
+    assert throttle.size() == 0
+
+
 def test_throttle_rejects_bad_arguments() -> None:
     with pytest.raises(ValueError):
         AttemptThrottle(max_failures=0)
     with pytest.raises(ValueError):
         AttemptThrottle(window_s=0.0)
+    with pytest.raises(ValueError):
+        AttemptThrottle(max_keys=0)

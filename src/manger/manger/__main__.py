@@ -54,11 +54,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "cookie_secure": settings.cookie_secure,
                         "session_ttl_s": settings.session_ttl_s,
                         "min_password_len": settings.min_password_len,
+                        "trust_proxy": settings.trust_proxy,
                     },
                     "sampler": {
                         "enabled": settings.enable_sampler,
                         "interval_s": settings.sample_interval_s,
                         "retention_s": settings.sample_retention_s,
+                    },
+                    "probe": {
+                        "max_concurrency": settings.probe_max_concurrency,
+                        "max_body": settings.max_upstream_body,
                     },
                 },
                 ensure_ascii=False,

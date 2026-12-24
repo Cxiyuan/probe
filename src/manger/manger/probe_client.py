@@ -7,12 +7,47 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
+
+DEFAULT_MAX_BODY = 1048576
+DEFAULT_MAX_CONCURRENCY = 4
+
+# 逐条登记的 probe 路由（方法 + 路径）。这里不提供任何通配，
+# 避免 BFF 变成 open proxy；规则单条操作只允许数字 id。
+_FIXED_ROUTES: dict[str, frozenset[str]] = {
+    "/api/v1/health": frozenset({"GET"}),
+    "/api/v1/engines": frozenset({"GET"}),
+    "/api/v1/stats": frozenset({"GET"}),
+    "/api/v1/filters": frozenset({"GET", "POST"}),
+    "/api/v1/filters/delete": frozenset({"POST"}),
+}
+_FILTER_PREFIX = "/api/v1/filters/"
+_FILTER_METHODS = frozenset({"GET", "PUT", "DELETE"})
+_FORBIDDEN_PATH_CHARS = frozenset("?#%\\")
+
+
+def registered_path(method: str, path: str) -> bool:
+    """白名单判断：不做路径归一化，含 ``..``/``//``/`?` 等一律拒绝。"""
+
+    if not path.startswith("/") or not path.isascii():
+        return False
+    if any(char in path for char in _FORBIDDEN_PATH_CHARS):
+        return False
+    if "//" in path or ".." in path:
+        return False
+    methods = _FIXED_ROUTES.get(path)
+    if methods is not None:
+        return method in methods
+    if path.startswith(_FILTER_PREFIX):
+        tail = path[len(_FILTER_PREFIX) :]
+        return method in _FILTER_METHODS and tail.isdigit()
+    return False
 
 
 class ProbeError(Exception):
@@ -31,14 +66,16 @@ class ProbeResult:
     body: Any
 
 
-def _decode(response: httpx.Response) -> Any:
-    content_type = response.headers.get("content-type", "")
+def _decode(content_type: str, raw: bytes, truncated: bool) -> Any:
+    text = raw.decode("utf-8", errors="replace")
+    if truncated:
+        return {"raw": text, "truncated": True}
     if "json" not in content_type.lower():
-        return {"raw": response.text[:4096]}
+        return {"raw": text[:4096]}
     try:
-        return response.json()
+        return json.loads(text)
     except (json.JSONDecodeError, ValueError):
-        return {"raw": response.text[:4096]}
+        return {"raw": text[:4096]}
 
 
 class ProbeClient:
@@ -49,9 +86,13 @@ class ProbeClient:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         max_connections: int = 8,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+        max_body: int = DEFAULT_MAX_BODY,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout = httpx.Timeout(timeout_s, connect=min(timeout_s, 1.0))
+        self._max_body = max(1024, max_body)
+        self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             timeout=self._timeout,
@@ -78,20 +119,47 @@ class ProbeClient:
         params: Mapping[str, Any] | None = None,
         json_body: Any = None,
     ) -> ProbeResult:
-        if not path.startswith("/api/v1/"):
-            raise ValueError(f"unregistered probe path: {path}")
+        upper = method.upper()
+        if not registered_path(upper, path):
+            raise ValueError(f"unregistered probe path: {upper} {path}")
+        request = self._client.build_request(
+            upper,
+            path,
+            params=dict(params) if params else None,
+            json=json_body,
+        )
         try:
-            response = await self._client.request(
-                method,
-                path,
-                params=dict(params) if params else None,
-                json=json_body,
-            )
+            async with self._semaphore:
+                response = await self._client.send(request, stream=True)
+                try:
+                    status = response.status_code
+                    content_type = response.headers.get("content-type", "")
+                    raw, truncated = await self._read_limited(response)
+                finally:
+                    await response.aclose()
         except httpx.TimeoutException as exc:
             raise ProbeError(504, "probe_timeout", "probe API timed out") from exc
         except httpx.HTTPError as exc:
             raise ProbeError(502, "probe_unreachable", "probe API is unreachable") from exc
-        return ProbeResult(status=response.status_code, body=_decode(response))
+        return ProbeResult(status=status, body=_decode(content_type, raw, truncated))
+
+    async def _read_limited(self, response: httpx.Response) -> tuple[bytes, bool]:
+        """按上限读取响应体，防止上游超大/流式响应把 BFF 内存吃穿。"""
+
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in response.aiter_bytes():
+            if not chunk:
+                continue
+            remaining = self._max_body - total
+            if remaining <= 0:
+                return b"".join(chunks), True
+            if len(chunk) > remaining:
+                chunks.append(chunk[:remaining])
+                return b"".join(chunks), True
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks), False
 
     async def health(self) -> ProbeResult:
         return await self.call("GET", "/api/v1/health")

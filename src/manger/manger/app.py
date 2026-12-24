@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import sys
 import time
@@ -28,11 +29,14 @@ from manger.routes import system as system_routes
 from manger.routes.deps import AppState, state_of
 from manger.sampler import StatsSampler
 from manger.security import AttemptThrottle, hash_password, new_token
-from manger.settings import ConfigError, Settings, host_header_allowed
+from manger.settings import ConfigError, Settings, host_header_allowed, origin_allowed
 from manger.store import StateStore
 
 BOOTSTRAP_ENV = "MANGER_ADMIN_PASSWORD"
 OPENAPI_URL = "/api/ui/v1/openapi.json"
+UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+logger = logging.getLogger("manger")
 
 
 def provision_password(state: AppState) -> None:
@@ -40,6 +44,13 @@ def provision_password(state: AppState) -> None:
 
     if state.store.password_hash() is not None:
         state.bootstrap_token = None
+        if os.environ.get(BOOTSTRAP_ENV, "").strip():
+            # 库里已有口令时环境变量不生效，运维以为在轮换口令而实际没有。
+            logger.warning(
+                "%s is ignored because a password is already set; "
+                "use POST /api/ui/v1/settings/password to rotate it",
+                BOOTSTRAP_ENV,
+            )
         return
 
     raw = os.environ.get(BOOTSTRAP_ENV, "")
@@ -95,7 +106,10 @@ def create_app(
     resolved.validate()
 
     probe_client = probe if probe is not None else ProbeClient(
-        resolved.probe_url, timeout_s=resolved.probe_timeout_s
+        resolved.probe_url,
+        timeout_s=resolved.probe_timeout_s,
+        max_concurrency=resolved.probe_max_concurrency,
+        max_body=resolved.max_upstream_body,
     )
     if store is None:
         store = StateStore(resolved.db_path)
@@ -127,13 +141,28 @@ def create_app(
     )
 
     @app.middleware("http")
-    async def host_guard(
+    async def request_guard(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         if not host_header_allowed(request.headers.get("host", ""), resolved.allowed_hosts):
             return error_response(
                 400, "host_not_allowed", "Host header must be a loopback hostname"
             )
+        if request.method in UNSAFE_METHODS:
+            origin = request.headers.get("origin")
+            if origin is not None and not origin_allowed(origin, resolved.allowed_hosts):
+                return error_response(
+                    403, "origin_not_allowed", "cross-origin writes are not allowed"
+                )
+            length = request.headers.get("content-length", "")
+            if length not in {"", "0"}:
+                media = request.headers.get("content-type", "").split(";", 1)[0]
+                if media.strip().lower() != "application/json":
+                    return error_response(
+                        415,
+                        "unsupported_media_type",
+                        "request body must be application/json",
+                    )
         return await call_next(request)
 
     @app.exception_handler(ApiError)
@@ -168,6 +197,12 @@ def create_app(
             str(exc.detail),
             headers=dict(exc.headers) if exc.headers else None,
         )
+
+    @app.exception_handler(Exception)
+    async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        # 未预期异常也必须走统一封套，不能让前端收到 PlainText 500。
+        logger.exception("unhandled error on %s %s", request.method, request.url.path)
+        return error_response(500, "internal_error", "internal server error")
 
     app.include_router(system_routes.public_router)
     app.include_router(auth_routes.router)

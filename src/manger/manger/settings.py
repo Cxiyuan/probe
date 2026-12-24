@@ -32,6 +32,15 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def origin_allowed(origin: str, allowed: tuple[str, ...]) -> bool:
+    """写请求的 Origin 必须落在回环白名单内（防跨站简单请求）。"""
+
+    parsed = urlparse(origin)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    return host_header_allowed(parsed.netloc, allowed)
+
+
 def host_header_allowed(header_value: str, allowed: tuple[str, ...]) -> bool:
     """校验 Host 头：去掉端口与 IPv6 方括号后必须命中白名单。"""
 
@@ -111,6 +120,10 @@ class Settings:
     enable_sampler: bool = True
     min_password_len: int = 12
     max_upstream_body: int = 1048576
+    probe_max_concurrency: int = 4
+    # 仅当 BFF 端口由本机受信反向代理（如 nginx）转发时才打开；
+    # 打开后登录限速按 X-Forwarded-For 的首个地址分桶。
+    trust_proxy: bool = False
     log_limit_max: int = 500
     cookie_name: str = "probe_ui_session"
     cookie_secure: bool = False
@@ -145,6 +158,10 @@ class Settings:
             max_upstream_body=_env_int(
                 source, "MANGER_MAX_UPSTREAM_BODY", defaults.max_upstream_body
             ),
+            probe_max_concurrency=_env_int(
+                source, "MANGER_PROBE_MAX_CONCURRENCY", defaults.probe_max_concurrency
+            ),
+            trust_proxy=_env_bool(source, "MANGER_TRUST_PROXY", defaults.trust_proxy),
             log_limit_max=_env_int(source, "MANGER_LOG_LIMIT_MAX", defaults.log_limit_max),
             cookie_name=_env_text(source, "MANGER_COOKIE_NAME", defaults.cookie_name),
             cookie_secure=_env_bool(source, "MANGER_COOKIE_SECURE", defaults.cookie_secure),
@@ -187,6 +204,8 @@ class Settings:
             raise ConfigError("MANGER_MIN_PASSWORD_LEN must be >= 8")
         if self.max_upstream_body < 1024:
             raise ConfigError("MANGER_MAX_UPSTREAM_BODY must be >= 1024")
+        if not (1 <= self.probe_max_concurrency <= 32):
+            raise ConfigError("MANGER_PROBE_MAX_CONCURRENCY must be within 1..32")
         if self.log_limit_max < 1:
             raise ConfigError("MANGER_LOG_LIMIT_MAX must be >= 1")
         if not self.cookie_name.strip():

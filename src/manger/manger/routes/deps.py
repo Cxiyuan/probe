@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -14,7 +17,13 @@ from fastapi import Depends, Request
 from manger.errors import ApiError
 from manger.probe_client import ProbeClient
 from manger.sampler import StatsSampler
-from manger.security import AttemptThrottle, token_fingerprint, tokens_equal
+from manger.security import (
+    AttemptThrottle,
+    hash_password,
+    token_fingerprint,
+    tokens_equal,
+    verify_password,
+)
 from manger.settings import Settings
 from manger.store import SessionRow, StateStore
 
@@ -29,6 +38,10 @@ class AppState:
     sampler: StatsSampler
     throttle: AttemptThrottle
     started_at: float
+    # 口令校验是阻塞的 scrypt；整个进程只允许少量并发，避免把 CPU 吃满。
+    password_semaphore: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(2)
+    )
     bootstrap_token: str | None = None
     metadata: dict[str, str] = field(default_factory=dict)
 
@@ -43,9 +56,52 @@ def get_state(request: Request) -> AppState:
     return state_of(request.app)
 
 
+def _normalized_ip(text: str) -> str:
+    value = text.strip()
+    if value.startswith("[") and "]" in value:
+        value = value[1 : value.index("]")]
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return ""
+
+
 def client_ip(request: Request) -> str:
-    client = request.client
-    return client.host if client is not None else ""
+    state = get_state(request)
+    peer = request.client.host if request.client is not None else ""
+    if state.settings.trust_proxy:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        first = forwarded.split(",", 1)[0].strip() if forwarded else ""
+        # 只有本机受信代理才会带 XFF；非法值回退到 socket 对端。
+        normalized = _normalized_ip(first) if first else ""
+        if normalized:
+            return normalized
+    return peer
+
+
+async def verify_password_guarded(state: AppState, password: str, encoded: str) -> bool:
+    async with state.password_semaphore:
+        return await asyncio.to_thread(verify_password, password, encoded)
+
+
+async def hash_password_guarded(state: AppState, password: str) -> str:
+    async with state.password_semaphore:
+        return await asyncio.to_thread(hash_password, password)
+
+
+def retry_after_seconds(state: AppState, key: str) -> int:
+    remaining = state.throttle.state(key).blocked_for_s
+    return max(1, math.ceil(remaining))
+
+
+def raise_too_many(state: AppState, key: str) -> None:
+    retry_after = retry_after_seconds(state, key)
+    raise ApiError(
+        429,
+        "too_many_attempts",
+        f"too many failed attempts; retry in {retry_after}s",
+        headers={"Retry-After": str(retry_after)},
+    )
 
 
 def lookup_session(request: Request, state: AppState) -> SessionRow | None:

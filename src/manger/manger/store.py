@@ -15,6 +15,16 @@ from pathlib import Path
 
 SCHEMA_VERSION = 1
 
+
+def _best_effort_chmod(path: Path, mode: int) -> None:
+    """权限收紧失败（只读挂载、非属主）不阻断启动：部署侧有 systemd 加固。"""
+
+    try:
+        path.chmod(mode)
+    except OSError:
+        return
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -61,6 +71,8 @@ class StateStore:
     def initialize(self) -> None:
         parent = Path(self._path).parent
         parent.mkdir(parents=True, exist_ok=True)
+        # 库里含口令哈希与 CSRF token：目录 0700、库文件 0600（不依赖 umask）。
+        _best_effort_chmod(parent, 0o700)
         with self._lock, closing(self._connect()) as conn:
             conn.executescript(SCHEMA)
             conn.execute("PRAGMA journal_mode=WAL")
@@ -69,10 +81,13 @@ class StateStore:
                 ("schema_version", str(SCHEMA_VERSION)),
             )
             conn.commit()
+        _best_effort_chmod(Path(self._path), 0o600)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._path, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        # 外部进程（运维 sqlite3 CLI、第二实例）持锁时等待而不是立刻抛 locked。
+        conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
     @contextmanager

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -12,14 +11,17 @@ from pydantic import BaseModel, Field
 
 from manger import PHASE
 from manger.errors import ApiError
-from manger.routes.deps import AppState, client_ip, get_state, lookup_session, require_csrf
-from manger.security import (
-    hash_password,
-    new_token,
-    token_fingerprint,
-    tokens_equal,
-    verify_password,
+from manger.routes.deps import (
+    AppState,
+    client_ip,
+    get_state,
+    hash_password_guarded,
+    lookup_session,
+    raise_too_many,
+    require_csrf,
+    verify_password_guarded,
 )
+from manger.security import new_token, token_fingerprint, tokens_equal
 from manger.store import SessionRow
 
 router = APIRouter(prefix="/api/ui/v1/auth", tags=["auth"])
@@ -79,34 +81,19 @@ def session_payload(state: AppState, row: SessionRow) -> dict[str, Any]:
     }
 
 
-def _retry_after_seconds(state: AppState, key: str) -> int:
-    remaining = state.throttle.state(key).blocked_for_s
-    return max(1, math.ceil(remaining))
-
-
-def _raise_too_many(state: AppState, key: str) -> None:
-    retry_after = _retry_after_seconds(state, key)
-    raise ApiError(
-        429,
-        "too_many_attempts",
-        f"too many failed login attempts; retry in {retry_after}s",
-        headers={"Retry-After": str(retry_after)},
-    )
-
-
 @router.post("/login")
 async def login(request: Request, response: Response, body: LoginBody) -> dict[str, Any]:
     state = get_state(request)
     ip = client_ip(request)
     key = f"login:{ip}"
     if state.throttle.state(key).blocked_for_s > 0:
-        _raise_too_many(state, key)
+        raise_too_many(state, key)
 
     encoded = state.store.password_hash()
     if encoded is None:
         raise ApiError(409, "not_initialized", "admin password is not set; use /auth/bootstrap")
 
-    if not verify_password(body.password, encoded):
+    if not await verify_password_guarded(state, body.password, encoded):
         # 触发上限的这次仍按凭据错误回 401；下一次请求才会被限速拒绝。
         state.throttle.record_failure(key)
         raise ApiError(401, "unauthenticated", "invalid password")
@@ -133,7 +120,7 @@ async def bootstrap(request: Request, response: Response, body: BootstrapBody) -
             f"password must be at least {state.settings.min_password_len} characters",
         )
 
-    state.store.set_password_hash(hash_password(body.password))
+    state.store.set_password_hash(await hash_password_guarded(state, body.password))
     state.bootstrap_token = None
     issued = issue_session(state, client_ip(request))
     set_session_cookie(response, state, issued.token)

@@ -9,7 +9,13 @@ from pathlib import Path
 import pytest
 
 from manger.__main__ import main
-from manger.settings import ConfigError, Settings, host_header_allowed, is_loopback_host
+from manger.settings import (
+    ConfigError,
+    Settings,
+    host_header_allowed,
+    is_loopback_host,
+    origin_allowed,
+)
 
 
 def test_is_loopback_host() -> None:
@@ -41,6 +47,8 @@ def test_from_env_parses_values() -> None:
             "MANGER_SAMPLE_INTERVAL_S": "2.5",
             "MANGER_ALLOWED_HOSTS": "127.0.0.1, localhost",
             "MANGER_COOKIE_SECURE": "true",
+            "MANGER_TRUST_PROXY": "yes",
+            "MANGER_PROBE_MAX_CONCURRENCY": "6",
         }
     )
     assert settings.host == "127.0.0.1"
@@ -49,6 +57,8 @@ def test_from_env_parses_values() -> None:
     assert settings.sample_interval_s == 2.5
     assert settings.allowed_hosts == ("127.0.0.1", "localhost")
     assert settings.cookie_secure is True
+    assert settings.trust_proxy is True
+    assert settings.probe_max_concurrency == 6
 
 
 def test_from_env_defaults() -> None:
@@ -103,6 +113,22 @@ def test_validate_rejects_retention_below_interval() -> None:
 def test_validate_rejects_weak_min_password() -> None:
     with pytest.raises(ConfigError):
         replace(Settings(), min_password_len=4).validate()
+
+
+def test_validate_rejects_bad_probe_concurrency() -> None:
+    with pytest.raises(ConfigError):
+        replace(Settings(), probe_max_concurrency=0).validate()
+    with pytest.raises(ConfigError):
+        replace(Settings(), probe_max_concurrency=33).validate()
+
+
+def test_origin_allowed() -> None:
+    allowed = ("127.0.0.1", "localhost", "::1")
+    assert origin_allowed("http://127.0.0.1:8080", allowed)
+    assert origin_allowed("https://localhost", allowed)
+    assert not origin_allowed("http://evil.example", allowed)
+    assert not origin_allowed("null", allowed)
+    assert not origin_allowed("", allowed)
 
 
 def test_with_overrides() -> None:

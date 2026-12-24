@@ -59,6 +59,45 @@ def test_login_throttle(client: TestClient) -> None:
     assert response.headers["retry-after"].isdigit()
 
 
+def test_login_throttle_uses_forwarded_ip_when_trusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MANGER_ADMIN_PASSWORD", ADMIN_PASSWORD)
+    settings = Settings(
+        db_path=str(tmp_path / "trusted.db"),
+        enable_sampler=False,
+        min_password_len=8,
+        allowed_hosts=TEST_HOSTS,
+        trust_proxy=True,
+    )
+    probe = ProbeClient(
+        settings.probe_url, transport=httpx.MockTransport(FakeProbe().handler)
+    )
+    application = create_app(settings, probe=probe)
+    with TestClient(application) as client:
+        noisy = {"x-forwarded-for": "203.0.113.9"}
+        for _ in range(5):
+            response = client.post(
+                f"{API}/auth/login", json={"password": "nope"}, headers=noisy
+            )
+            assert response.status_code == 401
+        blocked = client.post(f"{API}/auth/login", json={"password": "nope"}, headers=noisy)
+        assert blocked.status_code == 429
+
+        # 另一个来源 IP 不应该被同一桶连带封锁。
+        other = {"x-forwarded-for": "198.51.100.7"}
+        fresh = client.post(
+            f"{API}/auth/login", json={"password": ADMIN_PASSWORD}, headers=other
+        )
+        assert fresh.status_code == 200
+
+        store = state_of(application).store
+        with sqlite3.connect(store.path) as conn:
+            row = conn.execute("SELECT client_ip FROM sessions").fetchone()
+        assert row is not None
+        assert row[0] == "198.51.100.7"
+
+
 def test_session_anonymous(client: TestClient) -> None:
     response = client.get(f"{API}/auth/session")
     assert response.status_code == 200

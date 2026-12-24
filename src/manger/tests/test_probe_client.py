@@ -1,0 +1,143 @@
+"""ProbeClient：路径白名单、错误映射、响应体上限与并发上限。"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from typing import Any
+
+import httpx
+import pytest
+
+from manger.probe_client import ProbeClient, ProbeError, registered_path
+
+BASE_URL = "http://127.0.0.1:8787"
+
+
+def _client(handler: Any, **kwargs: Any) -> ProbeClient:
+    return ProbeClient(BASE_URL, transport=httpx.MockTransport(handler), **kwargs)
+
+
+def _sync_handler(response: httpx.Response) -> Callable[[httpx.Request], httpx.Response]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return response
+
+    return handler
+
+
+def test_registered_path_whitelist() -> None:
+    assert registered_path("GET", "/api/v1/health")
+    assert registered_path("POST", "/api/v1/filters")
+    assert registered_path("GET", "/api/v1/filters/42")
+    assert registered_path("PUT", "/api/v1/filters/42")
+    assert registered_path("DELETE", "/api/v1/filters/42")
+    assert registered_path("POST", "/api/v1/filters/delete")
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("DELETE", "/api/v1/health"),
+        ("GET", "/api/v1/filters/../health"),
+        ("GET", "/api/v1//health"),
+        ("GET", "/api/v1/health?probe=1"),
+        ("GET", "/api/v1/health#frag"),
+        ("GET", "/api/v1/filters/abc"),
+        ("POST", "/api/v1/filters/1"),
+        ("GET", "/other/v1/health"),
+        ("GET", "api/v1/health"),
+    ],
+)
+def test_registered_path_rejects(method: str, path: str) -> None:
+    assert not registered_path(method, path)
+
+
+def test_call_rejects_unregistered_path() -> None:
+    client = _client(_sync_handler(httpx.Response(200, json={"ok": True})))
+    with pytest.raises(ValueError):
+        asyncio.run(client.call("GET", "/api/v1/filters/../health"))
+
+
+def test_timeout_maps_to_504() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    client = _client(handler)
+    with pytest.raises(ProbeError) as caught:
+        asyncio.run(client.call("GET", "/api/v1/health"))
+    assert caught.value.status_code == 504
+    assert caught.value.code == "probe_timeout"
+
+
+def test_connect_error_maps_to_502() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=request)
+
+    client = _client(handler)
+    with pytest.raises(ProbeError) as caught:
+        asyncio.run(client.call("GET", "/api/v1/health"))
+    assert caught.value.status_code == 502
+    assert caught.value.code == "probe_unreachable"
+
+
+def test_non_json_body_is_summarized() -> None:
+    client = _client(
+        _sync_handler(
+            httpx.Response(200, content=b"plain text", headers={"content-type": "text/plain"})
+        )
+    )
+    result = asyncio.run(client.call("GET", "/api/v1/health"))
+    assert result.status == 200
+    assert result.body == {"raw": "plain text"}
+
+
+def test_broken_json_falls_back_to_raw() -> None:
+    client = _client(
+        _sync_handler(
+            httpx.Response(
+                200,
+                content=b"{not json",
+                headers={"content-type": "application/json"},
+            )
+        )
+    )
+    result = asyncio.run(client.call("GET", "/api/v1/health"))
+    assert result.body == {"raw": "{not json"}
+
+
+def test_response_body_is_bounded() -> None:
+    client = _client(
+        _sync_handler(
+            httpx.Response(
+                200,
+                content=b"x" * 5000,
+                headers={"content-type": "application/json"},
+            )
+        ),
+        max_body=1024,
+    )
+    result = asyncio.run(client.call("GET", "/api/v1/health"))
+    body = result.body
+    assert isinstance(body, dict)
+    assert body["truncated"] is True
+    assert len(body["raw"]) == 1024
+
+
+def test_concurrency_limit() -> None:
+    state = {"current": 0, "peak": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        state["current"] += 1
+        state["peak"] = max(state["peak"], state["current"])
+        await asyncio.sleep(0.02)
+        state["current"] -= 1
+        return httpx.Response(200, json={"ok": True})
+
+    client = _client(handler, max_concurrency=2)
+
+    async def scenario() -> None:
+        await asyncio.gather(*(client.call("GET", "/api/v1/health") for _ in range(6)))
+        await client.aclose()
+
+    asyncio.run(scenario())
+    assert state["peak"] <= 2
