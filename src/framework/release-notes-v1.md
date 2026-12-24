@@ -1,7 +1,7 @@
 # 统一抓包入口 v1
 
 本 Release 由 tag 触发的 CI 在 `linux/amd64` 上构建并运行 ctest 后生成；资产为
-`probe-interface` 与 `probe-interface.sha256`。下载后需 `chmod +x probe-interface`。
+`probe` 与 `probe.sha256`。下载后需 `chmod +x probe`。
 
 ## v1 交付内容
 

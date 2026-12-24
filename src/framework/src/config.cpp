@@ -522,7 +522,7 @@ std::string root_privilege_error(std::uint64_t euid) {
     if (euid == 0) {
         return {};
     }
-    return "probe-interface must run as root (euid=0); current euid=" + std::to_string(euid);
+    return "probe must run as root (euid=0); current euid=" + std::to_string(euid);
 }
 
 bool parse_cli(int argc, char** argv, CliOptions& options, std::string& error) {
@@ -718,10 +718,10 @@ bool load_config(const CliOptions& options, AppConfig& config, std::string& erro
 
 std::string usage_text() {
     return
-        "Usage: probe-interface [options]\n"
+        "Usage: probe [options]\n"
         "\n"
         "Options:\n"
-        "  --config <path>        JSON config file (default: /xbits/etc/probe-interface.json)\n"
+        "  --config <path>        JSON config file (default: /xbits/etc/probe.json)\n"
         "  --iface <name|any>     Capture interface (default: any = all interfaces)\n"
         "  --db <path>            SQLite path (default: /xbits/data/filters.db)\n"
         "  --api <host:port>      API endpoint (default: 127.0.0.1:8787; host must be 127.0.0.1)\n"

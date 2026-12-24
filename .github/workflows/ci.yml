@@ -148,7 +148,7 @@ jobs:
       - name: Verify development version fallback
         run: |
           set -euo pipefail
-          version="$(./build/probe-interface --version | awk '{print $2}')"
+          version="$(./build/probe --version | awk '{print $2}')"
           sha="$(git rev-parse --short=12 HEAD)"
           echo "version=${version} sha=${sha}"
           test "${version}" = "0.0.0-dev+${sha}"
@@ -246,8 +246,8 @@ jobs:
         run: |
           set -euo pipefail
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             sudo umount /xbits/etc 2>/dev/null || true
             sudo umount /xbits/data 2>/dev/null || true
             sudo rm -rf /xbits
@@ -270,10 +270,10 @@ jobs:
             sudo stat -c '%a %U:%G %s %n' /xbits /xbits/etc /xbits/data 2>&1 || true
             sudo find /xbits -maxdepth 2 -printf '%M %u:%g %s %p\n' 2>&1 || true
             sudo ls -la /xbits /xbits/etc /xbits/data 2>&1 || true
-            if sudo test -f /xbits/etc/probe-interface.json; then
-              echo "--- /xbits/etc/probe-interface.json ---"
-              sudo cat /xbits/etc/probe-interface.json 2>&1 || true
-              sudo cp /xbits/etc/probe-interface.json \
+            if sudo test -f /xbits/etc/probe.json; then
+              echo "--- /xbits/etc/probe.json ---"
+              sudo cat /xbits/etc/probe.json 2>&1 || true
+              sudo cp /xbits/etc/probe.json \
                 "${RUNNER_TEMP}/runtime-diagnostic-actual.json" 2>/dev/null || true
               if [ -n "${expected_defaults:-}" ] &&
                 jq empty "${RUNNER_TEMP}/runtime-diagnostic-actual.json" 2>/dev/null; then
@@ -304,7 +304,7 @@ jobs:
             local expected_rc="${3:-}"
             set +e
             local output
-            output="$(sudo timeout --signal=TERM 5s ./build/probe-interface \
+            output="$(sudo timeout --signal=TERM 5s ./build/probe \
               --api 127.0.0.1:18792 2>&1)"
             local rc=$?
             set -e
@@ -339,7 +339,7 @@ jobs:
           echo "== non-root startup is rejected before /xbits is created =="
           sudo rm -rf /xbits
           set +e
-          nonroot_output="$(./build/probe-interface --api 127.0.0.1:18788 2>&1)"
+          nonroot_output="$(./build/probe --api 127.0.0.1:18788 2>&1)"
           nonroot_rc=$?
           set -e
           echo "exit=${nonroot_rc} output=${nonroot_output}"
@@ -351,7 +351,7 @@ jobs:
           sudo rm -rf /xbits
           # 日志重定向由 runner 创建，root 进程写入；无需让 sudo 影响重定向。
           # shellcheck disable=SC2024
-          sudo timeout --signal=TERM 20s ./build/probe-interface --api 127.0.0.1:18787 \
+          sudo timeout --signal=TERM 20s ./build/probe --api 127.0.0.1:18787 \
             >"${RUNNER_TEMP}/probe-root.log" 2>&1 &
           app_pid=$!
           health_ok=false
@@ -374,7 +374,7 @@ jobs:
           echo
           test "$(stat -c '%a' /xbits/etc)" = "755"
           test "$(stat -c '%a' /xbits/data)" = "755"
-          test -f /xbits/etc/probe-interface.json
+          test -f /xbits/etc/probe.json
           test -f /xbits/data/filters.db
           for _ in $(seq 1 20); do
             if grep -q 'capture started on interface=any' "${RUNNER_TEMP}/probe-root.log"; then
@@ -403,10 +403,10 @@ jobs:
             "store": {"path": "/xbits/data/filters.db"}
           }'
           jq -e --argjson expected "${expected_defaults}" '. == $expected' \
-            /xbits/etc/probe-interface.json >/dev/null
+            /xbits/etc/probe.json >/dev/null
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
-          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+          sudo pkill -TERM -x probe 2>/dev/null || true
           sleep 0.5
           sudo rm -rf /xbits
 
@@ -414,11 +414,11 @@ jobs:
           sudo rm -rf /xbits
           sudo mkdir -p /xbits/etc /xbits/data
           printf '%s\n' '{"api":{"port":18790}}' | \
-            sudo tee /xbits/etc/probe-interface.json >/dev/null
-          sudo cp /xbits/etc/probe-interface.json \
+            sudo tee /xbits/etc/probe.json >/dev/null
+          sudo cp /xbits/etc/probe.json \
             "${RUNNER_TEMP}/probe-existing-before.json"
           # shellcheck disable=SC2024
-          sudo timeout --signal=TERM 20s ./build/probe-interface \
+          sudo timeout --signal=TERM 20s ./build/probe \
             >"${RUNNER_TEMP}/probe-existing.log" 2>&1 &
           existing_pid=$!
           existing_health=false
@@ -445,23 +445,23 @@ jobs:
             sleep 0.25
           done
           grep -q 'capture started on interface=any' "${RUNNER_TEMP}/probe-existing.log"
-          sudo cmp -s /xbits/etc/probe-interface.json \
+          sudo cmp -s /xbits/etc/probe.json \
             "${RUNNER_TEMP}/probe-existing-before.json"
           jq -e '. == {"api":{"port":18790}}' \
-            /xbits/etc/probe-interface.json >/dev/null
+            /xbits/etc/probe.json >/dev/null
           sudo kill -TERM "${existing_pid}" 2>/dev/null || true
           wait "${existing_pid}" 2>/dev/null || true
-          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+          sudo pkill -TERM -x probe 2>/dev/null || true
           sleep 0.5
           sudo rm -rf /xbits
 
           echo "== --db-only still generates the exact default config =="
           # shellcheck disable=SC2024
-          sudo ./build/probe-interface --db /xbits/data/custom.db --print-config \
+          sudo ./build/probe --db /xbits/data/custom.db --print-config \
             >"${RUNNER_TEMP}/probe-db-only.json"
-          test -f /xbits/etc/probe-interface.json
+          test -f /xbits/etc/probe.json
           jq -e --argjson expected "${expected_defaults}" '. == $expected' \
-            /xbits/etc/probe-interface.json >/dev/null
+            /xbits/etc/probe.json >/dev/null
           jq -e '.store.path == "/xbits/data/custom.db" and .capture.interface == "any"' \
             "${RUNNER_TEMP}/probe-db-only.json" >/dev/null
           test ! -e /xbits/data/filters.db
@@ -479,8 +479,8 @@ jobs:
           echo "== default config file unwritable fails without fallback =="
           sudo rm -rf /xbits
           sudo mkdir -p /xbits/etc
-          sudo ln -s /proc/probe-interface-unwritable-config.json \
-            /xbits/etc/probe-interface.json
+          sudo ln -s /proc/probe-unwritable-config.json \
+            /xbits/etc/probe.json
           expect_startup_failure "config-file-unwritable" \
             "${RUNNER_TEMP}/probe-config-unwritable.log" 2
           sudo rm -rf /xbits
@@ -507,7 +507,7 @@ jobs:
               printf '%s\n' 'diagnostics-probe stderr' \
                 >>"${RUNNER_TEMP}/probe-diagnostics-app.log"
               printf '%s\n' '{"probe_field": true}' | \
-                sudo tee /xbits/etc/probe-interface.json >/dev/null
+                sudo tee /xbits/etc/probe.json >/dev/null
               expected_defaults='{"probe_field": false}'
               false
             )" 2>&1
@@ -519,8 +519,8 @@ jobs:
             grep -Fq 'diagnostics-probe stdout' <<<"${probe_output}"
             grep -Fq 'diagnostics-probe stderr' <<<"${probe_output}"
             grep -Fq -- '--- /xbits permissions and contents ---' <<<"${probe_output}"
-            grep -Fq -- '--- /xbits/etc/probe-interface.json ---' <<<"${probe_output}"
-            grep -Fq '/xbits/etc/probe-interface.json' <<<"${probe_output}"
+            grep -Fq -- '--- /xbits/etc/probe.json ---' <<<"${probe_output}"
+            grep -Fq '/xbits/etc/probe.json' <<<"${probe_output}"
             grep -Fq '"probe_field": true' <<<"${probe_output}"
             grep -Fq '"probe_field": false' <<<"${probe_output}"
             grep -Fq 'runtime-diagnostic-expected.sorted.json' <<<"${probe_output}"
@@ -533,8 +533,8 @@ jobs:
         run: |
           set -euo pipefail
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             sudo rm -rf /xbits
           }
           trap cleanup EXIT
@@ -566,7 +566,7 @@ jobs:
 
           sudo rm -rf /xbits
           # shellcheck disable=SC2024
-          sudo timeout --signal=TERM 20s ./build/probe-interface --iface "${iface}" \
+          sudo timeout --signal=TERM 20s ./build/probe --iface "${iface}" \
             --api 127.0.0.1:18794 >"${RUNNER_TEMP}/probe-offload.log" 2>&1 &
           app_pid=$!
           ready=false
@@ -611,7 +611,7 @@ jobs:
 
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
-          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+          sudo pkill -TERM -x probe 2>/dev/null || true
           echo "real-interface offload verification passed"
       - name: Verify TSO/TSO6 family on a real veth
         run: |
@@ -620,8 +620,8 @@ jobs:
           local_if="of${suffix}l"
           peer_if="of${suffix}p"
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             sudo ip link del "${local_if}" 2>/dev/null || true
             sudo rm -rf /xbits
           }
@@ -643,7 +643,7 @@ jobs:
 
           sudo rm -rf /xbits
           # shellcheck disable=SC2024
-          sudo timeout --signal=TERM 20s ./build/probe-interface --iface "${local_if}" \
+          sudo timeout --signal=TERM 20s ./build/probe --iface "${local_if}" \
             --api 127.0.0.1:18795 >"${RUNNER_TEMP}/probe-veth-offload.log" 2>&1 &
           app_pid=$!
           ready=false
@@ -687,8 +687,8 @@ jobs:
           set -euo pipefail
           engine_veths=(zeek-out)
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             for name in "${engine_veths[@]}"; do
               sudo ip link del "${name}" 2>/dev/null || true
             done
@@ -729,7 +729,7 @@ jobs:
             create_engine_veths "$3"
             sudo rm -rf /xbits
             # shellcheck disable=SC2024
-            sudo timeout --signal=TERM 60s ./build/probe-interface --iface probe-mtu-a \
+            sudo timeout --signal=TERM 60s ./build/probe --iface probe-mtu-a \
               --api "127.0.0.1:${port}" >"${log}" 2>&1 &
             app_pid=$!
             ready=false
@@ -800,7 +800,7 @@ jobs:
 
             sudo kill -TERM "${app_pid}" 2>/dev/null || true
             wait "${app_pid}" 2>/dev/null || true
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
             summary="$(grep -E 'zeek sent [0-9]+/[0-9]+ B, send_errors [0-9]+, mtu_errors [0-9]+' "${log}" | tail -1 || true)"
             echo "${expected}: summary=${summary}"
             test -n "${summary}"
@@ -819,8 +819,8 @@ jobs:
         run: |
           set -euo pipefail
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             sudo ip link del probe-perm-a 2>/dev/null || true
             sudo rm -rf /xbits
           }
@@ -848,7 +848,7 @@ jobs:
           set +e
           # shellcheck disable=SC2024
           sudo setpriv --bounding-set=-net_admin --inh-caps=-net_admin --ambient-caps=-net_admin \
-            ./build/probe-interface --iface probe-perm-a --api 127.0.0.1:18798 \
+            ./build/probe --iface probe-perm-a --api 127.0.0.1:18798 \
             >"${RUNNER_TEMP}/probe-eperm.log" 2>&1
           rc=$?
           set -e
@@ -863,8 +863,8 @@ jobs:
           set -euo pipefail
           engine_veths=(zeek-out)
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             sudo ip link del zeek-in 2>/dev/null || true
             for name in "${engine_veths[@]}"; do
               sudo ip link del "${name}" 2>/dev/null || true
@@ -889,7 +889,7 @@ jobs:
           sudo rm -rf /xbits
           # shellcheck disable=SC2024
           # shellcheck disable=SC2024
-          sudo timeout --signal=TERM 30s ./build/probe-interface --iface probe-name-a \
+          sudo timeout --signal=TERM 30s ./build/probe --iface probe-name-a \
             --api 127.0.0.1:18799 >"${RUNNER_TEMP}/probe-name.log" 2>&1 &
           app_pid=$!
           ready=false
@@ -927,15 +927,15 @@ jobs:
 
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
-          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+          sudo pkill -TERM -x probe 2>/dev/null || true
 
       - name: Verify missing CAP_NET_ADMIN leaves process alive
         run: |
           set -euo pipefail
           engine_veths=(zeek-out)
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             for name in "${engine_veths[@]}"; do
               sudo ip link del "${name}" 2>/dev/null || true
             done
@@ -958,7 +958,7 @@ jobs:
           # shellcheck disable=SC2024
           # shellcheck disable=SC2024
           sudo timeout --signal=TERM 30s setpriv --bounding-set=-net_admin \
-            --inh-caps=-net_admin --ambient-caps=-net_admin ./build/probe-interface \
+            --inh-caps=-net_admin --ambient-caps=-net_admin ./build/probe \
             --iface probe-cap-a --api 127.0.0.1:18800 \
             >"${RUNNER_TEMP}/probe-no-cap.log" 2>&1 &
           app_pid=$!
@@ -983,15 +983,15 @@ jobs:
 
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
-          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+          sudo pkill -TERM -x probe 2>/dev/null || true
 
       - name: Verify missing ip keeps process alive as unsupported
         run: |
           set -euo pipefail
           engine_veths=(zeek-out)
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             for name in "${engine_veths[@]}"; do
               sudo ip link del "${name}" 2>/dev/null || true
             done
@@ -1013,7 +1013,7 @@ jobs:
           sudo rm -rf /xbits
           # shellcheck disable=SC2024
           # shellcheck disable=SC2024
-          sudo timeout --signal=TERM 30s env PATH=/nonexistent ./build/probe-interface \
+          sudo timeout --signal=TERM 30s env PATH=/nonexistent ./build/probe \
             --iface probe-ip-a --api 127.0.0.1:18801 \
             >"${RUNNER_TEMP}/probe-no-ip.log" 2>&1 &
           app_pid=$!
@@ -1038,14 +1038,14 @@ jobs:
 
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
-          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+          sudo pkill -TERM -x probe 2>/dev/null || true
       - name: Verify kMtuMismatch auto-raises inherited veth MTU
         run: |
           set -euo pipefail
           engine_veths=(zeek-out)
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             for name in "${engine_veths[@]}"; do
               sudo ip link del "${name}" 2>/dev/null || true
             done
@@ -1068,7 +1068,7 @@ jobs:
 
           sudo rm -rf /xbits
           # shellcheck disable=SC2024
-          sudo timeout --signal=TERM 60s ./build/probe-interface --iface probe-mtu2-a \
+          sudo timeout --signal=TERM 60s ./build/probe --iface probe-mtu2-a \
             --api 127.0.0.1:18803 >"${RUNNER_TEMP}/probe-mtu-auto.log" 2>&1 &
           app_pid=$!
           ready=false
@@ -1153,14 +1153,14 @@ jobs:
 
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
-          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+          sudo pkill -TERM -x probe 2>/dev/null || true
       - name: Verify explicit veth_mtu does not auto-raise
         run: |
           set -euo pipefail
           engine_veths=(zeek-out)
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             for name in "${engine_veths[@]}"; do
               sudo ip link del "${name}" 2>/dev/null || true
             done
@@ -1184,7 +1184,7 @@ jobs:
 
           sudo rm -rf /xbits
           # shellcheck disable=SC2024
-          sudo timeout --signal=TERM 60s ./build/probe-interface \
+          sudo timeout --signal=TERM 60s ./build/probe \
             --config "${RUNNER_TEMP}/mtu-explicit.json" --iface probe-mtu3-a \
             --api 127.0.0.1:18804 >"${RUNNER_TEMP}/probe-mtu-explicit.log" 2>&1 &
           app_pid=$!
@@ -1267,14 +1267,14 @@ jobs:
 
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
-          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+          sudo pkill -TERM -x probe 2>/dev/null || true
       - name: Verify stop latency under sustained real send I/O
         run: |
           set -euo pipefail
           engine_veths=(zeek-out)
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             sudo pkill -TERM -f "${RUNNER_TEMP}/blast.py" 2>/dev/null || true
             for name in "${engine_veths[@]}"; do
               sudo ip link del "${name}" 2>/dev/null || true
@@ -1316,7 +1316,7 @@ jobs:
             sudo rm -rf /xbits
             log="${RUNNER_TEMP}/probe-stop-${round}.log"
             # shellcheck disable=SC2024
-            sudo timeout --signal=TERM 30s ./build/probe-interface \
+            sudo timeout --signal=TERM 30s ./build/probe \
               --config "${RUNNER_TEMP}/stop-latency.json" --iface probe-stop-a \
               --api "127.0.0.1:$((18810 + round))" >"${log}" 2>&1 &
             app_pid=$!
@@ -1365,7 +1365,7 @@ jobs:
             test "${sent}" -ge 1000
 
             start_ns="$(date +%s%N)"
-            child_pid="$(pgrep -nx probe-interface)"
+            child_pid="$(pgrep -nx probe)"
             test -n "${child_pid}"
             sudo kill -TERM "${child_pid}"
             wait "${app_pid}" 2>/dev/null || true
@@ -1406,8 +1406,8 @@ jobs:
             done <<<"${pids}"
           }
           cleanup() {
-            sudo pkill -TERM -x probe-interface 2>/dev/null || true
-            sudo pkill -KILL -x probe-interface 2>/dev/null || true
+            sudo pkill -TERM -x probe 2>/dev/null || true
+            sudo pkill -KILL -x probe 2>/dev/null || true
             kill_netns_holders
             sudo ip netns del "${ns_name}" 2>/dev/null || true
             for name in "${engine_veths[@]}"; do
@@ -1483,13 +1483,13 @@ jobs:
           netns_config+="\"veth\":\"zeek-out\",\"peer\":\"zeek-in\","
           netns_config+="\"netns_pidfile\":\"${pidfile}\"}}}}"
           printf '%s\n' "${netns_config}" >"${config}"
-          sudo ./build/probe-interface --config "${config}" --iface probe-ns-a \
+          sudo ./build/probe --config "${config}" --iface probe-ns-a \
             --print-config | jq -e --arg pidfile "${pidfile}" \
             '.dispatch.engines.zeek.netns_pidfile == $pidfile' >/dev/null
 
           sudo rm -rf /xbits
           # shellcheck disable=SC2024
-          sudo timeout --signal=TERM 120s ./build/probe-interface \
+          sudo timeout --signal=TERM 120s ./build/probe \
             --config "${config}" --iface probe-ns-a \
             --api "127.0.0.1:${port}" >"${log}" 2>&1 &
           app_pid=$!
@@ -1614,5 +1614,5 @@ jobs:
 
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
-          sudo pkill -TERM -x probe-interface 2>/dev/null || true
+          sudo pkill -TERM -x probe 2>/dev/null || true
           echo "container netns verification passed"

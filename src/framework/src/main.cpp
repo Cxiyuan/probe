@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cli.version) {
-        std::printf("probe-interface %s (contract %s)\n", PROBE_VERSION, probe::kContractVersion);
+        std::printf("probe %s (contract %s)\n", PROBE_VERSION, probe::kContractVersion);
         return 0;
     }
 

@@ -79,7 +79,7 @@ App::~App() {
 
 bool App::initialize(std::string& error) {
     logger_.log(LogLevel::kInfo,
-                std::string("probe-interface starting (contract=") + kContractVersion + ")");
+                std::string("probe starting (contract=") + kContractVersion + ")");
 
     stats_ = create_stats(logger_, error);
     if (!stats_) {
@@ -318,7 +318,7 @@ void App::shutdown() {
     }
 
     log_summary();
-    logger_.log(LogLevel::kInfo, "probe-interface stopped");
+    logger_.log(LogLevel::kInfo, "probe stopped");
 }
 
 void App::log_summary() {

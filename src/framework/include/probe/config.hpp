@@ -15,7 +15,7 @@
 namespace probe {
 
 inline constexpr const char* kDefaultConfigDir = "/xbits/etc";
-inline constexpr const char* kDefaultConfigPath = "/xbits/etc/probe-interface.json";
+inline constexpr const char* kDefaultConfigPath = "/xbits/etc/probe.json";
 inline constexpr const char* kDefaultDbDir = "/xbits/data";
 inline constexpr const char* kDefaultDbPath = "/xbits/data/filters.db";
 

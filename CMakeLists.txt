@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(probe_interface VERSION 0.1.0 LANGUAGES CXX)
+project(probe VERSION 0.1.0 LANGUAGES CXX)
 
 # 对外版本字符串：release workflow 用 -DPROBE_VERSION_OVERRIDE=<tag> 注入；
 # 本地/普通 push 无 tag 时回退为 0.0.0-dev+<12 位 short sha>。
@@ -67,13 +67,13 @@ add_library(probe_main_obj OBJECT src/framework/src/main.cpp)
 target_link_libraries(probe_main_obj PRIVATE probe_framework probe_warnings)
 
 if(PROBE_ALL_MODULES_PRESENT AND TARGET probe_modules)
-    add_executable(probe-interface $<TARGET_OBJECTS:probe_main_obj>)
-    target_link_libraries(probe-interface
+    add_executable(probe $<TARGET_OBJECTS:probe_main_obj>)
+    target_link_libraries(probe
         PRIVATE probe_framework probe_modules probe_warnings Threads::Threads)
-    message(STATUS "probe-interface executable enabled")
+    message(STATUS "probe executable enabled")
 else()
     message(STATUS
-        "probe-interface executable deferred: all six src/modules/<name> directories are required")
+        "probe executable deferred: all six src/modules/<name> directories are required")
 endif()
 
 if(PROBE_BUILD_TESTS)
