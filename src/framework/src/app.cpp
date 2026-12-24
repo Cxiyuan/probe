@@ -1,13 +1,16 @@
 #include "app.hpp"
 
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <cstdint>
 #include <ctime>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <utility>
 
 #include <signal.h>
@@ -34,12 +37,12 @@ bool is_positive_pid(const std::string& text) {
     if (text.empty()) {
         return false;
     }
-    for (const char c : text) {
-        if (c < '0' || c > '9') {
-            return false;
-        }
-    }
-    return text.find_first_not_of('0') != std::string::npos;
+    std::uint64_t pid = 0;
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto result = std::from_chars(begin, end, pid);
+    return result.ec == std::errc() && result.ptr == end && pid > 0 &&
+           pid <= static_cast<std::uint64_t>(std::numeric_limits<int>::max());
 }
 
 // 每次 ensure 重新读取 pidfile，容器重启换 PID 后自动指向新 netns。

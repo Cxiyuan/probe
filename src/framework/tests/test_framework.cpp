@@ -508,6 +508,14 @@ void test_default_paths_and_root() {
     CHECK(parsed.at("store").at("path") == "/xbits/data/filters.db");
 }
 
+void test_usage_text() {
+    const std::string usage = probe::usage_text();
+    CHECK(usage.rfind("Usage: probe [options]\n", 0) == 0);
+    CHECK(usage.find("default: /xbits/etc/probe.json") != std::string::npos);
+    CHECK(usage.find("default: /xbits/data/filters.db") != std::string::npos);
+    CHECK(usage.find("--version") != std::string::npos);
+}
+
 void test_config_json_output() {
     probe::AppConfig config;
     config.capture.interface_name = "eth0";
@@ -557,6 +565,16 @@ void test_engine_netns_config() {
     CHECK(config.dispatch.endpoints[zeek_index].netns_pidfile ==
           "/run/probe/zeek.pid");
 
+    // v1.4.0 只保留 zeek，已移除的引擎必须被配置层拒绝。
+    CHECK(!load("probe-engine-dpi.json",
+                R"json({"dispatch":{"engines":{"dpi":{"veth":"dpi-out","peer":"dpi-in"}}}})json",
+                config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-engine-suricata.json",
+                R"json({"dispatch":{"engines":{"suricata":{"veth":"suricata-out","peer":"suricata-in"}}}})json",
+                config, error));
+    CHECK(!error.empty());
+
     // netns 与 netns_pidfile 互斥。
     CHECK(!load("probe-netns-both.json",
                 R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns":"12","netns_pidfile":"/run/zeek.pid"}}}})json",
@@ -572,14 +590,30 @@ void test_engine_netns_config() {
                 R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns":"0"}}}})json",
                 config, error));
     CHECK(!error.empty());
+    CHECK(!load("probe-netns-pid-too-large.json",
+                R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns":"2147483648"}}}})json",
+                config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-netns-control-char.json",
+                R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns":"zeek\nnetns"}}}})json",
+                config, error));
+    CHECK(!error.empty());
 
-    // netns_pidfile 必须是绝对路径且不含换行。
+    // netns_pidfile 必须是绝对路径且不含换行/回车/NUL。
     CHECK(!load("probe-netns-relative-pidfile.json",
                 R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns_pidfile":"relative/zeek.pid"}}}})json",
                 config, error));
     CHECK(!error.empty());
     CHECK(!load("probe-netns-newline-pidfile.json",
                 R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns_pidfile":"/run/zeek\n.pid"}}}})json",
+                config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-netns-carriage-return-pidfile.json",
+                R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns_pidfile":"/run/zeek\r.pid"}}}})json",
+                config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-netns-nul-pidfile.json",
+                R"json({"dispatch":{"engines":{"zeek":{"veth":"zeek-out","peer":"zeek-in","netns_pidfile":"/run/zeek\u0000.pid"}}}})json",
                 config, error));
     CHECK(!error.empty());
 
@@ -851,6 +885,7 @@ void test_offload_ioctl_unsupported() {
 }
 
 void test_engine_names() {
+    CHECK(probe::kEngineCount == static_cast<std::size_t>(1));
     CHECK(std::string(probe::engine_name(probe::Engine::kZeek)) == "zeek");
     probe::Engine engine = probe::Engine::kZeek;
     CHECK(probe::engine_from_name("zeek", engine));
@@ -871,6 +906,7 @@ int main() {
     test_cli();
     test_config_file();
     test_default_paths_and_root();
+    test_usage_text();
     test_config_json_output();
     test_engine_netns_config();
     test_network_system_sysfs();

@@ -345,6 +345,8 @@ VethOpResult classify_ip_result(const CommandOutcome& outcome, const char* actio
                                      std::string(action) + ": " + outcome.output);
     }
     if (contains(output, "cannot open network namespace") ||
+        contains(output, "cannot find netns") ||
+        contains(output, "invalid netns name") ||
         contains(output, "no such process") ||
         (contains(output, "ns/net") && contains(output, "no such file or directory"))) {
         return VethOpResult::failure(VethOpStatus::kNetnsUnavailable,

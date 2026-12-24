@@ -575,7 +575,7 @@ void test_create_failure_degrades_engine() {
 
 void test_netns_creates_peer_inside_and_configures_both() {
     Harness harness;
-    std::string target = "4242";
+    std::string target = "zeek-netns";
     probe::DispatchConfig config = base_config();
     config.resolved_veth_mtu = 9000;
     config.netns_target_provider =
@@ -590,7 +590,7 @@ void test_netns_creates_peer_inside_and_configures_both() {
     dispatch->check_once();
 
     CHECK_EQ(harness.network.create_calls.size(), static_cast<std::size_t>(1));
-    CHECK_EQ(harness.network.create_calls[0], std::string("zeek-out|zeek-in@4242"));
+    CHECK_EQ(harness.network.create_calls[0], std::string("zeek-out|zeek-in@zeek-netns"));
     // 对端不在宿主 netns：宿主 links 里只有本端，对端在 netns_links。
     CHECK_TRUE(harness.network.links.find("zeek-in") == harness.network.links.end());
     CHECK_EQ(harness.network.netns_links.size(), static_cast<std::size_t>(1));
@@ -600,10 +600,10 @@ void test_netns_creates_peer_inside_and_configures_both() {
 
     CHECK_EQ(harness.network.set_mtu_calls.size(), static_cast<std::size_t>(2));
     CHECK_EQ(harness.network.set_mtu_calls[0], std::string("zeek-out=9000"));
-    CHECK_EQ(harness.network.set_mtu_calls[1], std::string("zeek-in=9000@4242"));
+    CHECK_EQ(harness.network.set_mtu_calls[1], std::string("zeek-in=9000@zeek-netns"));
     CHECK_EQ(harness.network.set_up_calls.size(), static_cast<std::size_t>(2));
     CHECK_EQ(harness.network.set_up_calls[0], std::string("zeek-out"));
-    CHECK_EQ(harness.network.set_up_calls[1], std::string("zeek-in@4242"));
+    CHECK_EQ(harness.network.set_up_calls[1], std::string("zeek-in@zeek-netns"));
 
     const probe::EngineStatus status = dispatch->status(probe::Engine::kZeek);
     CHECK_TRUE(status.created_by_program);

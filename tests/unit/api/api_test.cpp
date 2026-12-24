@@ -441,6 +441,7 @@ void test_storage_failure_mapping(Fixture& fixture) {
 }
 
 void test_engines_and_stats(Fixture& fixture) {
+    CHECK_EQ(probe::kEngineCount, static_cast<std::size_t>(1));
     probe::EngineStatus status;
     status.engine = probe::Engine::kZeek;
     status.state = probe::EngineState::kAvailable;
@@ -482,6 +483,7 @@ void test_engines_and_stats(Fixture& fixture) {
     CHECK_EQ(stats_body["captured"]["packets"].get<int>(), 10);
     CHECK_EQ(stats_body["captured"]["bytes"].get<int>(), 1000);
     CHECK_EQ(stats_body["engines"].size(), static_cast<std::size_t>(1));
+    CHECK_EQ(stats_body["engines"][0]["engine"].get<std::string>(), std::string("zeek"));
     CHECK_EQ(stats_body["engines"][0]["sent"]["packets"].get<int>(), 6);
     CHECK_EQ(stats_body["rates"]["captured"]["last_1s"]["packets"].get<int>(), 0);
     CHECK_EQ(stats_body["engines"][0]["rates"]["last_1s"]["bytes"].get<int>(), 100);
