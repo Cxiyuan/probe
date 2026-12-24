@@ -16,7 +16,7 @@ SERVER_MAC = bytes.fromhex("020000000002")
 def checksum(data):
     if len(data) % 2:
         data += b"\x00"
-    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
     total = (total >> 16) + (total & 0xFFFF)
     total += total >> 16
     return (~total) & 0xFFFF
@@ -24,7 +24,7 @@ def checksum(data):
 
 class PcapWriter:
     def __init__(self, path):
-        self._output = open(path, "wb")
+        self._output = open(path, "wb")  # noqa: SIM115
         self._output.write(
             struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
         )
