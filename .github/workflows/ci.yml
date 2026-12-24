@@ -1488,7 +1488,7 @@ jobs:
               sleep 0.25
             done
             echo "wait_for_engine ${target} timed out: state=${state} in_netns=${in_netns}" \
-              "created=${created} status=${status} mtu=${mtu}" >&2
+              "created=${created} status=${status} mtu=${mtu} detail=${detail}" >&2
             return 1
           }
 
@@ -1676,7 +1676,7 @@ jobs:
 
           wait_for_engine() {
             local target="$1"
-            local engines="" state="" in_netns="" created="" status="" mtu=""
+            local engines="" state="" in_netns="" created="" status="" mtu="" detail=""
             for _ in $(seq 1 80); do
               engines="$(curl -fsS "http://127.0.0.1:${port}/api/v1/engines" 2>/dev/null || true)"
               if [ -n "${engines}" ]; then
@@ -1685,6 +1685,7 @@ jobs:
                 created="$(jq -r '.engines[] | select(.engine == "zeek") | .created_by_program' <<<"${engines}")"
                 status="$(jq -r '.engines[] | select(.engine == "zeek") | .veth_status' <<<"${engines}")"
                 mtu="$(jq -r '.engines[] | select(.engine == "zeek") | .effective_mtu' <<<"${engines}")"
+                detail="$(jq -r '.engines[] | select(.engine == "zeek") | .detail' <<<"${engines}")"
                 if [ "${target}" = "available" ] && [ "${state}" = "available" ] &&
                   [ "${in_netns}" = "true" ] && [ "${created}" = "true" ] &&
                   [ "${status}" = "ok" ] && [ "${mtu}" = "1400" ]; then
