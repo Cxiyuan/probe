@@ -19,7 +19,7 @@
 仅靠“数据 UDS 断连/拒绝”无法区分 B（connector 崩溃）与 C（connector 活着但 Kafka 不可达）。v1 用数据面 `ACK/ERROR` 响应帧（#74 §4.1）+ 独立控制面双重信号，writer 不猜：
 
 - **控制 UDS**：`/run/probe/egress/connector.ctl`（与数据 UDS 分开）。connector 启动后保持监听/订阅；状态帧为一行 JSON：`{"state":"A|C","epoch":<单调递增>,"pid":...,"boot_id":"...","updated_monotonic_ms":...,"reason":"..."}`。v1 不定义 `DRAINING` 控制状态；优雅停机用数据面 `CONNECTOR_STOPPING` 错误帧（#74 §4.1）表达，按 B 处理并写有界缓存，不得记成 C。
-- **状态文件**：`/run/probe/egress/connector-state.json`，原子写（tmp+rename+fsync）；字段同上。它是排序锚点：connector 先把状态切到 C 并落盘，再发 `KAFKA_UNAVAILABLE` 错误帧，最后拒绝/关闭数据连接。
+- **状态文件**：`/run/probe/egress/connector-state.json`，原子写（tmp+rename+fsync）；字段同上。它是排序锚点：connector 先把状态切到 C 并落盘，再发 `KAFKA_UNAVAILABLE` 错误帧，最后拒绝数据写入（数据 UDS 保持打开）。
 - **数据面拒绝帧**：C 期间 connector 不关闭数据 UDS，而是对每个写入返回显式 `KAFKA_UNAVAILABLE` 错误帧（带 epoch/seq，见 #74 §4.1），不得静默接收后丢弃。writer 收到该帧即走 C，不写缓存；该帧是 C 的权威信号，控制面缺失时仍按 C。
 - **心跳/TTL**：connector 每 1s 更新状态文件/控制帧；writer 超过 3 个周期未更新视为控制面失效。`pid`/`boot_id` 不匹配视为旧状态。
 - **writer 判定顺序（冻结）**：
@@ -29,7 +29,7 @@
   4. 数据写入失败/拒绝，且控制面缺失/过期/不匹配：若数据面收到 `KAFKA_UNAVAILABLE` 错误帧（#74 §4.1），即使控制面缺失也按 C，不缓存；只有连该错误帧都没有时，才因数据面不可用按 B 缓存并审计 `STATE_UNKNOWN`。
   5. 控制状态为 C 但数据 UDS 仍可写 → 按 C 处理（停止写入、不缓存、告警 connector 违约），不得继续直写。
 - **唯一缓存入口 + C 优先级**：数据 UDS 写入失败/连接拒绝才允许缓存；但 `KAFKA_UNAVAILABLE` 错误帧的优先级高于控制面缺失：收到即 C、不缓存。数据 UDS 可写时，任何控制面异常都不触发缓存；`STATE_UNKNOWN→B` 只覆盖“数据面不可用且没有 C 证据”的 connector 故障，不覆盖 Kafka 不可达。
-- **connector 义务**：Kafka 探测失败后必须先在数据面发送 `KAFKA_UNAVAILABLE`（并更新控制状态），再拒绝/关闭数据连接；违反此顺序属于 connector 缺陷，由 F10 覆盖。控制面自身故障不得被当成 C。
+- **connector 义务**：Kafka 探测失败后必须先在数据面发送 `KAFKA_UNAVAILABLE`（并更新控制状态），再拒绝数据写入、保持连接打开；违反此顺序属于 connector 缺陷，由 F10 覆盖。控制面自身故障不得被当成 C。
 
 ## 2. 阈值与恢复（已拍板）
 
