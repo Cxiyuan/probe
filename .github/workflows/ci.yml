@@ -288,6 +288,7 @@ jobs:
             --xml-pretty --xml coverage/coverage.xml \
             --html-details coverage/index.html \
             --print-summary \
+            --gcov-ignore-parse-errors negative_hits.warn_once_per_file \
             --fail-under-line 60 \
             --fail-under-function 50
           cat coverage/summary.txt
