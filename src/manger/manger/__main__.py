@@ -60,6 +60,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "enabled": settings.enable_sampler,
                         "interval_s": settings.sample_interval_s,
                         "retention_s": settings.sample_retention_s,
+                        "persist_retention_s": settings.sample_persist_retention_s,
                     },
                     "probe": {
                         "max_concurrency": settings.probe_max_concurrency,

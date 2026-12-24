@@ -73,25 +73,61 @@ def provision_password(state: AppState) -> None:
     sys.stderr.flush()
 
 
+def run_maintenance(state: AppState) -> None:
+    """一次性维护：过期会话、超保留期采样、过期登录失败记录。"""
+
+    now_s = int(time.time())
+    state.store.purge_expired(now_s)
+    state.store.purge_samples(
+        now_s * 1000 - state.settings.sample_persist_retention_s * 1000
+    )
+    state.store.purge_login_failures(time.time() - state.throttle.window_s)
+    state.throttle.sweep()
+
+
+async def maintenance_loop(state: AppState, interval_s: float = 60.0) -> None:
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            await asyncio.to_thread(run_maintenance, state)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # 维护失败不能把进程带下水
+            logger.exception("maintenance pass failed")
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     state = state_of(app)
     state.store.initialize()
-    state.store.purge_expired(int(time.time()))
+    now_s = int(time.time())
+    state.store.purge_expired(now_s)
+    # 登录失败计数重启后不清零：只恢复仍在滑窗内的记录。
+    state.throttle.load(
+        state.store.login_failures(time.time() - state.throttle.window_s)
+    )
     provision_password(state)
 
-    task: asyncio.Task[None] | None = None
+    sampler_task: asyncio.Task[None] | None = None
     if state.settings.enable_sampler:
-        task = asyncio.create_task(state.sampler.run(), name="manger-stats-sampler")
+        sampler_task = asyncio.create_task(
+            state.sampler.run(), name="manger-stats-sampler"
+        )
+    maintenance_task = asyncio.create_task(
+        maintenance_loop(state), name="manger-maintenance"
+    )
     try:
         yield
     finally:
-        if task is not None:
+        if sampler_task is not None:
             state.sampler.request_stop()
             with contextlib.suppress(TimeoutError, asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=5)
-            if not task.done():
-                task.cancel()
+                await asyncio.wait_for(sampler_task, timeout=5)
+            if not sampler_task.done():
+                sampler_task.cancel()
+        maintenance_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await maintenance_task
         await state.probe.aclose()
 
 
@@ -135,6 +171,8 @@ def create_app(
             probe_client,
             interval_s=resolved.sample_interval_s,
             retention_s=resolved.sample_retention_s,
+            persist_retention_s=resolved.sample_persist_retention_s,
+            store=store,
         ),
         throttle=throttle if throttle is not None else AttemptThrottle(),
         started_at=time.time(),
@@ -215,4 +253,4 @@ def create_app(
     return app
 
 
-__all__ = ["create_app", "provision_password"]
+__all__ = ["create_app", "maintenance_loop", "provision_password", "run_maintenance"]

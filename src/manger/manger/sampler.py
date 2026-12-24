@@ -7,6 +7,8 @@ P0 只保留内存（默认 5s × 1h）；P1 再落 stats_samples。
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -14,6 +16,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from manger.probe_client import ProbeClient, ProbeError
+from manger.store import StateStore
 
 MAX_SAMPLES = 20000
 
@@ -64,6 +67,32 @@ class StatsSample:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> StatsSample:
+        """从落库 JSON 复原；字段缺失/类型漂移一律降级为 0，不抛异常。"""
+
+        def text(key: str) -> str:
+            value = data.get(key)
+            return value if isinstance(value, str) else ""
+
+        return cls(
+            ts_ms=_int(data.get("ts_ms")),
+            uptime_ms=_int(data.get("uptime_ms")),
+            captured_packets=_int(data.get("captured_packets")),
+            captured_bytes=_int(data.get("captured_bytes")),
+            matched_packets=_int(data.get("matched_packets")),
+            filtered_out_packets=_int(data.get("filtered_out_packets")),
+            accepted_packets=_int(data.get("accepted_packets")),
+            queue_drops=_int(data.get("queue_drops")),
+            all_down_drops=_int(data.get("all_down_drops")),
+            captured_pps_1s=_int(data.get("captured_pps_1s")),
+            engine=text("engine"),
+            engine_state=text("engine_state"),
+            engine_sent_packets=_int(data.get("engine_sent_packets")),
+            engine_send_errors=_int(data.get("engine_send_errors")),
+            engine_mtu_errors=_int(data.get("engine_mtu_errors")),
+        )
+
 
 def build_sample(
     stats: Mapping[str, Any], engines: Mapping[str, Any], now_ms: int
@@ -99,20 +128,28 @@ class StatsSampler:
         *,
         interval_s: float = 5.0,
         retention_s: int = 3600,
+        persist_retention_s: int | None = None,
+        store: StateStore | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         if interval_s <= 0:
             raise ValueError("interval_s must be > 0")
         if retention_s <= 0:
             raise ValueError("retention_s must be > 0")
+        persisted = retention_s if persist_retention_s is None else persist_retention_s
+        if persisted < retention_s:
+            raise ValueError("persist_retention_s must be >= retention_s")
         self._probe = probe
         self._interval_s = interval_s
         self._retention_s = retention_s
+        self._persist_retention_s = persisted
+        self._store = store
         self._clock = clock
         self._samples: deque[StatsSample] = deque(maxlen=MAX_SAMPLES)
         self._stop = False
         self._wake = asyncio.Event()
         self._errors = 0
+        self._persist_errors = 0
 
     @property
     def interval_s(self) -> float:
@@ -126,11 +163,61 @@ class StatsSampler:
     def errors(self) -> int:
         return self._errors
 
+    @property
+    def persist_retention_s(self) -> int:
+        return self._persist_retention_s
+
+    @property
+    def history_retention_s(self) -> int:
+        """历史查询可用的真实窗口：有库就用落库保留期。"""
+
+        return self._persist_retention_s if self._store is not None else self._retention_s
+
+    @property
+    def persist_errors(self) -> int:
+        return self._persist_errors
+
     def record(self, sample: StatsSample) -> None:
-        """供测试与 P1 落库路径复用。"""
+        """内存环形缓冲 + （可选）落库。落库失败只计数，不影响采样。"""
 
         self._evict(sample.ts_ms)
         self._samples.append(sample)
+        if self._store is None:
+            return
+        try:
+            self._store.insert_sample(
+                sample.ts_ms,
+                json.dumps(sample.to_dict(), separators=(",", ":")),
+            )
+        except sqlite3.Error:
+            self._persist_errors += 1
+
+    def history(self, window_s: int, now_ms: int | None = None) -> tuple[list[StatsSample], str]:
+        """历史窗口：优先落库（支持 > 内存保留期），库不可用/无数据回退内存。"""
+
+        now = int(self._clock() * 1000) if now_ms is None else now_ms
+        if self._store is None:
+            return self._window_from(window_s, now), "memory"
+        try:
+            rows = self._store.list_samples(now - window_s * 1000)
+        except sqlite3.Error:
+            self._persist_errors += 1
+            return self._window_from(window_s, now), "memory"
+        samples: list[StatsSample] = []
+        for _ts_ms, payload in rows:
+            try:
+                decoded = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(decoded, dict):
+                samples.append(StatsSample.from_dict(decoded))
+        if not samples:
+            return self._window_from(window_s, now), "memory"
+        return samples, "sqlite"
+
+    def _window_from(self, window_s: int, now_ms: int) -> list[StatsSample]:
+        horizon = now_ms - window_s * 1000
+        return [sample for sample in self._samples if sample.ts_ms >= horizon]
 
     def _evict(self, now_ms: int) -> None:
         horizon = now_ms - self._retention_s * 1000

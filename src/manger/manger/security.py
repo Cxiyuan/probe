@@ -13,7 +13,7 @@ import secrets
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 SCRYPT_N = 1 << 14
@@ -122,7 +122,7 @@ class AttemptThrottle:
         self,
         max_failures: int = 5,
         window_s: float = 300.0,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = time.time,
         max_keys: int = 1024,
     ) -> None:
         if max_failures < 1:
@@ -208,6 +208,28 @@ class AttemptThrottle:
     def reset(self, key: str) -> None:
         with self._lock:
             self._failures.pop(key, None)
+
+    @property
+    def window_s(self) -> float:
+        return self._window_s
+
+    def load(self, items: Iterable[tuple[str, float]]) -> int:
+        """启动时从库恢复失败记录（wall clock 秒），返回恢复的 key 数。"""
+
+        now = self._clock()
+        with self._lock:
+            for key, stamp in items:
+                if stamp < now - self._window_s:
+                    continue
+                bucket = self._failures.get(key)
+                if bucket is None:
+                    bucket = deque()
+                    self._failures[key] = bucket
+                bucket.append(stamp)
+            self._prune_all(now)
+            while len(self._failures) > self._max_keys:
+                self._evict_oldest()
+            return len(self._failures)
 
     def size(self) -> int:
         """仅用于测试断言与内存自检。"""

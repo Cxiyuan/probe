@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Request
 
 from manger import CONTRACT, PHASE, __version__
 from manger.errors import ApiError
-from manger.routes.deps import get_state, require_csrf
+from manger.routes.deps import AppState, get_state, require_csrf
 from manger.sampler import parse_window
 from manger.sysinfo import collect_system_state
 from manger.upstream import forward, safe_get
@@ -25,9 +25,30 @@ router = APIRouter(
 )
 
 
+def _cache_is_fresh(state: AppState, since_ms: int) -> bool:
+    """since_ms 之后没有新采样且缓存未超两个采样周期，就可直接回缓存。"""
+
+    if state.overview_cache is None:
+        return False
+    last = state.sampler.last()
+    if last is None or since_ms < last.ts_ms:
+        return False
+    age_ms = int(time.time() * 1000) - state.overview_cache_ts_ms
+    ttl_ms = int(max(1.0, state.sampler.interval_s * 2) * 1000)
+    return 0 <= age_ms <= ttl_ms
+
+
 @router.get("/overview")
-async def overview(request: Request) -> dict[str, Any]:
+async def overview(request: Request, since_ms: int | None = None) -> dict[str, Any]:
     state = get_state(request)
+    if since_ms is not None and since_ms < 0:
+        raise ApiError(400, "invalid_since", "since_ms must be >= 0")
+    if since_ms is not None and _cache_is_fresh(state, since_ms):
+        cached = dict(state.overview_cache or {})
+        cached["cached"] = True
+        return cached
+
+    now_ms = int(time.time() * 1000)
     health, engines, stats, system_state = await asyncio.gather(
         safe_get(state.probe, "/api/v1/health"),
         safe_get(state.probe, "/api/v1/engines"),
@@ -37,8 +58,9 @@ async def overview(request: Request) -> dict[str, Any]:
 
     errors = [item["error"] for item in (health, engines, stats) if item["error"] is not None]
     last = state.sampler.last()
-    return {
-        "generated_at_ms": int(time.time() * 1000),
+    payload: dict[str, Any] = {
+        "generated_at_ms": now_ms,
+        "cached": False,
         "bff": {
             "version": __version__,
             "phase": PHASE,
@@ -61,8 +83,13 @@ async def overview(request: Request) -> dict[str, Any]:
             "samples": len(state.sampler.snapshot()),
             "errors": state.sampler.errors,
             "last_ts_ms": last.ts_ms if last is not None else None,
+            "persist_retention_s": state.sampler.persist_retention_s,
+            "persist_errors": state.sampler.persist_errors,
         },
     }
+    state.overview_cache = payload
+    state.overview_cache_ts_ms = now_ms
+    return payload
 
 
 @router.get("/stats")
@@ -80,15 +107,18 @@ async def engines(request: Request) -> dict[str, Any]:
 @router.get("/stats/history")
 async def stats_history(request: Request, window: str = "15m") -> dict[str, Any]:
     state = get_state(request)
+    retention = state.sampler.history_retention_s
     try:
-        window_s = parse_window(window, retention_s=state.sampler.retention_s)
+        window_s = parse_window(window, retention_s=retention)
     except ValueError as exc:
         raise ApiError(400, "invalid_window", str(exc)) from exc
-    samples = state.sampler.snapshot(window_s)
+    samples, source = await asyncio.to_thread(state.sampler.history, window_s)
     return {
         "window_s": window_s,
         "requested": window,
+        "retention_s": retention,
         "interval_s": state.sampler.interval_s,
+        "source": source,
         "count": len(samples),
         "samples": [sample.to_dict() for sample in samples],
     }

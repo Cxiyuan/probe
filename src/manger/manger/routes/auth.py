@@ -18,7 +18,9 @@ from manger.routes.deps import (
     hash_password_guarded,
     lookup_session,
     raise_too_many,
+    record_failure,
     require_csrf,
+    reset_failure,
     verify_password_guarded,
 )
 from manger.security import new_token, token_fingerprint, tokens_equal
@@ -95,10 +97,10 @@ async def login(request: Request, response: Response, body: LoginBody) -> dict[s
 
     if not await verify_password_guarded(state, body.password, encoded):
         # 触发上限的这次仍按凭据错误回 401；下一次请求才会被限速拒绝。
-        state.throttle.record_failure(key)
+        record_failure(state, key)
         raise ApiError(401, "unauthenticated", "invalid password")
 
-    state.throttle.reset(key)
+    reset_failure(state, key)
     issued = issue_session(state, ip)
     set_session_cookie(response, state, issued.token)
     return session_payload(state, issued.row)

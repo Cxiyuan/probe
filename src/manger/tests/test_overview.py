@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import time
+
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -64,15 +67,17 @@ def test_stats_probe_down(client: TestClient, csrf: str, fake_probe: FakeProbe) 
 
 def test_history_window(client: TestClient, app: FastAPI, csrf: str) -> None:
     sampler = state_of(app).sampler
+    now_ms = int(time.time() * 1000)
     for index in range(5):
         sampler.record(
-            build_sample(STATS_PAYLOAD, ENGINES_PAYLOAD, 1_700_000_000_000 + index * 1000)
+            build_sample(STATS_PAYLOAD, ENGINES_PAYLOAD, now_ms - (4 - index) * 1000)
         )
 
     response = client.get(f"{API}/stats/history", params={"window": "15m"})
     assert response.status_code == 200
     payload = response.json()
     assert payload["window_s"] == 900
+    assert payload["source"] == "sqlite"
     assert payload["count"] == 5
     stamps = [sample["ts_ms"] for sample in payload["samples"]]
     assert stamps == sorted(stamps)
@@ -94,6 +99,42 @@ def test_history_invalid_window(client: TestClient, csrf: str) -> None:
 
 
 def test_history_clamps_to_retention(client: TestClient, csrf: str) -> None:
-    response = client.get(f"{API}/stats/history", params={"window": "10h"})
+    response = client.get(f"{API}/stats/history", params={"window": "30h"})
     assert response.status_code == 200
-    assert response.json()["window_s"] == 3600
+    assert response.json()["window_s"] == 86400
+    assert response.json()["retention_s"] == 86400
+
+
+def test_overview_serves_cache_when_nothing_new(
+    client: TestClient, app: FastAPI, fake_probe: FakeProbe, csrf: str
+) -> None:
+    now_ms = int(time.time() * 1000)
+    state = state_of(app)
+    state.sampler.record(build_sample(STATS_PAYLOAD, ENGINES_PAYLOAD, now_ms))
+
+    first = client.get(f"{API}/overview")
+    assert first.status_code == 200
+    assert first.json()["cached"] is False
+    calls = len(fake_probe.requests)
+
+    second = client.get(
+        f"{API}/overview", params={"since_ms": first.json()["generated_at_ms"]}
+    )
+    assert second.status_code == 200
+    payload = second.json()
+    assert payload["cached"] is True
+    assert payload["generated_at_ms"] == first.json()["generated_at_ms"]
+    # 命中缓存时不能再敲 probe。
+    assert len(fake_probe.requests) == calls
+
+
+@pytest.mark.parametrize(
+    ("value", "code"),
+    (("-1", "invalid_since"), ("abc", "invalid_argument")),
+)
+def test_overview_bad_since_ms(
+    client: TestClient, csrf: str, value: str, code: str
+) -> None:
+    response = client.get(f"{API}/overview", params={"since_ms": value})
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == code

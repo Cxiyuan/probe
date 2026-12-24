@@ -20,7 +20,9 @@ from manger.routes.deps import (
     get_state,
     hash_password_guarded,
     raise_too_many,
+    record_failure,
     require_csrf,
+    reset_failure,
     verify_password_guarded,
 )
 
@@ -112,7 +114,10 @@ async def read_settings(request: Request) -> dict[str, Any]:
             "enabled": settings.enable_sampler,
             "interval_s": settings.sample_interval_s,
             "retention_s": settings.sample_retention_s,
+            "persist_retention_s": settings.sample_persist_retention_s,
             "samples": len(state.sampler.snapshot()),
+            "persisted_samples": state.store.count_samples(),
+            "persist_errors": state.sampler.persist_errors,
         },
         "logs": {
             "source": "journald",
@@ -142,9 +147,9 @@ async def change_password(
 
     if not await verify_password_guarded(state, body.current_password, encoded):
         # 改口令不要求已登录口令验证以外的凭证，所以要跟登录共用滑窗限速。
-        state.throttle.record_failure(key)
+        record_failure(state, key)
         raise ApiError(400, "invalid_password", "current password is incorrect")
-    state.throttle.reset(key)
+    reset_failure(state, key)
     if len(body.new_password) < state.settings.min_password_len:
         raise ApiError(
             400,

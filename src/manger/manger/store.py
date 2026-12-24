@@ -13,7 +13,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _best_effort_chmod(path: Path, mode: int) -> None:
@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS stats_samples (
     ts_ms INTEGER PRIMARY KEY,
     payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS login_failures (
+    client_ip TEXT NOT NULL,
+    failed_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS login_failures_failed_at ON login_failures (failed_at);
 """
 
 
@@ -197,4 +202,39 @@ class StateStore:
     def purge_samples(self, before_ms: int) -> int:
         with self._cursor() as cursor:
             cursor.execute("DELETE FROM stats_samples WHERE ts_ms < ?", (before_ms,))
+            return int(cursor.rowcount)
+
+    def count_samples(self) -> int:
+        with self._cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS total FROM stats_samples")
+            row = cursor.fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    # ---- 登录失败记录（重启不清零；wall clock 秒） ----
+
+    def record_login_failure(self, key: str, failed_at: float) -> None:
+        with self._cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO login_failures (client_ip, failed_at) VALUES (?, ?)",
+                (key, failed_at),
+            )
+
+    def login_failures(self, since_s: float) -> list[tuple[str, float]]:
+        with self._cursor() as cursor:
+            cursor.execute(
+                "SELECT client_ip, failed_at FROM login_failures "
+                "WHERE failed_at >= ? ORDER BY failed_at ASC",
+                (since_s,),
+            )
+            rows = cursor.fetchall()
+        return [(str(row["client_ip"]), float(row["failed_at"])) for row in rows]
+
+    def purge_login_failures(self, before_s: float) -> int:
+        with self._cursor() as cursor:
+            cursor.execute("DELETE FROM login_failures WHERE failed_at < ?", (before_s,))
+            return int(cursor.rowcount)
+
+    def delete_login_failures(self, key: str) -> int:
+        with self._cursor() as cursor:
+            cursor.execute("DELETE FROM login_failures WHERE client_ip = ?", (key,))
             return int(cursor.rowcount)

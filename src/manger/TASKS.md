@@ -14,6 +14,17 @@
 - [x] T-02 P0 零 probe 改动；probe 侧最小改动排到 P1。
 - [x] T-03 规则写只走 probe HTTP API，BFF 不碰 `/xbits/data/filters.db`。
 - [x] T-04 特权动作（配置应用/重启/升级）留给 P1 的 root helper，BFF 不持 root。
+- [x] T-05 会话库维持「每请求短连接 + WAL + busy_timeout」；不做长连接。单管理员本机
+      UI 的并发量很小，短连接天然线程安全；维护改由后台协程每 60s 扫一次。
+- [x] T-06 `GET /overview?since_ms=` 的语义：`since_ms` 传 UI 上次 `generated_at_ms`；
+      若上次之后没有新采样且聚合缓存未超两个采样周期，直接回缓存（`cached=true`、不敲 probe）；
+      否则重新采集。口径见 AC-54。
+- [x] T-07 stats 采样落库保留期默认 86400s（`MANGER_SAMPLE_PERSIST_RETENTION_S`，上限 7d），
+      内存环形缓冲仍按 `sample_retention_s` 保留 1h，历史查询窗口按落库保留期夹取。
+- [x] T-08 `MANGER_TRUST_PROXY` 默认关闭；只有本机反向代理确实重写 `X-Forwarded-For` 时才打开，
+      否则任何人可伪造来源 IP 绕过登录限速。
+- [x] T-09 写请求统一要求 `application/json` 且 `Origin`（若存在）必须在回环白名单内；
+      错误码新增 `unsupported_media_type`（415）与 `origin_not_allowed`（403）。
 
 ## T.1 P0 骨架（本期）
 
@@ -40,15 +51,22 @@
 - [x] T-1H 设置闭环后端：`GET /settings`（只读参数 + 能力矩阵）、
       `POST /settings/password`（改口令 + 全量吊销旧会话）。
 
-## T.2 P0 加固（接口不变，只补内部质量）
+## T.2 P0 加固（本期已全部完成，接口只增不改）
 
-- [ ] T-20 会话存储改为 `sqlite3` 单连接 + 后台清理协程（现为每请求短连接）。
-- [ ] T-21 `GET /logs` 增加 `q` 关键字过滤（PCRE 关闭，纯子串匹配）。
-- [ ] T-22 `GET /overview` 增加 `since_ms` 增量参数，减少 UI 全量轮询。
-- [ ] T-23 采样样本落 `stats_samples` 并提供 24h 保留（F-25 提前做，无需 probe 改动）。
-- [ ] T-24 登录失败记录的按 IP 分桶持久化（重启不清零）。
-- [ ] T-25 为 `ProbeClient` 增加连接池上限与并发上限（避免 UI 刷爆 probe 单线程）。
-- [ ] T-26 覆盖率提到 80%，补 `probe_client` 超时/坏 JSON 分支用例。
+- [x] T-20 后台维护协程（`manger.app.maintenance_loop`，60s 一次）：清理过期会话、
+      超保留期采样、过期登录失败记录，并回收限速桶。会话连接模型保持短连接（T-05）。
+- [x] T-21 `GET /logs?q=` 纯子串过滤（大小写不敏感，1..128 字符，不用 PCRE）。
+      过滤在读取后做，所以 `limit` 是过滤前的抓取上限。
+- [x] T-22 `GET /overview?since_ms=` 增量轮询：命中缓存时不调用 probe，返回 `cached=true`；
+      负值 → `400 invalid_since`。
+- [x] T-23 采样落 `stats_samples`（每 5s 一行 JSON），24h 保留；`GET /stats/history` 优先读库，
+      库不可用/无数据回退内存，响应含 `source`（`sqlite` / `memory`）与 `retention_s`。
+- [x] T-24 登录/改口令失败记录落 `login_failures`，重启后仍在滑窗内的失败继续生效；
+      登录成功或改口令验证通过会同时清掉内存桶与库记录。
+- [x] T-25 `ProbeClient` 并发上限（默认 4，`MANGER_PROBE_MAX_CONCURRENCY`）+ 响应体上限
+      （`MANGER_MAX_UPSTREAM_BODY`，超出标记 `truncated`）；白名单改为逐条
+      `(method, path)` 登记并拒绝 `..`、`//`、`?`、`#`、`%`。
+- [x] T-26 覆盖率：新增 probe 客户端、持久化、维护、写请求门禁用例；见 ACCEPTANCE「当前实测」。
 
 ## T.3 P1（需 probe 或 root helper 配合）
 
@@ -96,10 +114,12 @@
       设置页只用 `GET /settings` 渲染，能力未开放项必须显示 `requires` 而不是灰按钮。
 
 - [ ] T-50 `GET /api/ui/v1/openapi.json` 作为前端唯一契约来源（已就绪，随代码演进）。
-- [ ] T-51 错误码表：`unauthenticated`、`csrf_invalid`、`too_many_attempts`、
+- [x] T-51 错误码表：`unauthenticated`、`csrf_invalid`、`too_many_attempts`、
       `weak_password`、`invalid_password`、`bootstrap_invalid`、`already_initialized`、`not_initialized`、`probe_unreachable`、
       `probe_timeout`、`invalid_window`、`invalid_limit`、`invalid_since`、`invalid_import`、
-      `logs_unavailable`、`host_not_allowed`、`not_found`、`invalid_argument`（已随代码冻结，新增需走本节）。
+      `logs_unavailable`、`host_not_allowed`、`origin_not_allowed`、`unsupported_media_type`、
+      `not_found`、`method_not_allowed`、`http_error`、`invalid_argument`、`internal_error`（已随代码冻结，新增需走本节）。
+      `invalid_since` 同时覆盖 `/logs?since=` 字符串与 `/overview?since_ms=` 整数。
 - [ ] T-52 离线态约定：`overview.probe.available=false` 时 UI 保留上次成功数据并打标记。
 
 ## 依赖图（P0）

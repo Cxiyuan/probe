@@ -54,6 +54,12 @@
 | F-18 | systemd 单元与环境变量样例 | 部署 | `deploy/probe-ui.service`、`deploy/env.example` | — | 已实现 |
 | F-19 | 设置页只读运行参数 + 能力矩阵 | BFF | `GET /settings` | 进程内配置 + 能力表 | 已实现 |
 | F-1A | 管理口令修改 + 全量吊销旧会话 | BFF | `POST /settings/password` | scrypt 哈希 + `sessions` 表 | 已实现 |
+| F-1B | 日志关键字过滤（纯子串，大小写不敏感，1..128 字符） | BFF | `GET /logs?q=` | journald | 已实现 |
+| F-1C | 概览增量轮询（`since_ms` 后无新采样则回缓存，不敲 probe） | BFF | `GET /overview?since_ms=` | 进程内聚合缓存 | 已实现 |
+| F-1D | stats 采样落库与 24h 保留（历史查询优先读库） | BFF | `GET /stats/history` | `stats_samples` 表 | 已实现 |
+| F-1E | 登录/改口令失败记录持久化（重启不清零，成功即清） | BFF | `POST /auth/login`、`POST /settings/password` | `login_failures` 表 | 已实现 |
+| F-1F | probe 调用并发上限 + 响应体上限 + 逐条路径白名单 | BFF | 所有 probe 调用 | 配置 | 已实现 |
+| F-1G | 写请求 JSON/Origin 门禁、未预期异常统一封套 | BFF | 所有写端点 | — | 已实现 |
 
 ## P1（需 probe 配合或 root helper，本期不实现）
 
@@ -64,7 +70,7 @@
 | F-22 | 配置应用 / 回滚 / 重启 | root helper | `/run/probe-helper.sock`（`SO_PEERCRED` 校验，固定动作白名单） |
 | F-23 | 引擎安全 `check`（幂等重试建链） | probe 新增 | `POST /api/v1/engines/zeek/check` → `dispatch_->check_once()` |
 | F-24 | 日志 SSE 流 | BFF | journald `--follow` |
-| F-25 | stats 历史落库与保留策略 | BFF | `stats_samples` 表（P0 已建表未写） |
+| F-25 | stats 历史落库与保留策略 | BFF | 已提前到 P0（F-1D），本行仅留记录 |
 | F-26 | probe 本地 API 鉴权（Bearer token） | probe 新增 | 现任何本机进程均可改规则 |
 
 ## P2（诊断与运维，前置依赖未完成前不做）

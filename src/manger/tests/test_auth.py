@@ -59,6 +59,64 @@ def test_login_throttle(client: TestClient) -> None:
     assert response.headers["retry-after"].isdigit()
 
 
+def test_login_throttle_survives_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MANGER_ADMIN_PASSWORD", ADMIN_PASSWORD)
+    settings = Settings(
+        db_path=str(tmp_path / "restart.db"),
+        enable_sampler=False,
+        min_password_len=8,
+        allowed_hosts=TEST_HOSTS,
+    )
+
+    def new_app() -> FastAPI:
+        probe = ProbeClient(
+            settings.probe_url, transport=httpx.MockTransport(FakeProbe().handler)
+        )
+        return create_app(settings, probe=probe)
+
+    with TestClient(new_app()) as client:
+        for _ in range(5):
+            assert (
+                client.post(f"{API}/auth/login", json={"password": "nope"}).status_code
+                == 401
+            )
+
+    # 重启后失败记录仍在滑窗内，直接 429。
+    with TestClient(new_app()) as client:
+        response = client.post(f"{API}/auth/login", json={"password": ADMIN_PASSWORD})
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == "too_many_attempts"
+
+
+def test_successful_login_clears_persisted_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MANGER_ADMIN_PASSWORD", ADMIN_PASSWORD)
+    settings = Settings(
+        db_path=str(tmp_path / "cleared.db"),
+        enable_sampler=False,
+        min_password_len=8,
+        allowed_hosts=TEST_HOSTS,
+    )
+    probe = ProbeClient(
+        settings.probe_url, transport=httpx.MockTransport(FakeProbe().handler)
+    )
+    application = create_app(settings, probe=probe)
+    with TestClient(application) as client:
+        for _ in range(2):
+            assert (
+                client.post(f"{API}/auth/login", json={"password": "nope"}).status_code
+                == 401
+            )
+        assert (
+            client.post(f"{API}/auth/login", json={"password": ADMIN_PASSWORD}).status_code
+            == 200
+        )
+        assert state_of(application).store.login_failures(0.0) == []
+
+
 def test_login_throttle_uses_forwarded_ip_when_trusted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

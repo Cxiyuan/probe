@@ -49,6 +49,7 @@ def test_from_env_parses_values() -> None:
             "MANGER_COOKIE_SECURE": "true",
             "MANGER_TRUST_PROXY": "yes",
             "MANGER_PROBE_MAX_CONCURRENCY": "6",
+            "MANGER_SAMPLE_PERSIST_RETENTION_S": "7200",
         }
     )
     assert settings.host == "127.0.0.1"
@@ -59,6 +60,7 @@ def test_from_env_parses_values() -> None:
     assert settings.cookie_secure is True
     assert settings.trust_proxy is True
     assert settings.probe_max_concurrency == 6
+    assert settings.sample_persist_retention_s == 7200
 
 
 def test_from_env_defaults() -> None:
@@ -115,6 +117,13 @@ def test_validate_rejects_weak_min_password() -> None:
         replace(Settings(), min_password_len=4).validate()
 
 
+def test_validate_rejects_persist_retention_below_memory() -> None:
+    with pytest.raises(ConfigError):
+        replace(Settings(), sample_persist_retention_s=60).validate()
+    with pytest.raises(ConfigError):
+        replace(Settings(), sample_persist_retention_s=8 * 86400).validate()
+
+
 def test_validate_rejects_bad_probe_concurrency() -> None:
     with pytest.raises(ConfigError):
         replace(Settings(), probe_max_concurrency=0).validate()
@@ -151,6 +160,7 @@ def test_check_mode_does_not_touch_db(
     assert payload["host"] == "127.0.0.1"
     assert payload["phase"] == "P0"
     assert payload["db_path"] == str(db_path)
+    assert payload["sampler"]["persist_retention_s"] == 86400
     assert not db_path.exists()
     assert not db_path.parent.exists()
 

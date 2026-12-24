@@ -107,3 +107,23 @@
 | AC-45 | 从另一台机器直接访问该端口失败；经 SSH 端口转发可正常登录 |
 | AC-46 | 静态 UI（P0 由前端提供）能完成五个闭环：登录 → 概览 → 规则 → 日志 → 设置（改口令） |
 | AC-47 | 停掉 probe 进程后 UI 显示离线态且不报 500；恢复后自动回到在线 |
+
+
+## I. P0 加固（T.2）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-53 | `GET /logs?q=START` 只返回 message 或 unit 含该子串（大小写不敏感）的条目；`q` 为空/全空白/超 128 字符 → `400 invalid_argument` | `tests/test_logs.py::test_logs_query_filter`、`test_logs_bad_query` |
+| AC-54 | `GET /overview?since_ms=<上次 generated_at_ms>` 且期间无新采样 → 200 + `cached=true`，且**不再调用 probe**（测试断言 FakeProbe 请求数不变） | `tests/test_overview.py::test_overview_serves_cache_when_nothing_new` |
+| AC-55 | `since_ms` 为负 → `400 invalid_since`；非整数 → `400 invalid_argument` | `tests/test_overview.py::test_overview_bad_since_ms` |
+| AC-56 | 采样同时落 `stats_samples`；新实例（模拟重启）没有内存样本也能从库里查出同样的样本 | `tests/test_sampler.py::test_history_reads_persisted_samples` |
+| AC-57 | `GET /stats/history` 超过保留期时夹到 `retention_s`（默认 86400），响应含 `source`=`sqlite`；库不可用时回退 `memory` 并计数 | `tests/test_overview.py::test_history_clamps_to_retention`、`tests/test_sampler.py::test_history_falls_back_to_memory_on_store_error` |
+| AC-58 | 登录失败 5 次后重启 BFF，同 IP 首次登录即 `429`；登录成功会清掉内存桶与库记录 | `tests/test_auth.py::test_login_throttle_survives_restart`、`test_successful_login_clears_persisted_failures` |
+| AC-59 | 写请求 body 非 `application/json` → `415 unsupported_media_type`；`Origin` 不在回环白名单 → `403 origin_not_allowed` | `tests/test_app.py::test_write_requires_json_content_type`、`test_cross_origin_write_rejected` |
+| AC-60 | 未预期异常返回 `500` + `internal_error` 封套（不泄漏异常文本），且不是 PlainText | `tests/test_app.py::test_error_envelope_internal` |
+| AC-61 | 后台维护一次清掉：过期会话、超 `sample_persist_retention_s` 的采样、超滑窗的登录失败记录 | `tests/test_store.py::test_run_maintenance_purges_expired_rows` |
+| AC-62 | 限速桶数上限 1024（超限淘汰最旧），过期桶可被 `sweep()` 回收；scrypt 参数超上限的库行一律校验失败 | `tests/test_security.py::test_throttle_caps_bucket_count`、`test_throttle_sweep_expires_buckets`、`test_verify_rejects_expensive_params` |
+| AC-63 | 库文件权限 0600、目录 0700 | `tests/test_store.py::test_store_file_permissions` |
+| AC-64 | probe 客户端：未登记方法/路径（含 `..`/`//`/`?`）直接 `ValueError`；超时→504、连接失败→502、非 JSON→`raw`、超大 body 标 `truncated`；并发不超上限 | `tests/test_probe_client.py` |
+| AC-65 | `GET /logs` 的 `limit` 是过滤前抓取上限（文档口径），因此带 `q` 时返回条数可小于 `limit` | 约定项（接口文档 + FEATURES F-1B） |
+

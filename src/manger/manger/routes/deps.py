@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import math
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -44,6 +45,8 @@ class AppState:
     )
     bootstrap_token: str | None = None
     metadata: dict[str, str] = field(default_factory=dict)
+    overview_cache: dict[str, Any] | None = None
+    overview_cache_ts_ms: int = 0
 
 
 def state_of(app: Any) -> AppState:
@@ -102,6 +105,27 @@ def raise_too_many(state: AppState, key: str) -> None:
         f"too many failed attempts; retry in {retry_after}s",
         headers={"Retry-After": str(retry_after)},
     )
+
+
+def record_failure(state: AppState, key: str) -> None:
+    """记一次凭证失败：内存滑窗立即生效，并尽力落库（重启不清零）。"""
+
+    state.throttle.record_failure(key)
+    try:
+        state.store.record_login_failure(key, time.time())
+    except sqlite3.Error:
+        # 限速不能因为库故障失效：内存桶已经记上了。
+        return
+
+
+def reset_failure(state: AppState, key: str) -> None:
+    """凭证恢复后用：清内存桶和落库记录，避免重启后旧失败又把人锁住。"""
+
+    state.throttle.reset(key)
+    try:
+        state.store.delete_login_failures(key)
+    except sqlite3.Error:
+        return
 
 
 def lookup_session(request: Request, state: AppState) -> SessionRow | None:

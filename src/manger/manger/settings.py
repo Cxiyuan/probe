@@ -117,6 +117,9 @@ class Settings:
     probe_timeout_s: float = 3.0
     sample_interval_s: float = 5.0
     sample_retention_s: int = 3600
+    # 采样落库保留期：内存环形缓冲只留 sample_retention_s，
+    # 历史查询的真实窗口由这里撑大（默认 24h）。
+    sample_persist_retention_s: int = 86400
     enable_sampler: bool = True
     min_password_len: int = 12
     max_upstream_body: int = 1048576
@@ -150,6 +153,11 @@ class Settings:
             ),
             sample_retention_s=_env_int(
                 source, "MANGER_SAMPLE_RETENTION_S", defaults.sample_retention_s
+            ),
+            sample_persist_retention_s=_env_int(
+                source,
+                "MANGER_SAMPLE_PERSIST_RETENTION_S",
+                defaults.sample_persist_retention_s,
             ),
             enable_sampler=_env_bool(source, "MANGER_ENABLE_SAMPLER", defaults.enable_sampler),
             min_password_len=_env_int(
@@ -200,6 +208,12 @@ class Settings:
             raise ConfigError("MANGER_SAMPLE_RETENTION_S must be >= MANGER_SAMPLE_INTERVAL_S")
         if self.sample_retention_s > 7 * 24 * 3600:
             raise ConfigError("MANGER_SAMPLE_RETENTION_S must be <= 604800")
+        if self.sample_persist_retention_s < self.sample_retention_s:
+            raise ConfigError(
+                "MANGER_SAMPLE_PERSIST_RETENTION_S must be >= MANGER_SAMPLE_RETENTION_S"
+            )
+        if self.sample_persist_retention_s > 7 * 24 * 3600:
+            raise ConfigError("MANGER_SAMPLE_PERSIST_RETENTION_S must be <= 604800")
         if self.min_password_len < 8:
             raise ConfigError("MANGER_MIN_PASSWORD_LEN must be >= 8")
         if self.max_upstream_body < 1024:
