@@ -74,3 +74,67 @@ jobs:
             zeek-ndpi:ci 2>&1 | tee m1.log
           grep -Fq 'NDPI::Zeek plugin loaded' m1.log
           grep -Fq 'NDPI::Zeek M1 pcap assertions passed' m1.log
+
+  plugin-clang-tidy:
+    name: plugin-clang-tidy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Arch guard (linux/amd64)
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+      - name: Build and run plugin clang-tidy
+        run: |
+          set -euo pipefail
+          zeek_image="$(sed -n 's/^ZEEK_IMAGE=//p' docker/zeek-ndpi/versions.env)"
+          ndpi_version="$(sed -n 's/^NDPI_VERSION=//p' docker/zeek-ndpi/versions.env)"
+          ndpi_commit="$(sed -n 's/^NDPI_COMMIT=//p' docker/zeek-ndpi/versions.env)"
+          test -n "${zeek_image}"
+          test -n "${ndpi_version}"
+          test -n "${ndpi_commit}"
+          docker build --pull \
+            --target plugin-tidy \
+            --build-arg "ZEEK_IMAGE=${zeek_image}" \
+            --build-arg "NDPI_VERSION=${ndpi_version}" \
+            --build-arg "NDPI_COMMIT=${ndpi_commit}" \
+            -f docker/zeek-ndpi/Dockerfile \
+            -t zeek-ndpi-plugin-tidy:ci \
+            docker/zeek-ndpi
+
+  plugin-sanitizer:
+    name: plugin-sanitizer (ASan+UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Arch guard (linux/amd64)
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+      - name: Build sanitized plugin image
+        run: |
+          set -euo pipefail
+          zeek_image="$(sed -n 's/^ZEEK_IMAGE=//p' docker/zeek-ndpi/versions.env)"
+          ndpi_version="$(sed -n 's/^NDPI_VERSION=//p' docker/zeek-ndpi/versions.env)"
+          ndpi_commit="$(sed -n 's/^NDPI_COMMIT=//p' docker/zeek-ndpi/versions.env)"
+          test -n "${zeek_image}"
+          test -n "${ndpi_version}"
+          test -n "${ndpi_commit}"
+          docker build --pull \
+            --target plugin-sanitizer \
+            --build-arg "ZEEK_IMAGE=${zeek_image}" \
+            --build-arg "NDPI_VERSION=${ndpi_version}" \
+            --build-arg "NDPI_COMMIT=${ndpi_commit}" \
+            -f docker/zeek-ndpi/Dockerfile \
+            -t zeek-ndpi-plugin-sanitizer:ci \
+            docker/zeek-ndpi
+      - name: Run M1 pcap regression under sanitizers
+        run: |
+          set -euo pipefail
+          docker run --rm zeek-ndpi-plugin-sanitizer:ci \
+            2>&1 | tee sanitizer.log
+          grep -Fq 'NDPI::Zeek M1 pcap assertions passed' sanitizer.log

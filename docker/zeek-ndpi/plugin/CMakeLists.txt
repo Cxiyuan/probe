@@ -12,6 +12,8 @@ project(ndpi-zeek-plugin LANGUAGES CXX)
 
 include(ZeekPlugin)
 
+option(NDPI_ZEEK_SANITIZE "Build the Zeek nDPI plugin with ASan+UBSan" OFF)
+
 set(NDPI_ROOT "/opt/ndpi" CACHE PATH "nDPI install prefix")
 find_path(NDPI_INCLUDE_DIR ndpi_api.h
     HINTS "${NDPI_ROOT}/include/ndpi" "${NDPI_ROOT}/include"
@@ -28,3 +30,13 @@ zeek_add_plugin(
     SOURCES
         src/Plugin.cc
         src/NdpiTap.cc)
+
+if(NDPI_ZEEK_SANITIZE)
+    target_compile_options(NDPI_Zeek PRIVATE
+        -fsanitize=address,undefined
+        -fno-sanitize-recover=all
+        -fno-omit-frame-pointer
+        -g
+        -O1)
+    target_link_options(NDPI_Zeek PRIVATE -fsanitize=address,undefined)
+endif()
