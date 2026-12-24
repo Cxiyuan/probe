@@ -222,6 +222,239 @@ jobs:
             echo "junit.xml missing; ctest may have failed before writing it"
           fi
 
+  clang-tidy:
+    name: clang-tidy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libsqlite3-dev clang-tidy-18
+      - name: Configure compile commands
+        run: |
+          cmake -S . -B build-tidy \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DPROBE_WERROR=ON \
+            -DPROBE_BUILD_TESTS=OFF \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      - name: Run clang-tidy
+        run: |
+          set -euo pipefail
+          mapfile -d '' sources < <(
+            find src/framework/src src/modules -type f -name '*.cpp' -print0 | sort -z
+          )
+          log="${RUNNER_TEMP}/clang-tidy.log"
+          clang-tidy-18 -p build-tidy --warnings-as-errors='*' "${sources[@]}" \
+            2>&1 | tee "${log}"
+          if grep -q 'Error parsing' "${log}"; then
+            echo "clang-tidy rejected its configuration" >&2
+            exit 1
+          fi
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev gcovr
+      - name: Configure
+        run: |
+          cmake -S . -B build-coverage \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DPROBE_WERROR=ON \
+            -DCMAKE_CXX_FLAGS="--coverage -O0 -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="--coverage"
+      - name: Build
+        run: cmake --build build-coverage --parallel "$(nproc)"
+      - name: Unit tests
+        run: |
+          ctest --test-dir build-coverage \
+            --output-on-failure --timeout 120 \
+            --output-junit coverage-junit.xml
+      - name: Coverage gate
+        run: |
+          set -euo pipefail
+          mkdir -p coverage
+          gcovr -r . build-coverage \
+            --filter 'src/framework/src/' \
+            --filter 'src/framework/include/' \
+            --filter 'src/modules/' \
+            --exclude '.*third_party.*' \
+            --exclude '.*tests.*' \
+            --txt coverage/summary.txt \
+            --xml-pretty --xml coverage/coverage.xml \
+            --html-details coverage/index.html \
+            --print-summary \
+            --gcov-ignore-parse-errors negative_hits.warn_once_per_file \
+            --fail-under-line 60 \
+            --fail-under-function 50
+          cat coverage/summary.txt
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage/
+            coverage-junit.xml
+          if-no-files-found: warn
+
+  sanitizer:
+    name: sanitizer (ASan+UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev
+      - name: Configure
+        run: |
+          cmake -S . -B build-sanitize \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DPROBE_WERROR=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -O1" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: cmake --build build-sanitize --parallel "$(nproc)"
+      - name: Normalize ASan-compatible ASLR
+        run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
+      - name: Unit tests under sanitizers
+        env:
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:check_initialization_order=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ctest --test-dir build-sanitize \
+            --output-on-failure --timeout 120
+
+  directory-qa:
+    name: directory-qa
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Detect language directories
+        id: detect
+        run: |
+          set -euo pipefail
+          python=false
+          for marker in pyproject.toml requirements.txt setup.py setup.cfg; do
+            if [ -f "${marker}" ]; then
+              python=true
+            fi
+          done
+          for directory in python src/python backend; do
+            if [ -d "${directory}" ]; then
+              python=true
+            fi
+          done
+
+          frontend=false
+          for marker in package.json pnpm-lock.yaml yarn.lock; do
+            if [ -f "${marker}" ]; then
+              frontend=true
+            fi
+          done
+          for directory in frontend web ui; do
+            if [ -d "${directory}" ] && [ -f "${directory}/package.json" ]; then
+              frontend=true
+            fi
+          done
+
+          zeek=false
+          if find . -path './.git' -prune -o -name '*.zeek' -print -quit | grep -q .; then
+            zeek=true
+          fi
+
+          {
+            echo "python=${python}"
+            echo "frontend=${frontend}"
+            echo "zeek=${zeek}"
+          } >>"${GITHUB_OUTPUT}"
+          echo "detected: cpp=true python=${python} frontend=${frontend} zeek=${zeek}"
+      - name: Python QA
+        if: steps.detect.outputs.python == 'true'
+        run: |
+          set -euo pipefail
+          mapfile -d '' python_files < <(
+            find . -path './.git' -prune -o \
+              -path './docker' -prune -o \
+              -path './src/framework/third_party' -prune -o \
+              -name '*.py' -print0
+          )
+          if [ "${#python_files[@]}" -eq 0 ]; then
+            echo "python directory markers detected but no Python sources found"
+            exit 0
+          fi
+          python3 -m pip install --user --break-system-packages --quiet ruff pytest
+          python3 -m ruff check "${python_files[@]}"
+          if find . -path './.git' -prune -o \
+            -path './docker' -prune -o \
+            -name 'test_*.py' -print -quit | grep -q .; then
+            python3 -m pytest -q
+          fi
+      - name: Frontend QA
+        if: steps.detect.outputs.frontend == 'true'
+        run: |
+          set -euo pipefail
+          root=.
+          for candidate in frontend web ui; do
+            if [ -f "${candidate}/package.json" ]; then
+              root="${candidate}"
+              break
+            fi
+          done
+          if [ ! -f "${root}/package.json" ]; then
+            echo "frontend directory markers detected but no package.json found"
+            exit 0
+          fi
+          if [ -f "${root}/package-lock.json" ]; then
+            npm --prefix "${root}" ci
+          else
+            npm --prefix "${root}" install --no-audit --no-fund
+          fi
+          npm --prefix "${root}" run lint --if-present
+          npm --prefix "${root}" run typecheck --if-present
+          npm --prefix "${root}" run test --if-present
+      - name: Zeek QA
+        if: steps.detect.outputs.zeek == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+          mapfile -d '' shell_files < <(
+            find docker/zeek-ndpi -type f -name '*.sh' -print0
+          )
+          if [ "${#shell_files[@]}" -gt 0 ]; then
+            shellcheck -x "${shell_files[@]}"
+          fi
+          mapfile -d '' zeek_files < <(
+            find . -path './.git' -prune -o \
+              -type f -name '*.zeek' -print0
+          )
+          for script in "${zeek_files[@]}"; do
+            test -s "${script}"
+          done
+          mapfile -d '' python_files < <(
+            find docker/zeek-ndpi -type f -name '*.py' -print0
+          )
+          if [ "${#python_files[@]}" -gt 0 ]; then
+            python3 -m compileall -q "${python_files[@]}"
+          fi
+          echo "Zeek scripts and tooling validated; image/plugin smoke remains in zeek-ndpi.yml"
+
   dispatch-repeat:
     # item 305：dispatch 单测历史上的挂死不可复现，单独压测 20 轮作为证据。
     # 只跑 dispatch 一个测试；--timeout 120 保证挂起快速失败并指名用例。

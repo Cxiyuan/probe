@@ -617,7 +617,7 @@ bool read_feature_bit(int fd, const std::string& ifname, std::uint32_t index,
                       std::uint32_t blocks, bool& enabled, int& error_code) {
     std::vector<std::uint32_t> storage(
         (sizeof(ethtool_gfeatures) + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t) +
-        blocks * 4);
+        static_cast<std::size_t>(blocks) * 4);
     auto* features = reinterpret_cast<ethtool_gfeatures*>(storage.data());
     features->cmd = ETHTOOL_GFEATURES;
     features->size = blocks;
@@ -642,7 +642,7 @@ bool set_feature_bit(int fd, const std::string& ifname, std::uint32_t index,
                      std::uint32_t blocks, bool enabled, int& error_code) {
     std::vector<std::uint32_t> storage(
         (sizeof(ethtool_sfeatures) + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t) +
-        blocks * 4);
+        static_cast<std::size_t>(blocks) * 4);
     auto* features = reinterpret_cast<ethtool_sfeatures*>(storage.data());
     features->cmd = ETHTOOL_SFEATURES;
     features->size = blocks;

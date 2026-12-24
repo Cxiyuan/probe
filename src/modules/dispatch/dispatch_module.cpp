@@ -137,7 +137,8 @@ struct MtuWindow {
     void update_flags() noexcept {
         // 三条同时满足才判比例：样本足够多、失败次数不是"偶发单帧"、占比达标。
         ratio_alert = filled >= kMtuWindowMinSamples && errors >= kMtuWindowMinErrors &&
-                      errors * 1000u >= filled * kMtuWindowPermille;
+                      static_cast<std::size_t>(errors) * 1000u >=
+                          filled * kMtuWindowPermille;
         burst_alert = burst_total() >= kMtuBurstErrors;
     }
 
