@@ -74,6 +74,17 @@
     },
     {
       "if": {
+        "required": ["payload"],
+        "properties": {"payload": {"type": "object"}}
+      },
+      "then": {
+        "properties": {
+          "raw": {"type": "null"}
+        }
+      }
+    },
+    {
+      "if": {
         "required": ["event_type"],
         "properties": {"event_type": {"const": "zeek.conn"}}
       },

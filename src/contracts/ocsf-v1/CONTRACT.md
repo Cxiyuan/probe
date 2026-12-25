@@ -73,7 +73,8 @@ partitioner，只用于展示同一 key 落到同一分区。
 
 1. **JSON Schema 2020-12**（`schema/event.schema.json`）：envelope 形状与必填、event_type 与
    source 对应、class/category/type/activity/severity pin、metadata、时间与 event_id 格式、
-   `payload=null ⇒ raw` 非空对象、各 class 追加必填（`src_endpoint.ip`、`dst_endpoint.ip`、
+   `payload=null ⇒ raw` 非空对象、`payload` 为 object ⇒ `raw=null`、各 class 追加必填
+   （`src_endpoint.ip`、`dst_endpoint.ip`、
    conn/ssl 的 `connection_info.protocol_num`、`tls.version`、`http_request.http_method`、
    `http_request.url.url_string`、`query.hostname`、`query.type`、`rcode`、
    `finding_info.uid`、`finding_info.title` 等）。`zeek.files` 单独放宽：至少一个端点、
@@ -85,6 +86,7 @@ partitioner，只用于展示同一 key 落到同一分区。
 | --- | --- | --- |
 | `envelope.observed_at.invalid` | error | 形如 `...T..:..:..sssZ` 但日期不存在 |
 | `payload.time.mismatch` | error | `payload.time != observed_at` epoch ms |
+| `payload_raw_conflict` | error | `payload` 非 null 且 `raw` 非 null（双份保留） |
 | `payload.reserved_field` | error | envelope 字段被写进 payload |
 | `metadata.reserved_field` | error | metadata 重复 probe/envelope 字段 |
 | `connection_info.community.duplicated` | error | `connection_info.community_id`/`community_uid` 出现（community id 只在 envelope） |
@@ -118,7 +120,9 @@ partitioner，只用于展示同一 key 落到同一分区。
    （如负数计数、非字符串 host）同样留在 `unmapped`，不得静默丢弃。`unmapped` 是 OCSF 1.10.0 为
    source-specific 数据提供的标准容器；DESIGN §5 要求“保留原始 payload + raw 标记”，而
    `raw` 不得与 `payload` 重复堆同一字段，因此部分映射的事件用 `unmapped` 落原始字段，
-   而非重复整条 raw。此为实现层解释，不改 §5 的“不得静默丢弃”决策。
+   而非重复整条 raw。此为实现层解释，不改 §5 的“不得静默丢弃”决策。`payload` 为非 null
+   对象时 `raw` 必须为 null；两者同时非 null 由 schema 反向条件与语义
+   `payload_raw_conflict` 双重拒绝。
 4. 已登记 stream 整条映射失败（缺 `ts` 以外的必需来源字段、类型异常、`files` 无主机集合等）
    → `payload=null`、`raw=<原始记录>`；validator 只要求 raw 为非空对象，不用 class 必填去
    拒绝合法 fallback。缺 `ts`/EVE `timestamp` 时无法生成 `observed_at`，mapper 抛

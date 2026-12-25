@@ -26,6 +26,12 @@
       "expect": ["schema.type"]
     },
     {
+      "name": "payload-and-raw-both-present",
+      "base": "conn",
+      "set": {"raw": {"ts": 1798202096.789, "uid": "C1", "proto": "tcp"}},
+      "expect": ["schema.type", "payload_raw_conflict"]
+    },
+    {
       "name": "wrong-type-uid",
       "base": "conn",
       "set": {"payload.type_uid": 400200},

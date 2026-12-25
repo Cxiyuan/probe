@@ -192,6 +192,12 @@ def _validate_semantics(
             )
 
     payload = event.get("payload")
+    if payload is not None and raw is not None:
+        result.add(
+            "payload_raw_conflict",
+            "raw",
+            "payload and raw are mutually exclusive; raw must be null when payload is present",
+        )
     if payload is None:
         result.raw_fallback = True
         return

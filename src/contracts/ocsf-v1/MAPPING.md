@@ -145,8 +145,13 @@ v1 仅明文 HTTP；HTTPS 不承诺 body/auth。
 }
 ```
 
-- `raw` 与 `payload` 二选一：`payload=null` 时 `raw` 必须是非空 JSON object；`payload` 非空时
-  `raw` 为 null，原始未映射字段放 `payload.unmapped`，不得重复堆同一字段。
+- `raw` 与 `payload` 严格二选一，validator 双向强制：
+  - `payload=null` ⇒ `raw` 必须是非空 JSON object；
+  - `payload` 为 object ⇒ `raw` 必须为 null（schema 反向条件，并由语义 code
+    `payload_raw_conflict` 单独审计）。
+  部分映射事件的原始未映射字段放 `payload.unmapped`，不得同时保留整条 raw，不得重复堆同一字段。
+- 负例门禁：`fixtures/invalid/cases.json` 的 `payload-and-raw-both-present`，由
+  `tests/test_validator_negative.py::test_payload_and_raw_are_mutually_exclusive` 断言拒绝。
 - 缺 `ts`/`timestamp` 的记录无法生成 `observed_at`，mapper 抛 `MappingError`，connector
   审计并丢弃；不得伪造时间。
 - 未登记 stream 抛 `UnknownStreamError`；不得产出未登记 `event_type`。

@@ -26,6 +26,21 @@ def test_negative_cases_are_rejected_with_expected_codes(fixtures_dir: Path, con
         assert not missing, f"{case['name']} missing {sorted(missing)}: {result.as_dict()}"
 
 
+def test_payload_and_raw_are_mutually_exclusive(fixtures_dir: Path, contract):
+    """A mapped payload plus a non-empty raw is rejected by schema and audit code."""
+    base = load_json(fixtures_dir / "events" / "conn.json")
+    event = apply_case(
+        base,
+        {"set": {"raw": {"ts": 1798202096.789, "uid": "C1", "proto": "tcp"}}},
+    )
+    result = validate_event(event, topic="probe.zeek.v1", contract=contract)
+    assert not result.ok
+    assert "schema.type" in result.codes()
+    assert "payload_raw_conflict" in result.codes()
+    conflict = [item for item in result.errors if item.code == "payload_raw_conflict"]
+    assert conflict and conflict[0].path == "raw"
+
+
 def test_validator_rejects_an_unknown_topic(fixtures_dir: Path, contract):
     event = load_json(fixtures_dir / "events" / "conn.json")
     result = validate_event(event, topic="probe.unknown.v1", contract=contract)
