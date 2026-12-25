@@ -150,18 +150,19 @@ docker run -d --name probe-suricata \
 
 实测环境：GitHub Actions `ubuntu-24.04`，真实 `probe-suricata:ci` 容器（8.0.8），
 `docker/suricata/tests/e2e.py` 生成 pcap 并用 AF_UNIX server 代替 connector。
-每次运行的数值写入 artifact `measurements.json`；下表的“实测”列取自 CI 运行
-<RUN_ID>（提交 <SHA>）。
+每次运行的数值写入 artifact `measurements.json`；下表“实测”列取自 CI 运行
+[51782686341](https://github.com/Cxiyuan/probe/actions/runs/51782686341)（提交
+`839cbe5`，`suricata-e2e` PASSED；该提交之后仅文档变更）。
 
 | 编号 | 场景 | 结论（实测） |
 | --- | --- | --- |
-| E1 | connector 不在时启动 | 待 CI 实测 |
-| E2 | connector 运行中被杀 | 待 CI 实测 |
-| E3 | 慢读（暂停读 + 小 SO_RCVBUF） | 待 CI 实测 |
-| E4 | connector 启动/重启后重连 | 待 CI 实测 |
-| Q | 坏 pcap（InitPcapFile 失败） | 待 CI 实测 |
-| R | 容器重启重放 | 待 CI 实测 |
-| U | SIGUSR2 规则重载 | 待 CI 实测 |
+| E1 | connector 不在时启动 | 容器正常启动并处理 a1（`Processed file`）；出现 `Error connecting to socket … (will keep trying)`，alert 丢弃，进程不退出。 |
+| E2 | connector 运行中被杀 | c1 的 alert 丢弃且不补发；新 server 起来后 c2 在 **0.8 s** 内送达（含 500 ms 重连节流）。 |
+| E3 | 慢读（暂停读 + SO_RCVBUF=2048） | 暂停期间 `Processed file` 平台期 **679/2000**（socket 缓冲 + 4096 packet pool 耗尽）；恢复后 **0.201 s** 内 2001 条 alert（2000 bulk + a2）全部送达，按 5 元组计数每 flow 恰好一条，无丢失/重复。归因实测：2001 条 alert 只有 **652** 个不同 `pcap_filename`（见 §5 全局文件名）。 |
+| E4 | connector 启动/重启后重连 | reader 启动后 a2 在 **0.4 s** 内送达；无读者期间的 a1 不补发；4 s 后该 flow 仍只有 1 条 alert；本相位 `pcap_filename` 归因正确。 |
+| Q | 坏 pcap（InitPcapFile 失败） | 文件被移入 `quarantine/` 并写 `quarantine.log` 审计；后续 d1 正常告警，容器存活。 |
+| R | 容器重启重放 | SIGTERM 退出码 **0**（stop 1.03 s）；2005 个 ready 文件全部重放，每 flow 恰好 +1（共 2005 条），无读者期间的 c1 恢复；重放前后同一 flow 的 `flow_id` 零重叠（§5 随机 hash_rand）；2007 条 alert 只有 **750** 个不同 `pcap_filename`。 |
+| U | SIGUSR2 规则重载 | 转发到 Suricata 后日志出现 `rule reload complete`，容器存活，后续 f1 正常告警。 |
 
 源码级依据（8.0.8，`src/util-logopenfile.c`）：offline/pcap 模式下 Unix socket 写
 **不带 `MSG_DONTWAIT`**（阻塞写），live 模式才非阻塞；连接失败时
