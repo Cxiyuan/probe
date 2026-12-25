@@ -193,6 +193,40 @@ def test_save_draft_rejects_normalized_growth(
     assert response.json()["error"]["code"] == "invalid_draft"
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        # 正文里直接带孤立代理项（Python str 合法，UTF-8 编不动）。
+        '{"capture": {"interface": "eth1", "note": "\ud800"}}',
+        # 正文是 ASCII，但 JSON 转义解码出代理项，再 ensure_ascii=False 写回。
+        '{"capture": {"interface": "eth1", "note": "\\ud800"}}',
+    ],
+    ids=["raw-surrogate", "escaped-surrogate"],
+)
+def test_save_draft_rejects_lone_surrogate(
+    config_client: TestClient,
+    config_csrf: str,
+    config_app: FastAPI,
+    fake_helper: FakeHelper,
+    content: str,
+) -> None:
+    r"""无法编成 UTF-8 的正文是请求错误（400），不能变成 500。
+
+    ``content.encode("utf-8")`` 对 ``"\ud800"`` 抛 ``UnicodeEncodeError``：
+    不拦就是 500 internal_error，UI 只会看到「BFF 坏了」。两种形态都统一到
+    ``400 invalid_draft``，且不落盘、不调 helper。
+    """
+
+    response = put_draft(config_client, config_csrf, content)
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_draft"
+    assert "UTF-8" in error["message"]
+    assert "U+D800" in error["message"]
+    assert state_of(config_app).store.count_drafts() == 0
+    assert fake_helper.calls("config.validate_content") == []
+
+
 def test_read_draft_404_before_first_save(
     config_client: TestClient, config_csrf: str
 ) -> None:
@@ -442,6 +476,44 @@ def test_validate_unknown_helper_error_maps_to_502(
     error = response.json()["error"]
     assert error["code"] == "helper_error"
     assert error["detail"]["helper_code"] == "upstream_failed"
+
+
+def test_validate_rejects_lone_surrogate(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
+) -> None:
+    """validate 的正文同样可能编不成 UTF-8：必须是 400 invalid_draft，不是 500。"""
+
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"content": '{"capture": {"interface": "\ud800"}}'},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_draft"
+    assert "UTF-8" in error["message"]
+    assert "U+D800" in error["message"]
+    assert fake_helper.calls("config.validate_content") == []
+
+
+def test_validate_accepts_escaped_surrogate_as_plain_text(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
+) -> None:
+    """边界：``\\ud800`` 转义拼成的正文是 ASCII 文本，能完整运给 helper，不拦。
+
+    BFF 只拒绝自己都无法编成 UTF-8 的正文；这种文本的内容是否合法由 probe 判，
+    BFF 不提前替 probe 发誓。
+    """
+
+    content = '{"capture": {"interface": "\\ud800"}}'
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"content": content},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["revision"] == revision_of(content)
+    assert fake_helper.params_of("config.validate_content") == [{"content": content}]
 
 
 def test_validate_requires_csrf(config_client: TestClient, config_csrf: str) -> None:
@@ -788,6 +860,52 @@ def test_restart_requires_csrf(config_client: TestClient, config_csrf: str) -> N
 
 
 # ---- helper 传输错误 ----
+
+
+def test_helper_upstream_timeout_maps_to_504(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
+) -> None:
+    """helper 的子进程超时是 ``upstream_timeout``（probe --check-config 太慢）。
+
+    它必须在 ``_HELPER_ERROR_MAP`` 里登记成 504；落到默认 502 会让 UI 把可重试的
+    「上游慢」当成 helper 故障。
+    """
+
+    message = "probe --check-config timed out after 10.0s"
+    fake_helper.errors["config.validate_content"] = ("upstream_timeout", message)
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"content": DRAFT_CONTENT},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 504
+    error = response.json()["error"]
+    assert error["code"] == "helper_timeout"
+    assert error["message"] == message
+    assert error["detail"] == {
+        "helper_code": "upstream_timeout",
+        "helper_message": message,
+    }
+
+
+def test_apply_upstream_timeout_maps_to_504_without_applied(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
+) -> None:
+    """apply 的 ``upstream_timeout`` 同样 504，且不得像 restart 失败那样标 applied。"""
+
+    message = "systemctl restart probe.service timed out after 10.0s"
+    fake_helper.errors["config.apply"] = ("upstream_timeout", message)
+    draft = draft_of(config_client, config_csrf)
+    response = config_client.post(
+        f"{API}/config/apply",
+        json={"revision": draft["revision"], "restart": True},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 504
+    error = response.json()["error"]
+    assert error["code"] == "helper_timeout"
+    assert error["detail"]["helper_code"] == "upstream_timeout"
+    assert "applied" not in error["detail"]
 
 
 def test_helper_offline_maps_to_503(

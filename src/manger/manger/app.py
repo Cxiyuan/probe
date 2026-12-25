@@ -8,7 +8,7 @@ import logging
 import os
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
@@ -74,6 +74,24 @@ def provision_password(state: AppState) -> None:
         f'with {{"token": "{token}", "password": "<new password>"}}\n'
     )
     sys.stderr.flush()
+
+
+def request_has_body(headers: Mapping[str, str]) -> bool:
+    """写请求是否可能带正文（JSON 门的判定依据）。
+
+    只看 ``Content-Length`` 会被 ``Transfer-Encoding: chunked`` 绕过：chunked 的
+    写请求没有 ``Content-Length``，但 uvicorn 会按 chunk 一直读到结束，正文照样能
+    解析。所以 ``Transfer-Encoding`` 含 ``chunked`` 也当「有正文」，同样必须
+    ``Content-Type: application/json``。
+
+    这里故意做保守判定：声明了 chunked 但一个 chunk 都没发的空请求同样要求
+    JSON 头（fail-closed），不靠真实帧长度做二次猜测。
+    """
+
+    length = headers.get("content-length", "").strip()
+    if length not in {"", "0"}:
+        return True
+    return "chunked" in headers.get("transfer-encoding", "").lower()
 
 
 def run_maintenance(state: AppState) -> None:
@@ -200,8 +218,7 @@ def create_app(
                 return error_response(
                     403, "origin_not_allowed", "cross-origin writes are not allowed"
                 )
-            length = request.headers.get("content-length", "")
-            if length not in {"", "0"}:
+            if request_has_body(request.headers):
                 media = request.headers.get("content-type", "").split(";", 1)[0]
                 if media.strip().lower() != "application/json":
                     return error_response(
@@ -266,4 +283,10 @@ def create_app(
     return app
 
 
-__all__ = ["create_app", "maintenance_loop", "provision_password", "run_maintenance"]
+__all__ = [
+    "create_app",
+    "maintenance_loop",
+    "provision_password",
+    "request_has_body",
+    "run_maintenance",
+]

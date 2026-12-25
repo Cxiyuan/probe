@@ -58,6 +58,9 @@ _REVISION_RE = re.compile(r"^[0-9a-f]{64}$")
 _APPLIED_MESSAGE_PREFIX = "config applied as revision "
 # helper 错误码 → (BFF 状态码, BFF code)；未登记的 helper 错误一律 502 helper_error。
 # apply_busy 复用 helper_error（409）：既有 code 表里没有 busy，detail.helper_code 保留原码。
+# upstream_timeout 是 helper 的**子进程**超时（probe --check-config / systemctl 太慢），
+# 语义是「上游慢」而不是「helper 坏了」，必须映射 504；漏登记会落到默认 502，
+# 让 UI 把可重试的超时当成 helper 故障。
 _HELPER_ERROR_MAP: dict[str, tuple[int, str]] = {
     "unsupported": (501, "helper_unsupported"),
     "invalid_params": (400, "invalid_argument"),
@@ -65,6 +68,7 @@ _HELPER_ERROR_MAP: dict[str, tuple[int, str]] = {
     "config_invalid": (422, "config_invalid"),
     "revision_conflict": (409, "revision_conflict"),
     "apply_busy": (409, "helper_error"),
+    "upstream_timeout": (504, "helper_timeout"),
 }
 
 
@@ -98,10 +102,31 @@ def _size_error(size: int) -> ApiError:
     )
 
 
+def _content_bytes(content: str) -> bytes:
+    r"""把正文编成 UTF-8；编不动的（孤立代理项）是请求错误，不是 500。
+
+    ``"\ud800"`` 这类孤立代理项是合法 Python ``str`` 但不是合法 Unicode 文本：
+    ``encode("utf-8")`` 会抛 ``UnicodeEncodeError``。草稿还要过 SQLite 与 helper
+    的 UTF-8 帧，任何一段都编不动，所以在第一道闸门就直接 ``400 invalid_draft``。
+    两种形态都会走到这里：正文里直接带代理项，以及正文里的 ``\ud800`` 转义被
+    ``json.loads`` 解成代理项后再 ``json.dumps(ensure_ascii=False)`` 写回原文。
+    """
+
+    try:
+        return content.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ApiError(
+            400,
+            "invalid_draft",
+            "config content must be valid UTF-8 text: lone surrogate "
+            f"U+{ord(content[exc.start]):04X} at index {exc.start} cannot be encoded",
+        ) from exc
+
+
 def check_content_size(content: str) -> int:
     """正文按 UTF-8 字节计必须落在 1..48 KiB；返回字节数。"""
 
-    raw = content.encode("utf-8")
+    raw = _content_bytes(content)
     if not raw:
         raise ApiError(400, "invalid_draft", "config content must not be empty")
     if len(raw) > MAX_DRAFT_BYTES:
@@ -126,7 +151,9 @@ def normalize_draft(content: str) -> tuple[str, str, int]:
         raise ApiError(400, "invalid_draft", "draft content must be a JSON object")
 
     normalized = json.dumps(parsed, indent=2, ensure_ascii=False)
-    normalized_bytes = normalized.encode("utf-8")
+    # 原文是 ASCII 的 \ud800 转义时，上面的 json.loads 会解出孤立代理项，
+    # ensure_ascii=False 再原样写回；编码这一关必须同样给出 400 而不是 500。
+    normalized_bytes = _content_bytes(normalized)
     if len(normalized_bytes) > MAX_DRAFT_BYTES:
         # 美化后的文本会比紧凑输入更大；放行会让后续 validate/apply 必然撞帧上限。
         raise _size_error(len(normalized_bytes))
@@ -254,7 +281,7 @@ async def validate_config(request: Request, body: ValidateBody) -> dict[str, Any
     else:
         content = body.content or ""
         check_content_size(content)
-        revision = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        revision = hashlib.sha256(_content_bytes(content)).hexdigest()
 
     result = await _call_helper(state, "config.validate_content", {"content": content})
     exit_code = result.get("exit_code")

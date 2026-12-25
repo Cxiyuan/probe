@@ -85,7 +85,7 @@
 
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
-| AC-36 | `GET /api/ui/v1/openapi.json` 200，且 P0 端点集合完整（30 个操作，固定列表比对） | `tests/test_contract.py::test_openapi_has_p0_endpoints` |
+| AC-36 | `GET /api/ui/v1/openapi.json` 200，且 P0 端点集合完整（31 个操作，固定列表比对：`tests/test_contract.py::EXPECTED_OPERATIONS`） | `tests/test_contract.py::test_openapi_has_p0_endpoints` |
 | AC-37 | 未知路由 404 与请求体校验失败 422 均使用统一错误封套 `{"error":{"code",...}}` | `tests/test_app.py::test_error_envelope_*` |
 | AC-38 | 免鉴权端点仅 `GET /healthz` 与 `/auth/*`、`/openapi.json`；其余未登录一律 401 | `tests/test_app.py::test_endpoints_require_session` |
 | AC-39 | 生产代码（`src/manger/manger/*.py`）中不存在 `shell=True`、`os.setuid/setgid/seteuid/setegid`、`/etc/sudoers`；systemd 单元非 root 且以 `User=probe-ui` 运行 | CI step `Privilege guard` |
@@ -124,7 +124,7 @@
 | AC-56 | 采样同时落 `stats_samples`；新实例（模拟重启）没有内存样本也能从库里查出同样的样本 | `tests/test_sampler.py::test_history_reads_persisted_samples` |
 | AC-57 | `GET /stats/history` 超过保留期时夹到 `retention_s`（默认 86400），响应含 `source`=`sqlite`；库不可用时回退 `memory` 并计数 | `tests/test_overview.py::test_history_clamps_to_retention`、`tests/test_sampler.py::test_history_falls_back_to_memory_on_store_error` |
 | AC-58 | 登录失败 5 次后重启 BFF，同 IP 首次登录即 `429`；登录成功会清掉内存桶与库记录 | `tests/test_auth.py::test_login_throttle_survives_restart`、`test_successful_login_clears_persisted_failures` |
-| AC-59 | 写请求 body 非 `application/json` → `415 unsupported_media_type`；`Origin` 不在回环白名单 → `403 origin_not_allowed` | `tests/test_app.py::test_write_requires_json_content_type`、`test_cross_origin_write_rejected` |
+| AC-59 | 写请求 body 非 `application/json` → `415 unsupported_media_type`（chunked 也算有正文，见 AC-89）；`Origin` 不在回环白名单 → `403 origin_not_allowed` | `tests/test_app.py::test_write_requires_json_content_type`、`test_cross_origin_write_rejected` |
 | AC-60 | 未预期异常返回 `500` + `internal_error` 封套（不泄漏异常文本），且不是 PlainText | `tests/test_app.py::test_error_envelope_internal` |
 | AC-61 | 后台维护一次清掉：过期会话、超 `sample_persist_retention_s` 的采样、超滑窗的登录失败记录 | `tests/test_store.py::test_run_maintenance_purges_expired_rows` |
 | AC-62 | 限速桶数上限 1024（超限淘汰最旧），过期桶可被 `sweep()` 回收；scrypt 参数超上限的库行一律校验失败 | `tests/test_security.py::test_throttle_caps_bucket_count`、`test_throttle_sweep_expires_buckets`、`test_verify_rejects_expensive_params` |
@@ -173,3 +173,11 @@
 | --- | --- | --- |
 | AC-85 | `GET /api/ui/v1/logs/stream` 鉴权与参数与 `GET /logs` 同口径：未登录 `401 unauthenticated`（GET 免 CSRF）；`lines` 允许 1..`MANGER_LOG_LIMIT_MAX`（默认 50），越界 `400 invalid_limit`；未知 `level`/空或超 128 字符的 `q` → `400 invalid_argument`；非法 `since` → `400 invalid_since`。校验顺序与错误码不因“这是流式端点”而放宽 | `tests/test_logs.py::test_logs_stream_requires_session`、`test_logs_stream_bad_params` |
 | AC-86 | SSE 行为：响应头 `text/event-stream` + `Cache-Control: no-cache` + `X-Accel-Buffering: no`；每条命中日志一个 `data: {ts,level,unit,message}` 帧（与 `/logs` 的 entry 同构，单行 JSON）；`level` 严重度与 `q` 子串（message/unit，大小写不敏感）在 BFF 侧过滤，坏 JSON 行跳过不断流；无数据时按心跳周期发 `: ping`（生产 15s，可注入）；journalctl 缺失/启动失败在**开始发送流之前** `503 logs_unavailable`，运行中非 0 退出补发 `event: error` + 同构错误封套后关闭；客户端断开或被取消时 terminate → 2s → kill 回收子进程（`create_subprocess_exec`，参数只从白名单拼，不走 shell） | `tests/test_journal_stream.py`、`tests/test_logs.py::test_logs_stream_returns_sse`、`test_logs_stream_unavailable` |
+
+## N. W12 QA S2 修复（错误码映射 / Unicode 边界 / chunked JSON 门）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-87 | helper 的**子进程**超时 `upstream_timeout`（`probe --check-config` / `systemctl` 太慢）映射为 `504 helper_timeout`，不落到默认 502；`detail.helper_code` 保留 `upstream_timeout`，apply 路径同样 504 且**不**标 `detail.applied` | `tests/test_config_routes.py::test_helper_upstream_timeout_maps_to_504`、`test_apply_upstream_timeout_maps_to_504_without_applied` |
+| AC-88 | 正文含孤立代理项（无法编成 UTF-8）时 `PUT /config/draft` 与 `POST /config/validate` 一律 `400 invalid_draft`（message 含 `UTF-8` 与 `U+D800`），不得 500，也不落盘/不调 helper；两种形态都覆盖：正文直接带代理项、正文里的 `\ud800` 转义解码后再 `ensure_ascii=False` 编码失败。纯 ASCII 的 `\ud800` 转义文本不被拦（内容合法性归 probe 判） | `test_save_draft_rejects_lone_surrogate`、`test_validate_rejects_lone_surrogate`、`test_validate_accepts_escaped_surrogate_as_plain_text` |
+| AC-89 | 写请求的 JSON 门按「是否可能带正文」判定：`Content-Length` 非 `0` **或** `Transfer-Encoding` 含 `chunked` 都要求 `Content-Type: application/json`，否则 `415 unsupported_media_type`（chunked 不再绕过 JSON 门）；chunked + `application/json` 仍正常解出 body 进入处理器 | `tests/test_app.py::test_request_has_body_counts_chunked_as_body`、`test_chunked_write_requires_json_content_type`、`test_chunked_json_write_reaches_the_handler` |

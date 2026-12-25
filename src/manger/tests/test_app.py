@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import replace
 
 import httpx
 from fastapi.testclient import TestClient
 
-from manger.app import create_app
+from manger.app import create_app, request_has_body
 from manger.probe_client import ProbeClient
 from manger.settings import Settings
 from tests.conftest import API, FakeProbe
@@ -98,6 +99,45 @@ def test_write_requires_json_content_type(client: TestClient) -> None:
     )
     assert response.status_code == 415
     assert response.json()["error"]["code"] == "unsupported_media_type"
+
+
+def chunked(*chunks: bytes) -> Iterator[bytes]:
+    """httpx 对可迭代 content 发 ``Transfer-Encoding: chunked``，没有 Content-Length。
+
+    这正是旧 JSON 门的漏洞：只看 Content-Length 会把它当成「没有正文」，text/plain
+    的 chunked 写请求因此能绕过 415，但 uvicorn 照样把 chunk 读完交给路由解析。
+    """
+
+    yield from chunks
+
+
+def test_request_has_body_counts_chunked_as_body() -> None:
+    assert request_has_body({}) is False
+    assert request_has_body({"content-length": "0"}) is False
+    assert request_has_body({"content-length": "12"}) is True
+    assert request_has_body({"transfer-encoding": "chunked"}) is True
+    assert request_has_body({"transfer-encoding": "gzip, Chunked"}) is True
+
+
+def test_chunked_write_requires_json_content_type(client: TestClient) -> None:
+    response = client.post(
+        f"{API}/auth/login",
+        content=chunked(b'{"password": "anything-long"}'),
+        headers={"content-type": "text/plain"},
+    )
+    assert response.status_code == 415
+    assert response.json()["error"]["code"] == "unsupported_media_type"
+
+
+def test_chunked_json_write_reaches_the_handler(client: TestClient) -> None:
+    # 反向用例：chunked + application/json 不能被 JSON 门误伤，要能正常解出 body。
+    response = client.post(
+        f"{API}/auth/login",
+        content=chunked(b'{"password": "wrong-password"}'),
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthenticated"
 
 
 def test_cross_origin_write_rejected(client: TestClient) -> None:

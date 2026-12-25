@@ -148,6 +148,19 @@
          映射成 `400 invalid_draft`（AC-84）。不改端点/字段/错误码。
       272 个测试、总覆盖率 91%（`static_ui.py` / `routes/config.py` 均 100%），
       run 51755525764（push）/ 51755533034（PR），head `4bcb6c0`。
+- [x] T-70（W12 QA S2 修复，AC-87..AC-89）：不改端点/字段，只修错误码与请求门：
+      1. `_HELPER_ERROR_MAP` 登记 `upstream_timeout → (504, helper_timeout)`：helper 的
+         子进程超时（probe `--check-config` / `systemctl` 太慢）以前落到默认 502，UI 会
+         把可重试的「上游慢」当成 helper 故障。
+      2. 正文的 UTF-8 编码统一走 `routes/config.py::_content_bytes`：孤立代理项
+         （`"\ud800"`，含 `\ud800` 转义被 `json.loads` 解出后 `ensure_ascii=False` 写回）
+         以前在 `check_content_size` / `normalize_draft` 抛 `UnicodeEncodeError` 变成 500，
+         现在统一 `400 invalid_draft`，且不落盘、不调 helper。
+      3. 写请求 JSON 门改看 `manger/app.py::request_has_body`：
+         `Content-Length` 非 `0` **或** `Transfer-Encoding` 含 `chunked` 都要求
+         `application/json`，堵住「chunked + text/plain」绕过 415 的口子。
+      本轮范围外（已记入 PR 说明）：BFF 全量 `response_model`、真实 BFF UI e2e、
+      SSE 并发上限。
 
 ## T.6 探针侧状态（外部依赖，不在本分支实现）
 

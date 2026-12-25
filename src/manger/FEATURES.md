@@ -138,7 +138,8 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
 - 契约来源：`GET /api/ui/v1/openapi.json`；错误处理只依赖
   `{"error":{"code","message","detail?"}}`，不要按 HTTP 状态码猜语义。
 - 鉴权：`POST /auth/login` 拿 Cookie + `csrf_token`；所有写请求带 `X-CSRF-Token`，
-  请求体必须是 `application/json`（否则 415）。
+  请求体必须是 `application/json`（否则 415）；`Content-Length` 非 `0` 或
+  `Transfer-Encoding: chunked` 都算「有正文」，chunked 写请求同样必须带 JSON 头。
 - 离线态：探针不可达时 `GET /overview` 仍是 200，`probe.available=false`、
   `probe.error.code` 为 `probe_unreachable` / `probe_timeout`。UI **保留上次成功数据**、
   打「离线/数据过期」标记，不得清空页面或跳错误页；恢复后下一次轮询自动回在线。
