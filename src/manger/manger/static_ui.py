@@ -5,7 +5,8 @@
 未知路径的 JSON 封套 404。
 
 安全口径：
-- 只登记 GET（Starlette 会自动带上 HEAD），POST/PUT 等写方法保持原有 404/405。
+- 只登记 GET/HEAD（FastAPI 不会自动给 API 路由补 HEAD，所以显式列出），
+  POST/PUT 等写方法保持原有 404/405。
 - 请求路径按 ``/`` 切段，拒绝 ``..``、``%2e`` 与 NUL；再 ``resolve()``，
   确认最终路径仍是 ``ui_dir`` 的后代，越界/越界符号链接一律拒绝。
 - 目录不列清单：命中目录直接回 ``index.html``。
@@ -142,7 +143,8 @@ def install_ui_static(app: FastAPI, ui_dir: str) -> None:
     app.add_api_route(
         f"/{{full_path:{UI_CONVERTOR}}}",
         _make_handler(root),
-        methods=["GET"],
+        # FastAPI 不会给 API 路由自动补 HEAD，这里显式登记（handler 里对 HEAD 只回头部）。
+        methods=["GET", "HEAD"],
         include_in_schema=False,
         name="ui_static",
     )
