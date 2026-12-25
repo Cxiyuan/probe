@@ -32,6 +32,7 @@ The script never builds or runs anything locally; it is the CI orchestrator.
 
 import argparse
 import calendar
+import itertools
 import json
 import os
 import re
@@ -612,12 +613,11 @@ def send_suricata_alert(connector, timestamp):
 
 
 def check_alert_record(connector, timestamp):
-    records = wait_for(
-        lambda: (lambda items: items if items else None)(
-            read_json_lines(connector.sink(ALERT_TOPIC))),
-        10.0,
-        "suricata alert on mock Kafka",
-    )
+    def first_alert():
+        items = read_json_lines(connector.sink(ALERT_TOPIC))
+        return items if items else None
+
+    records = wait_for(first_alert, 10.0, "suricata alert on mock Kafka")
     wrapper = records[0]
     check(wrapper.get("topic") == ALERT_TOPIC, "wrong alert topic")
     check(wrapper.get("key") == "1:writer-e2e", "wrong alert partition key")
@@ -657,7 +657,7 @@ def wait_timer_seq(connector, minimum, timeout=15.0):
 def check_contiguous(seqs, context):
     unique = sorted(set(seqs))
     check(unique, f"{context}: no timer seq delivered")
-    gaps = [b for a, b in zip(unique, unique[1:], strict=False) if b != a + 1]
+    gaps = [b for a, b in itertools.pairwise(unique) if b != a + 1]
     check(not gaps, f"{context}: timer seq gaps at {gaps[:10]!r} "
                     f"(unique={unique[:20]!r})")
 
@@ -665,7 +665,7 @@ def check_contiguous(seqs, context):
 def check_gap(seqs, context):
     unique = sorted(set(seqs))
     check(len(unique) >= 2, f"{context}: too few timer seq values")
-    check(any(b != a + 1 for a, b in zip(unique, unique[1:], strict=False)),
+    check(any(b != a + 1 for a, b in itertools.pairwise(unique)),
           f"{context}: expected a seq gap after KAFKA_UNAVAILABLE, "
           f"got {unique[-20:]!r}")
 
@@ -738,7 +738,7 @@ def run_timer_scenarios(docker, connector, root, uid, gid):
 
     def has_seq_gap():
         unique = sorted(set(timer_seqs(connector)))
-        return any(b != a + 1 for a, b in zip(unique, unique[1:], strict=False))
+        return any(b != a + 1 for a, b in itertools.pairwise(unique))
 
     wait_for(has_seq_gap, 25.0,
              "a post-recovery tick exposing the C seq gap")
