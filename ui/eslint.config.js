@@ -6,7 +6,15 @@ import tseslint from "typescript-eslint"
 import { defineConfig, globalIgnores } from "eslint/config"
 
 export default defineConfig([
-  globalIgnores(["dist", "public"]),
+  globalIgnores([
+    "dist",
+    "public",
+    // openapi-typescript 生成的契约类型，不参与手写风格约束。
+    "src/api/schema.d.ts",
+    "test-results",
+    "playwright-report",
+    "blob-report",
+  ]),
   {
     files: ["**/*.{ts,tsx}"],
     extends: [
@@ -20,6 +28,13 @@ export default defineConfig([
     },
     rules: {
       "react-refresh/only-export-components": "off",
+    },
+  },
+  {
+    // Playwright 用例与配置跑在 Node 里（process.env、test-results 路径）。
+    files: ["e2e/**/*.ts", "playwright.config.ts"],
+    languageOptions: {
+      globals: { ...globals.browser, ...globals.node },
     },
   },
 ])

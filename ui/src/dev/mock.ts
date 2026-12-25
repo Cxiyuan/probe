@@ -26,6 +26,51 @@ const session: SessionResponse = {
   phase: "P0",
 }
 
+// mock 登录态放在 localStorage 里，让 e2e 能在页面加载前用 initScript 置成匿名：
+// - 键不存在（默认）：已登录，`VITE_MOCK=1 npm run dev` 的人工预览体验不变；
+// - "0"：匿名，`/auth/session` 返回 authenticated:false，访问 `/` 会被守卫送到 /login；
+// - 登录/初始化写入 "1"，登出写回 "0"（真实 BFF 里这是 HttpOnly Cookie 的语义）。
+const AUTH_STORAGE_KEY = "probe-ui-mock-auth"
+// 只为了让 e2e 有一条稳定的失败路径：口令短于真实 BFF 的最小长度时返回 401。
+const MIN_PASSWORD_LEN = 12
+
+function authStorage(): Storage | null {
+  try {
+    return window.localStorage
+  } catch {
+    return null
+  }
+}
+
+function isAuthenticated(): boolean {
+  return authStorage()?.getItem(AUTH_STORAGE_KEY) !== "0"
+}
+
+function setAuthenticated(value: boolean): void {
+  authStorage()?.setItem(AUTH_STORAGE_KEY, value ? "1" : "0")
+}
+
+function sessionPayload(authenticated: boolean): SessionResponse {
+  if (authenticated) {
+    return { ...session, authenticated: true }
+  }
+  return {
+    authenticated: false,
+    username: null,
+    csrf_token: null,
+    expires_at: null,
+    phase: session.phase,
+  }
+}
+
+// `?mock=offline` 用来断言概览的离线态；页面 URL 在 mock 所在的浏览器上下文里可读。
+function pageMockMode(): string {
+  if (typeof window === "undefined") {
+    return ""
+  }
+  return new URLSearchParams(window.location.search).get("mock") ?? ""
+}
+
 function overview(): OverviewResponse {
   const now = Date.now()
   const uptime = 42_300_000
@@ -295,24 +340,83 @@ function settingsPayload(): SettingsResponse {
   }
 }
 
+function offlineOverview(): OverviewResponse {
+  const base = overview()
+  return {
+    ...base,
+    probe: {
+      ...base.probe,
+      available: false,
+      health: null,
+      engines: null,
+      stats: null,
+      error: {
+        code: "probe_unreachable",
+        message: "mock 离线态（?mock=offline）",
+      },
+    },
+    system: { unit: null, process: null, degraded: true },
+  }
+}
+
 function parseBody<T>(request: Request): Promise<T> {
   return request.json() as Promise<T>
 }
 
 export const worker = setupWorker(
-  http.get(`${API}/auth/session`, () => HttpResponse.json(session)),
-  http.post(`${API}/auth/login`, () => HttpResponse.json(session)),
-  http.post(`${API}/auth/bootstrap`, () => HttpResponse.json(session)),
-  http.post(`${API}/auth/logout`, () =>
-    HttpResponse.json({
-      authenticated: false,
-      username: null,
-      csrf_token: null,
-      expires_at: null,
-    })
+  http.get(`${API}/auth/session`, () =>
+    HttpResponse.json(sessionPayload(isAuthenticated()))
   ),
-  http.get(`${API}/overview`, () => HttpResponse.json(overview())),
-  http.get(`${API}/stats/history`, () => HttpResponse.json(history())),
+  http.post(`${API}/auth/login`, async ({ request }) => {
+    const body = await parseBody<{ password?: string }>(request)
+    const password = body.password ?? ""
+    if (!password.trim()) {
+      return HttpResponse.json(
+        { error: { code: "invalid_password", message: "请输入口令" } },
+        { status: 400 }
+      )
+    }
+    if (password.length < MIN_PASSWORD_LEN) {
+      return HttpResponse.json(
+        {
+          error: {
+            code: "invalid_credentials",
+            message: `口令不正确（mock 要求至少 ${MIN_PASSWORD_LEN} 位）`,
+          },
+        },
+        { status: 401 }
+      )
+    }
+    setAuthenticated(true)
+    return HttpResponse.json(sessionPayload(true))
+  }),
+  http.post(`${API}/auth/bootstrap`, () => {
+    setAuthenticated(true)
+    return HttpResponse.json(sessionPayload(true))
+  }),
+  http.post(`${API}/auth/logout`, () => {
+    setAuthenticated(false)
+    return HttpResponse.json(sessionPayload(false))
+  }),
+  http.get(`${API}/overview`, () =>
+    HttpResponse.json(
+      pageMockMode() === "offline" ? offlineOverview() : overview()
+    )
+  ),
+  http.get(`${API}/stats/history`, () => {
+    if (pageMockMode() === "offline") {
+      return HttpResponse.json<HistoryResponse>({
+        window_s: 900,
+        requested: "15m",
+        retention_s: 86_400,
+        interval_s: 5,
+        source: "memory",
+        count: 0,
+        samples: [],
+      })
+    }
+    return HttpResponse.json(history())
+  }),
   http.get(`${API}/rules/export`, () =>
     HttpResponse.json({
       schema: "probe.rules/v1",
@@ -463,11 +567,12 @@ export const worker = setupWorker(
     })
   }),
   http.get(`${API}/settings`, () => HttpResponse.json(settingsPayload())),
-  http.post(`${API}/settings/password`, () =>
-    HttpResponse.json({
-      ...session,
+  http.post(`${API}/settings/password`, () => {
+    setAuthenticated(true)
+    return HttpResponse.json({
+      ...sessionPayload(true),
       csrf_token: "mock-csrf-token-rotated",
       sessions_revoked: 1,
     })
-  )
+  })
 )
