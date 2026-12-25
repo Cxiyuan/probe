@@ -4,12 +4,19 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "httplib.h"
 #include "nlohmann/json.hpp"
@@ -204,6 +211,92 @@ public:
     void stop_sampling() override {}
 };
 
+std::string temp_connector_state_path() {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("probe-api-connector-state-" + std::to_string(::getpid()) + ".json");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return path.string();
+}
+
+std::int64_t monotonic_ms() {
+    struct timespec now {};
+    if (::clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return 0;
+    }
+    return static_cast<std::int64_t>(now.tv_sec) * 1000 +
+           static_cast<std::int64_t>(now.tv_nsec) / 1000000;
+}
+
+std::string current_boot_id() {
+    std::ifstream input("/proc/sys/kernel/random/boot_id");
+    if (!input) {
+        return {};
+    }
+    std::string line;
+    std::getline(input, line);
+    return line;
+}
+
+void write_text_file(const std::string& path, const std::string& content) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output << content;
+}
+
+std::string connector_state_json(const std::string& state,
+                                 std::int64_t updated_monotonic_ms,
+                                 const std::string& boot_id, const std::string& reason) {
+    Json document;
+    document["state"] = state;
+    document["epoch"] = 7;
+    document["pid"] = 12345;
+    document["boot_id"] = boot_id;
+    document["updated_monotonic_ms"] = updated_monotonic_ms;
+    document["reason"] = reason;
+    return document.dump();
+}
+
+// 测试侧独立的 UTF-8 校验（Unicode 表 3-7），用于确认脱敏输出不会被 strict dump 拒绝。
+bool is_valid_utf8(const std::string& text) {
+    std::size_t index = 0;
+    while (index < text.size()) {
+        const unsigned char byte = static_cast<unsigned char>(text[index]);
+        std::size_t length = 0;
+        if (byte < 0x80) {
+            length = 1;
+        } else if (byte >= 0xc2 && byte <= 0xdf) {
+            length = 2;
+        } else if (byte >= 0xe0 && byte <= 0xef) {
+            length = 3;
+        } else if (byte >= 0xf0 && byte <= 0xf4) {
+            length = 4;
+        } else {
+            return false;
+        }
+        if (index + length > text.size()) {
+            return false;
+        }
+        for (std::size_t offset = 1; offset < length; ++offset) {
+            if ((static_cast<unsigned char>(text[index + offset]) & 0xc0) != 0x80) {
+                return false;
+            }
+        }
+        if (length == 3) {
+            const unsigned char second = static_cast<unsigned char>(text[index + 1]);
+            if ((byte == 0xe0 && second < 0xa0) || (byte == 0xed && second > 0x9f)) {
+                return false;
+            }
+        } else if (length == 4) {
+            const unsigned char second = static_cast<unsigned char>(text[index + 1]);
+            if ((byte == 0xf0 && second < 0x90) || (byte == 0xf4 && second > 0x8f)) {
+                return false;
+            }
+        }
+        index += length;
+    }
+    return true;
+}
+
 struct Fixture {
     NullLogger logger;
     FakeRuleAdmin admin;
@@ -211,14 +304,23 @@ struct Fixture {
     FakeStats stats;
     std::unique_ptr<probe::IApiServer> api;
     int port = 0;
+    std::string connector_state_path;
 
     bool start_api(std::size_t max_body_bytes = 4096, std::string token = {},
-                   std::string effective_config = {}) {
+                   std::string effective_config = {},
+                   probe::ConnectorStateConfig connector_state = {}) {
+        // 测试默认使用 /tmp 下的独立状态文件，避免依赖宿主机的 /run/probe。
+        if (connector_state.state_file == probe::ConnectorStateConfig{}.state_file) {
+            connector_state.state_file = temp_connector_state_path();
+        }
+        connector_state_path = connector_state.state_file;
         std::string error;
         probe::ApiConfig config;
         config.max_body_bytes = max_body_bytes;
         config.token = std::move(token);
         config.effective_config_json = std::move(effective_config);
+        config.capture_interface = "any";
+        config.connector_state = std::move(connector_state);
         for (int candidate = 18200; candidate < 18400; ++candidate) {
             config.port = static_cast<std::uint16_t>(candidate);
             std::unique_ptr<probe::IApiServer> server =
@@ -298,7 +400,17 @@ void test_health_and_unknown_routes(Fixture& fixture) {
     // 与 --version 同源同值；若有人再在模块里加 #ifndef 兜底，这里会立刻暴露。
     CHECK_EQ(body["version"].get<std::string>(), std::string(PROBE_VERSION));
     CHECK_TRUE(body.contains("contract"));
+    CHECK_EQ(body["contract"].get<std::string>(), std::string(probe::kContractVersion));
     CHECK_TRUE(body.contains("uptime_ms"));
+    // v1.5.0 加法：modules 覆盖各模块；suricata 由 06b 接入，不在 06a 伪造。
+    CHECK_TRUE(body.contains("modules"));
+    CHECK_TRUE(body["modules"].contains("capture"));
+    CHECK_TRUE(body["modules"].contains("flow"));
+    CHECK_TRUE(body["modules"].contains("spool"));
+    CHECK_TRUE(body["modules"].contains("zeek"));
+    CHECK_TRUE(body["modules"].contains("connector"));
+    CHECK_TRUE(body["modules"].contains("kafka"));
+    CHECK_FALSE(body["modules"].contains("suricata"));
     // spool 降级不改变 capture 可用性，但必须能从健康接口解释。
     CHECK_TRUE(body.contains("spool"));
     CHECK_EQ(body["spool"]["state"].get<std::string>(), std::string("disabled"));
@@ -313,6 +425,423 @@ void test_health_and_unknown_routes(Fixture& fixture) {
     CHECK_TRUE(wrong_method.allow_header.find("POST") != std::string::npos);
     const Json error = parse_body(wrong_method);
     CHECK_EQ(error["error"]["code"].get<std::string>(), std::string("method_not_allowed"));
+}
+
+void test_health_modules_and_connector_state(Fixture& fixture) {
+    probe::EngineStatus zeek;
+    zeek.engine = probe::Engine::kZeek;
+    zeek.state = probe::EngineState::kAvailable;
+    zeek.local_veth = "zeek-out";
+    zeek.peer_veth = "zeek-in";
+    zeek.detail = "link up";
+    zeek.checked_at_ms = 42;
+    fixture.dispatch.statuses[0] = zeek;
+
+    probe::StatsSnapshot snapshot;
+    snapshot.uptime_ms = 777;
+    snapshot.captured = probe::Counter{7, 700};
+    snapshot.matched = probe::Counter{5, 500};
+    snapshot.filtered_out = probe::Counter{2, 200};
+    snapshot.accepted = probe::Counter{5, 500};
+    snapshot.queue_drops = probe::Counter{1, 10};
+    snapshot.all_down_drops = probe::Counter{2, 20};
+    snapshot.engines[0].sent = probe::Counter{5, 500};
+    snapshot.engines[0].send_errors = probe::Counter{1, 10};
+    snapshot.engines[0].unavailable_drops = probe::Counter{3, 30};
+    snapshot.engines[0].mtu_errors = probe::Counter{4, 40};
+    snapshot.flow.new_flows = 6;
+    snapshot.flow.deny_cache_hits = 5;
+    snapshot.flow.active_flows = 2;
+    snapshot.flow.deny_cache_entries = 3;
+    snapshot.flow.buffered_fragments = 4;
+    snapshot.flow.buffered_fragment_bytes = 256;
+    snapshot.spool.enabled = true;
+    snapshot.spool.running = true;
+    snapshot.spool.state = probe::SpoolState::kNormal;
+    snapshot.spool.used_bytes = 1024;
+    snapshot.spool.max_bytes = 2048;
+    snapshot.spool.segment_bytes = 512;
+    snapshot.spool.queue_depth = 1;
+    snapshot.spool.queue_bytes = 64;
+    snapshot.spool.queue_drops = 2;
+    snapshot.spool.degraded_drops = 3;
+    fixture.stats.snapshot_data = snapshot;
+
+    std::error_code ec;
+    std::filesystem::remove(fixture.connector_state_path, ec);
+
+    // 无状态文件：端点仍 200，connector=unavailable，kafka=unknown。
+    Response health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    Json body = parse_body(health);
+    CHECK_EQ(body["contract"].get<std::string>(), std::string(probe::kContractVersion));
+    CHECK_TRUE(body.contains("modules"));
+    CHECK_EQ(body["modules"]["capture"]["state"].get<std::string>(), std::string("running"));
+    CHECK_EQ(body["modules"]["capture"]["interface"].get<std::string>(), std::string("any"));
+    CHECK_EQ(body["modules"]["capture"]["captured"]["packets"].get<int>(), 7);
+    CHECK_EQ(body["modules"]["flow"]["state"].get<std::string>(), std::string("running"));
+    CHECK_EQ(body["modules"]["flow"]["new_flows"].get<int>(), 6);
+    CHECK_EQ(body["modules"]["flow"]["active_flows"].get<int>(), 2);
+    CHECK_EQ(body["modules"]["flow"]["deny_cache_entries"].get<int>(), 3);
+    CHECK_EQ(body["modules"]["flow"]["buffered_fragments"].get<int>(), 4);
+    CHECK_EQ(body["modules"]["spool"]["state"].get<std::string>(), std::string("normal"));
+    CHECK_EQ(body["modules"]["spool"]["used_bytes"].get<int>(), 1024);
+    CHECK_EQ(body["modules"]["spool"]["max_bytes"].get<int>(), 2048);
+    CHECK_EQ(body["modules"]["spool"]["queue_drops"].get<int>(), 2);
+    CHECK_EQ(body["modules"]["spool"]["degraded_drops"].get<int>(), 3);
+    CHECK_EQ(body["modules"]["zeek"]["state"].get<std::string>(), std::string("available"));
+    CHECK_EQ(body["modules"]["zeek"]["local_veth"].get<std::string>(), std::string("zeek-out"));
+    CHECK_EQ(body["modules"]["zeek"]["peer_veth"].get<std::string>(), std::string("zeek-in"));
+    CHECK_TRUE(body["modules"]["zeek"]["available"].get<bool>());
+    CHECK_EQ(body["modules"]["zeek"]["sent"]["packets"].get<int>(), 5);
+    CHECK_EQ(body["modules"]["zeek"]["send_errors"]["packets"].get<int>(), 1);
+    CHECK_EQ(body["modules"]["zeek"]["unavailable_drops"]["packets"].get<int>(), 3);
+    CHECK_EQ(body["modules"]["zeek"]["mtu_errors"]["packets"].get<int>(), 4);
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+             std::string("unavailable"));
+    CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+    CHECK_TRUE(body["modules"]["connector"]["last_state"].is_null());
+    CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+    CHECK_TRUE(body["modules"]["kafka"]["derived"].get<bool>());
+    CHECK_EQ(body["modules"]["kafka"]["source"].get<std::string>(),
+             std::string("connector_control_state"));
+
+    const std::string boot_id = current_boot_id();
+    CHECK_TRUE(!boot_id.empty());
+
+    // 直接把 raw 字节塞进合法 JSON 的 reason 字符串（nlohmann 的 parse 不校验
+    // UTF-8，dump 才校验；用于验证 sanitizer 与响应序列化兜底）。
+    const auto write_state_with_raw_reason = [&](const std::string& raw_reason) {
+        Json document;
+        document["state"] = "A";
+        document["epoch"] = 7;
+        document["pid"] = 12345;
+        document["boot_id"] = boot_id;
+        document["updated_monotonic_ms"] = monotonic_ms();
+        document["reason"] = "ok";
+        std::string payload = document.dump();
+        const auto position = payload.find("\"ok\"");
+        if (position == std::string::npos) {
+            return false;
+        }
+        payload.replace(position, 4, "\"" + raw_reason + "\"");
+        write_text_file(fixture.connector_state_path, payload);
+        return true;
+    };
+
+    // 合法 A：fresh、epoch/updated_at/age 可解析，kafka=available/running。
+    write_text_file(fixture.connector_state_path,
+                    connector_state_json("A", monotonic_ms(), boot_id, "ci ok"));
+    health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    body = parse_body(health);
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("A"));
+    CHECK_FALSE(body["modules"]["connector"]["stale"].get<bool>());
+    CHECK_EQ(body["modules"]["connector"]["last_state"].get<std::string>(), std::string("A"));
+    CHECK_EQ(body["modules"]["connector"]["epoch"].get<int>(), 7);
+    CHECK_EQ(body["modules"]["connector"]["pid"].get<int>(), 12345);
+    CHECK_EQ(body["modules"]["connector"]["reason"].get<std::string>(), std::string("ci ok"));
+    CHECK_TRUE(body["modules"]["connector"]["updated_at_ms"].get<std::int64_t>() > 0);
+    CHECK_TRUE(body["modules"]["connector"]["age_ms"].get<std::int64_t>() >= 0);
+    CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("available"));
+    CHECK_EQ(body["modules"]["kafka"]["business"].get<std::string>(), std::string("running"));
+
+    // 合法 C：kafka=unavailable/stopped（控制状态派生，不是 broker 探活）。
+    write_text_file(fixture.connector_state_path,
+                    connector_state_json("C", monotonic_ms(), boot_id, "kafka down"));
+    health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    body = parse_body(health);
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("C"));
+    CHECK_FALSE(body["modules"]["connector"]["stale"].get<bool>());
+    CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unavailable"));
+    CHECK_EQ(body["modules"]["kafka"]["business"].get<std::string>(), std::string("stopped"));
+
+    // 过期：不得继续采信旧 A；状态降级 unknown 且 stale=true。
+    write_text_file(fixture.connector_state_path,
+                    connector_state_json("A", monotonic_ms() - 60000, boot_id, "old"));
+    health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    body = parse_body(health);
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("unknown"));
+    CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+    CHECK_EQ(body["modules"]["connector"]["last_state"].get<std::string>(), std::string("A"));
+    CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+
+    // 非法 JSON：unknown + detail；端点不失败。
+    write_text_file(fixture.connector_state_path, "not-json\n");
+    health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    body = parse_body(health);
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("unknown"));
+    CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+    CHECK_TRUE(!body["modules"]["connector"]["detail"].get<std::string>().empty());
+    CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+
+    // 超大文件（>8192 B）：unknown + 边界说明。
+    write_text_file(fixture.connector_state_path, std::string(9000, 'x'));
+    health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    body = parse_body(health);
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("unknown"));
+    CHECK_TRUE(body["modules"]["connector"]["detail"].get<std::string>().find("8192") !=
+               std::string::npos);
+
+    // 8192/8193 字节边界：恰好 8192 的合法 JSON 可接受；8193 必须降级。
+    {
+        std::string payload =
+            connector_state_json("A", monotonic_ms(), boot_id, "boundary");
+        CHECK_TRUE(payload.size() < 8192);
+        payload.resize(8192, ' ');
+        write_text_file(fixture.connector_state_path, payload);
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("A"));
+        CHECK_FALSE(body["modules"]["connector"]["stale"].get<bool>());
+
+        payload.resize(8193, ' ');
+        write_text_file(fixture.connector_state_path, payload);
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+                 std::string("unknown"));
+        CHECK_TRUE(body["modules"]["connector"]["detail"].get<std::string>().find("8192") !=
+                   std::string::npos);
+    }
+
+    // NUL 后缀：合法 A JSON + NUL + 垃圾不得被当成完整文档（vendored nlohmann
+    // 把 raw NUL 视为 end_of_input，strict 尾随检查会直接通过）。
+    {
+        std::string payload = connector_state_json("A", monotonic_ms(), boot_id, "nul");
+        payload.push_back('\0');
+        payload += "garbage";
+        write_text_file(fixture.connector_state_path, payload);
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+                 std::string("unknown"));
+        CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+        CHECK_TRUE(body["modules"]["connector"]["detail"].get<std::string>().find("NUL") !=
+                   std::string::npos);
+        CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+    }
+
+    // 合法 JSON 后接截断的 UTF-8 多字节序列：尾随字节不得被忽略。
+    {
+        std::string payload = connector_state_json("A", monotonic_ms(), boot_id, "trail");
+        payload.push_back(static_cast<char>(0xe4));
+        payload.push_back(static_cast<char>(0xb8));
+        write_text_file(fixture.connector_state_path, payload);
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+                 std::string("unknown"));
+        CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+    }
+
+    // 深嵌套（>32 层）：解析前护栏直接降级 unknown。
+    {
+        std::string payload;
+        payload.append(40, '[');
+        payload.append(40, ']');
+        write_text_file(fixture.connector_state_path, payload);
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+                 std::string("unknown"));
+        CHECK_TRUE(body["modules"]["connector"]["detail"].get<std::string>().find("nesting") !=
+                   std::string::npos);
+        CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+    }
+
+    // raw 非法 UTF-8 落在 JSON 字符串内：vendored lexer 在 parse 阶段即拒绝
+    // （ill-formed UTF-8），整份文档无效 -> state=unknown、reason=null，
+    // 不得把非法字节带进响应。
+    {
+        std::string invalid_reason = "bad";
+        const unsigned char invalid_bytes[] = {0xff, 0xfe, 0xe4, 0xb8};
+        for (const unsigned char byte : invalid_bytes) {
+            invalid_reason.push_back(static_cast<char>(byte));
+        }
+        CHECK_TRUE(write_state_with_raw_reason(invalid_reason));
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+                 std::string("unknown"));
+        CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+        CHECK_TRUE(body["modules"]["connector"]["reason"].is_null());
+        CHECK_TRUE(body["modules"]["connector"]["last_state"].is_null());
+        CHECK_TRUE(!body["modules"]["connector"]["detail"].get<std::string>().empty());
+        CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+    }
+
+    // overlong(C0 AF) / surrogate(ED A0 80) / >U+10FFFF(F4 90 80 80)：同样整份无效。
+    {
+        std::string invalid_reason = "x";
+        const unsigned char invalid_bytes[] = {0xc0, 0xaf, 0xed, 0xa0, 0x80,
+                                               0xf4, 0x90, 0x80, 0x80};
+        for (const unsigned char byte : invalid_bytes) {
+            invalid_reason.push_back(static_cast<char>(byte));
+        }
+        CHECK_TRUE(write_state_with_raw_reason(invalid_reason));
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+                 std::string("unknown"));
+        CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+        CHECK_TRUE(body["modules"]["connector"]["reason"].is_null());
+        CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+    }
+
+    // boot_id 不匹配（重启后的旧文件）：unknown，不采信 monotonic 时间。
+    write_text_file(fixture.connector_state_path,
+                    connector_state_json("A", monotonic_ms(), "different-boot", "old boot"));
+    health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    body = parse_body(health);
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("unknown"));
+    CHECK_EQ(body["modules"]["connector"]["last_state"].get<std::string>(), std::string("A"));
+    CHECK_TRUE(body["modules"]["connector"]["detail"].get<std::string>().find("boot_id") !=
+               std::string::npos);
+    CHECK_TRUE(body["modules"]["connector"]["updated_at_ms"].is_null());
+    CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+
+    // reason 脱敏：控制字符不得原样进入 JSON（换行替换为空格）。
+    write_text_file(fixture.connector_state_path,
+                    connector_state_json("A", monotonic_ms(), boot_id, "line1\nline2"));
+    health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    body = parse_body(health);
+    const std::string reason = body["modules"]["connector"]["reason"].get<std::string>();
+    CHECK_TRUE(reason.find('\n') == std::string::npos);
+    CHECK_TRUE(reason.find("line1 line2") != std::string::npos);
+
+    // 状态文件缺失：stats 也必须带 connector/kafka 摘要且不回归旧字段。
+    std::filesystem::remove(fixture.connector_state_path, ec);
+    const Response stats = request(fixture, "GET", "/api/v1/stats");
+    CHECK_EQ(stats.status, 200);
+    const Json stats_body = parse_body(stats);
+    CHECK_EQ(stats_body["captured"]["packets"].get<int>(), 7);
+    CHECK_EQ(stats_body["engines"].size(), static_cast<std::size_t>(1));
+    CHECK_EQ(stats_body["flow"]["new_flows"].get<int>(), 6);
+    CHECK_EQ(stats_body["spool"]["state"].get<std::string>(), std::string("normal"));
+    CHECK_EQ(stats_body["connector"]["state"].get<std::string>(), std::string("unavailable"));
+    CHECK_TRUE(stats_body["connector"]["stale"].get<bool>());
+    CHECK_EQ(stats_body["kafka"]["state"].get<std::string>(), std::string("unknown"));
+}
+
+void test_connector_state_disabled() {
+    Fixture fixture;
+    probe::ConnectorStateConfig connector_state;
+    connector_state.enabled = false;
+    if (!fixture.start_api(4096, "", "", connector_state)) {
+        return;
+    }
+    const Response health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    const Json body = parse_body(health);
+    CHECK_FALSE(body["modules"]["connector"]["enabled"].get<bool>());
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("unknown"));
+    CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+    CHECK_TRUE(body["modules"]["connector"]["detail"].get<std::string>().find("disabled") !=
+               std::string::npos);
+    CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+}
+
+void test_connector_state_read_failure() {
+    const auto state_dir = std::filesystem::temp_directory_path() /
+                           ("probe-api-connector-state-dir-" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(state_dir, ec);
+    std::filesystem::create_directories(state_dir);
+    Fixture fixture;
+    probe::ConnectorStateConfig connector_state;
+    connector_state.state_file = state_dir.string();
+    if (!fixture.start_api(4096, "", "", connector_state)) {
+        std::filesystem::remove_all(state_dir, ec);
+        return;
+    }
+    const Response health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    const Json body = parse_body(health);
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+             std::string("unavailable"));
+    CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+    CHECK_TRUE(!body["modules"]["connector"]["detail"].get<std::string>().empty());
+    CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+    std::filesystem::remove_all(state_dir, ec);
+}
+
+void test_connector_state_fifo() {
+    const auto fifo_path = std::filesystem::temp_directory_path() /
+                           ("probe-api-connector-state-fifo-" + std::to_string(::getpid()));
+    const std::string fifo = fifo_path.string();
+    std::error_code ec;
+    std::filesystem::remove(fifo, ec);
+    const int created = ::mkfifo(fifo.c_str(), 0600);
+    CHECK_EQ(created, 0);
+    if (created != 0) {
+        return;
+    }
+    Fixture fixture;
+    probe::ConnectorStateConfig connector_state;
+    connector_state.state_file = fifo;
+    if (!fixture.start_api(4096, "", "", connector_state)) {
+        std::filesystem::remove(fifo, ec);
+        return;
+    }
+    // O_NONBLOCK 打开 FIFO 不阻塞；非普通文件必须降级而不是让端点点挂起。
+    const Response health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    const Json body = parse_body(health);
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+             std::string("unavailable"));
+    CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+    CHECK_TRUE(body["modules"]["connector"]["detail"].get<std::string>().find("regular") !=
+               std::string::npos);
+    CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+    std::filesystem::remove(fifo, ec);
+}
+
+void test_connector_state_invalid_utf8_path() {
+    // probe 自己生成/回显的 detail（这里是配置路径）可能带非法 UTF-8：
+    // 覆盖 overlong(C0 AF)/surrogate(ED A0 80)/>U+10FFFF(F4 90 80 80)/
+    // 截断(E4 B8)/ill-formed(FF FE)，必须脱敏为 '?'，不得让 dump 抛 500。
+    std::string name = "probe-api-connector-state-bad-" + std::to_string(::getpid());
+    const unsigned char invalid_bytes[] = {0xc0, 0xaf, 0xed, 0xa0, 0x80, 0xf4, 0x90,
+                                           0x80, 0x80, 0xe4, 0xb8, 0xff, 0xfe};
+    for (const unsigned char byte : invalid_bytes) {
+        name.push_back(static_cast<char>(byte));
+    }
+    const auto dir = std::filesystem::temp_directory_path() / name;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    CHECK_FALSE(static_cast<bool>(ec));
+    Fixture fixture;
+    probe::ConnectorStateConfig connector_state;
+    connector_state.state_file = dir.string();
+    if (!fixture.start_api(4096, "", "", connector_state)) {
+        std::filesystem::remove_all(dir, ec);
+        return;
+    }
+    const Response health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    const Json body = parse_body(health);
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+             std::string("unavailable"));
+    const std::string detail = body["modules"]["connector"]["detail"].get<std::string>();
+    CHECK_TRUE(is_valid_utf8(detail));
+    CHECK_TRUE(detail.find('?') != std::string::npos);
+    CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+    std::filesystem::remove_all(dir, ec);
 }
 
 void test_rule_crud(Fixture& fixture) {
@@ -714,6 +1243,7 @@ int main() {
         Fixture fixture;
         if (fixture.start_api()) {
             test_health_and_unknown_routes(fixture);
+            test_health_modules_and_connector_state(fixture);
             test_rule_crud(fixture);
             test_validation_and_limits(fixture);
             test_storage_failure_mapping(fixture);
@@ -729,6 +1259,10 @@ int main() {
     }
     test_config_effective();
     test_bearer_auth();
+    test_connector_state_disabled();
+    test_connector_state_read_failure();
+    test_connector_state_fifo();
+    test_connector_state_invalid_utf8_path();
     test_lifecycle();
 
     if (g_failures != 0) {

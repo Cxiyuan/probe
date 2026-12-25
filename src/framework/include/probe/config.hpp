@@ -1,6 +1,6 @@
 #pragma once
 
-// 配置加载（contract-v1.4.0）：默认值 -> 可选 JSON 文件 -> 命令行覆盖。
+// 配置加载（contract-v1.5.0）：默认值 -> 可选 JSON 文件 -> 命令行覆盖。
 
 #include <cstdint>
 #include <string>

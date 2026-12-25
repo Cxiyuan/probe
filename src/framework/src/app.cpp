@@ -201,6 +201,8 @@ bool App::initialize(std::string& error) {
         return false;
     }
     config_.api.effective_config_json = std::move(effective_config);
+    // 运行期字段：仅用于 /api/v1/health 的 modules.capture.interface。
+    config_.api.capture_interface = config_.capture.interface_name;
     logger_.log(LogLevel::kInfo,
                 config_.api.token.empty() ? "api: bearer token authentication disabled"
                                           : "api: bearer token authentication enabled");
