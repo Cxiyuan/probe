@@ -1,6 +1,6 @@
 # SPK-03：probe-owned provisional OCSF 1.10.0 契约（WP0 草案）
 
-> 状态：WP0 草案，**未冻结**。OCSF 版本 pin 1.10.0，probe 代管 provisional 契约；平台后续按 contract version 问询/适配。
+> 状态：WP0 草案；本文的 class/字段决策是本轮 probe-owned provisional 决策，整体仍待平台确认、未最终冻结。OCSF 版本 pin 1.10.0；平台后续按 contract version 问询/适配。
 > 关联：issue #64 / ADR-0001 第 4.7–4.10 节。
 > 约束：所有构建/测试走 GitHub Actions，本地不编译。
 
@@ -45,7 +45,7 @@ v1 使用 OCSF 基类（不启用 optional profile），`class_uid/category_uid/
 - `category_name` 固定：Network Activity 类为 `Network Activity`；Detection Finding 为 `Findings`。`class_name` 按上表。
 - `metadata.version` 固定 `"1.10.0"`；`metadata.product.name="probe"`；`metadata.product.vendor_name="probe"`；`metadata.profiles=[]`。
 - `severity_id`：Network/HTTP/DNS 为 0 (Unknown)；Detection Finding 按 Suricata severity 映射 1–5，未知为 0。
-- `zeek.files` 使用 Network Activity，但 `files.log` 不是单流日志：`tx_hosts`/`rx_hosts` 是多值集合，没有唯一五元组。v1 用首个 `tx_hosts`/`rx_hosts` 作代表性 `src_endpoint`/`dst_endpoint`，`is_src_dst_assignment_known=false`，完整集合放 `probe.file.tx_hosts/rx_hosts`；`connection_info.protocol_num` 对该 event_type 豁免（解析到唯一 `conn_uids` 协议时才填）。不得把代表性端点当成精确流身份。
+- `zeek.files` 使用 Network Activity，但 `files.log` 不是单流日志：`tx_hosts`/`rx_hosts` 是多值集合，没有唯一五元组。v1 用首个 `tx_hosts`/`rx_hosts` 作代表性 `src_endpoint`/`dst_endpoint`，`initiator_id=0`（Unknown，表示不主张发起方/响应方），完整集合放 `probe.file.tx_hosts/rx_hosts`；`connection_info.protocol_num` 对该 event_type 豁免（解析到唯一 `conn_uids` 协议时才填）。不得把代表性端点当成精确流身份；不使用 deprecated 的 `is_src_dst_assignment_known`。
 - 具体字段可选性以 OCSF 1.10.0 class schema 为准；但**本契约列出的必填字段是下限**，validator 必须拒绝缺失（`zeek.files` 的上述豁免除外，按 event_type 单独校验）。
 - Detection Finding 固定 `metadata.profiles=[]`，v1 **不启用 Security Control profile**；不承诺 `attacks`、`security_control` 等 profile 字段。平台若需要，必须升契约版本并显式启用 profile。
 
@@ -101,7 +101,7 @@ topic 与 envelope 字段必须一一对应，connector 不靠猜：
 
 - `source`：`zeek` 或 `suricata`，与 topic/event_type 按上表一致；不是从 topic 名反推。
 - `event_id`：全局唯一、可去重；生成方式（ULID/UUIDv7/其他）在实现前定。
-- `observed_at`：RFC3339 UTC，毫秒或微秒精度固定一种。
+- `observed_at`：RFC3339 UTC，**固定毫秒精度**（与 `payload.time` 的 epoch ms 一致）。
 - `payload`：OCSF event；映射不完整/失败时可为 null，此时 `raw` 必须非空；validator 拒绝 `payload=null && raw=null`。
 - `raw`：原始字段保留对象或 null；不得与 `payload` 重复堆同一字段；体积上限/截断策略在 WP0 定。
 - **envelope vs OCSF `metadata`（已冻结）**：envelope 包 OCSF event。`probe_id`/`source`/`event_type`/`event_version`/`event_id`/`observed_at`/`community_id`/`zeek_uid`/`flow_id` 只在 envelope；`payload.metadata` 只放 OCSF 必需的 `version`/`product`/`profiles`，不重复 `probe_id`/`event_id`。`observed_at` 是时间真源，`payload.time` 必须等于它的 epoch 毫秒；`community_id` 不写入 `connection_info`，避免双份。
@@ -113,11 +113,13 @@ envelope 必填：`probe_id`、`source`、`event_type`、`event_version`、`even
 
 payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_uid`、`category_name`、`type_uid`、`activity_id`、`severity_id`、`time`、`metadata.version`、`metadata.product.name`、`metadata.product.vendor_name`、`metadata.profiles`。
 
+validator 分支规则（冻结）：先判定 `payload`。`payload=null` → 跳过全部 payload/class 必填检查，仅要求 `raw` 非空且为 JSON object；`payload!=null` → 校验上述公共必填与对应 class 追加必填。不得用 class 必填去拒绝合法的 raw fallback。
+
 按 class 追加：
 
 | class | 追加必填 | 说明 |
 | --- | --- | --- |
-| Network Activity | `src_endpoint.ip`、`dst_endpoint.ip`、`connection_info.protocol_num` | 端口未知时可为 null；conn 用 `traffic.bytes/packets`。`zeek.files` 例外：OCSF 要求 src/dst 至少一个，取代表性主机（`is_src_dst_assignment_known=false`）；`protocol_num` 可空，完整多值主机放 `probe.file.*` |
+| Network Activity | `src_endpoint.ip`、`dst_endpoint.ip`、`connection_info.protocol_num` | 端口未知时可为 null；conn 用 `traffic.bytes/packets`。`zeek.files` 例外：OCSF 要求 src/dst 至少一个，取代表性主机并置 `initiator_id=0`（Unknown）；`protocol_num` 可空，完整多值主机放 `probe.file.*` |
 | HTTP Activity | `src_endpoint.ip`、`dst_endpoint.ip`、`http_request.http_method`、`http_request.url.url_string` | 响应日志追加 `http_response.code`；body/敏感头放 `probe.http.*` |
 | DNS Activity | `src_endpoint.ip`、`dst_endpoint.ip`、`query.hostname`、`query.type`、`rcode` | 响应 answers 放 `answers` |
 | Detection Finding | `finding_info.uid`、`finding_info.title`、`severity_id` | Suricata sid/rev/signature 放 `probe.suricata.*`；端点可选 |
@@ -188,7 +190,7 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
 | `md5` / `sha1` / `sha256` | `probe.file.hashes.md5` / `sha1` / `sha256` |
 | `tx_hosts` / `rx_hosts` | `probe.file.tx_hosts` / `rx_hosts`（完整数组） |
 | `conn_uids` | `probe.file.conn_uids`；若能解析到唯一连接，补 `src_endpoint`/`dst_endpoint`/`connection_info.protocol_num` |
-| `tx_hosts[0]` / `rx_hosts[0]` | `src_endpoint.ip` / `dst_endpoint.ip`（代表性兜底，`is_src_dst_assignment_known=false`） |
+| `tx_hosts[0]` / `rx_hosts[0]` | `src_endpoint.ip` / `dst_endpoint.ip`（代表性兜底，`initiator_id=0`） |
 
 - `files.log` 没有单一路径五元组，`tx_hosts`/`rx_hosts` 是多值；上述端点是 OCSF `network` 基类“至少一个端点”的兜底，不代表精确流。完整主机集合必须保留在 `probe.file.tx_hosts/rx_hosts`，不得只留代表值。
 
@@ -312,7 +314,7 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
     "activity_id": 0, "severity_id": 0, "time": 1798202096789,
     "metadata": {"version": "1.10.0", "product": {"name": "probe", "vendor_name": "probe"}, "profiles": []},
     "src_endpoint": {"ip": "10.0.0.1"}, "dst_endpoint": {"ip": "10.0.0.2"},
-    "is_src_dst_assignment_known": false,
+    "initiator_id": 0,
     "probe": {"file": {"fuid": "F1", "name": "a.bin", "mime_type": "application/octet-stream", "size": 42, "hashes": {"sha256": "..."}, "tx_hosts": ["10.0.0.1", "10.0.0.3"], "rx_hosts": ["10.0.0.2"], "conn_uids": ["C5"]}}
   },
   "raw": null
@@ -344,7 +346,7 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
 - 已知但 OCSF 无位置的字段：放入 `probe.<domain>.<field>` 扩展；映射失败或整条未映射时 `payload=null`，原始字段放 envelope `raw`；不得覆盖 OCSF 标准字段，不得静默丢弃。
 - 未知来源：保留原始 payload + `raw` 标记；validator 不因未知字段失败，但必须可审计。
 - 扩展字段命名：`probe.<domain>.<field>`；版本化；禁止平台专用字段硬编码进核心。
-- PII：明文保留不等于无保护落盘；**v1 必须给出 Kafka TLS/SASL、topic ACL、缓存权限/加密、保留/删除方案**；具体实现与密钥管理在 WP7/SPK-04 定，不得留成“是否加密待定”。
+- PII：明文保留不等于无保护落盘；**v1 必须给出 Kafka TLS/SASL、topic ACL、缓存权限/加密、保留/删除方案**。缓存 at-rest 加密/权限/密钥轮换按 SPK-04 #77 §4 的 v1 方案执行（AES-256-GCM、每段 DEK + KEK、目录 0700/文件 0600、禁止明文降级）；仅部署方式/KMS/retention 具体值待定，不得读成“是否加密待定”。
 
 ## 6. 交付物
 
@@ -370,9 +372,9 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
 - [x] OCSF pin 1.10.0；class/profile 按 §2.1 写死；不使用 optional profile。
 - [x] envelope 与 `metadata` 关系按 §3 冻结：envelope 包 event，probe 字段不重复进 `metadata`。
 - [x] `source`/`raw` 与 topic→source/event_type 映射按 §3 写死；新增 stream 必须先登记。
-- [x] 核心 class 的字段映射与示例齐全（§4）；`ssl`/`files` 归 Network Activity + `probe.*` 扩展（§4.1）。
+- [x] 核心 class 的字段映射与示例齐全（§4）；`ssl` 用标准 `tls`，`files` 用 Network Activity + `probe.file.*`（§4.1）。
 - [x] topic/key/分区规则可执行；空键作为最后 fallback 已说明（§3）。
-- [x] 缓存权限/加密/Kafka TLS/SASL/ACL/保留删除是 v1 必选项（§5），实现归 SPK-04/WP7，但不得降级为可选。
+- [x] 缓存权限/加密/Kafka TLS/SASL/ACL/保留删除是 v1 必选项（§5）；加密/权限/轮换按 #77 §4 的 v1 方案，仅部署/KMS/retention 参数待定。
 - [x] 未知字段/扩展/PII 策略明确（§5）。
 
 实现项（FEAT-05 完成，不以本文代替）：
@@ -383,9 +385,8 @@ payload 公共必填（所有 class）：`class_uid`、`class_name`、`category_
 
 ## 9. 实现前待定参数
 
-契约语义已冻结；以下仅是实现参数，不改变事件形状，由 FEAT-05/SPK-04 在编码前定值并写入 fixture：
+本文语义按本轮 probe-owned provisional 决策固定（整体仍是 WP0 草案，待平台确认）；以下仅是实现参数，不改变事件形状，由 FEAT-05/SPK-04 在编码前定值并写入 fixture：
 
 1. `event_id` 生成算法与唯一性边界（ULID/UUIDv7；单 probe 内唯一 vs 全局唯一）。
 2. `raw` 原始字段大小上限/截断策略，避免 Kafka 消息过大；截断必须可审计。
-3. `observed_at` 精度固定为毫秒还是微秒（当前示例用毫秒）。
-4. 缓存密钥管理与轮换的具体实现（KMS/本地密钥文件），以及 retention 的具体天数；这些是实现参数，不是“是否加密”的开关。
+3. 缓存密钥部署方式（KMS/本地密钥文件）与 retention 的具体天数；加密算法/权限/轮换已按 #77 §4 定为 v1 要求，不是“是否加密”的开关。
