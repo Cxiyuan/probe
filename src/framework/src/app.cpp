@@ -195,6 +195,16 @@ bool App::initialize(std::string& error) {
                         (status.detail.empty() ? "" : " detail=" + status.detail));
     }
 
+    std::string effective_config;
+    if (!config_to_json(config_, effective_config, error)) {
+        error = "effective config serialization failed: " + error;
+        return false;
+    }
+    config_.api.effective_config_json = std::move(effective_config);
+    logger_.log(LogLevel::kInfo,
+                config_.api.token.empty() ? "api: bearer token authentication disabled"
+                                          : "api: bearer token authentication enabled");
+
     api_ = create_api_server(config_.api, logger_, *rule_service_, *dispatch_, *stats_, error);
     if (!api_) {
         return false;

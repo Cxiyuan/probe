@@ -2,6 +2,8 @@
 
 // HTTP/JSON API 模块契约（contract-v1.4.0）。
 // 端点与报文格式见 docs/interfaces/03-http-api.md。
+// P1 加法：GET /api/v1/config/effective（脱敏）、POST /api/v1/engines/zeek/check、
+// 可选 Bearer 鉴权（ApiConfig::token）。
 
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +23,13 @@ struct ApiConfig {
     std::string host = "127.0.0.1";
     std::uint16_t port = 8787;
     std::size_t max_body_bytes = 1024 * 1024;
+    // 可选 Bearer token；为空表示不启用鉴权（向后兼容）。非空时所有
+    // /api/v1/* 请求都必须携带 Authorization: Bearer <token>。
+    // 配置项为 api.token，可用环境变量 PROBE_API_TOKEN 覆盖；序列化时脱敏。
+    std::string token;
+    // 运行期字段：由框架在配置加载与 MTU/netns 解析完成后写入，供
+    // GET /api/v1/config/effective 返回脱敏后的有效配置。配置文件不解析该字段。
+    std::string effective_config_json;
 };
 
 // 由框架实现、API 模块调用的规则管理门面。实现内部串行化写操作。

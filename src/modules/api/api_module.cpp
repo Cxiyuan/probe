@@ -79,6 +79,24 @@ Json rule_to_json(const Rule& rule) {
     return out;
 }
 
+Json engine_status_to_json(Engine engine, const EngineStatus& status) {
+    Json item;
+    item["engine"] = engine_name(engine);
+    item["veth"] = status.local_veth;
+    item["peer"] = status.peer_veth;
+    item["state"] = engine_state_name(status.state);
+    item["available"] = status.available();
+    item["detail"] = status.detail;
+    item["checked_at_ms"] = status.checked_at_ms;
+    item["created_by_program"] = status.created_by_program;
+    item["peer_up_seen"] = status.peer_up_seen;
+    item["peer_in_netns"] = status.peer_in_netns;
+    item["effective_mtu"] = status.effective_mtu;
+    item["mtu_errors"] = status.mtu_errors;
+    item["veth_status"] = veth_op_status_name(status.veth_status);
+    return item;
+}
+
 class ApiServer final : public IApiServer {
 public:
     ApiServer(ApiConfig config, ILogger& logger, IRuleAdmin& rule_admin, IDispatch& dispatch,
@@ -244,9 +262,54 @@ private:
                     std::string("method not allowed; allowed: ") + allow);
     }
 
+    // 定长比较：不按长度提前返回，避免用响应时间探测 token 长度/前缀。
+    static bool constant_time_equal(const std::string& left, const std::string& right) {
+        constexpr std::size_t kMaxTokenLength = 512;  // validate_config 的上限
+        unsigned char difference =
+            static_cast<unsigned char>(left.size() == right.size() ? 0 : 1);
+        for (std::size_t i = 0; i < kMaxTokenLength; ++i) {
+            const unsigned char left_byte =
+                i < left.size() ? static_cast<unsigned char>(left[i])
+                                : static_cast<unsigned char>(0);
+            const unsigned char right_byte =
+                i < right.size() ? static_cast<unsigned char>(right[i])
+                                 : static_cast<unsigned char>(0);
+            difference |= static_cast<unsigned char>(left_byte ^ right_byte);
+        }
+        return difference == 0;
+    }
+
+    bool authorized(const Request& request) const {
+        const std::string header = request.get_header_value("Authorization");
+        constexpr std::size_t kSchemeLength = 7;  // "Bearer "
+        if (header.size() <= kSchemeLength) {
+            return false;
+        }
+        constexpr const char* kScheme = "bearer ";  // 比较时 scheme 统一小写
+        for (std::size_t i = 0; i < kSchemeLength - 1; ++i) {
+            char actual = header[i];
+            if (actual >= 'A' && actual <= 'Z') {
+                actual = static_cast<char>(actual - 'A' + 'a');
+            }
+            if (actual != kScheme[i]) {
+                return false;
+            }
+        }
+        if (header[kSchemeLength - 1] != ' ') {
+            return false;
+        }
+        return constant_time_equal(header.substr(kSchemeLength), config_.token);
+    }
+
     void route(const char* method, const Request& request, Response& response) {
         const std::string& path = request.path;
         const std::string http_method(method);
+
+        if (!config_.token.empty() && !authorized(request)) {
+            response.set_header("WWW-Authenticate", "Bearer");
+            write_error(response, 401, "unauthorized", "missing or invalid bearer token");
+            return;
+        }
 
         if (path == "/api/v1/health") {
             if (http_method != "GET") {
@@ -254,6 +317,22 @@ private:
                 return;
             }
             handle_health(response);
+            return;
+        }
+        if (path == "/api/v1/config/effective") {
+            if (http_method != "GET") {
+                method_not_allowed(response, "GET");
+                return;
+            }
+            handle_effective_config(response);
+            return;
+        }
+        if (path == "/api/v1/engines/zeek/check") {
+            if (http_method != "POST") {
+                method_not_allowed(response, "POST");
+                return;
+            }
+            handle_engine_check(response);
             return;
         }
         if (path == "/api/v1/filters") {
@@ -649,27 +728,47 @@ private:
         write_json(response, 200, body);
     }
 
+    void handle_effective_config(Response& response) {
+        if (config_.effective_config_json.empty()) {
+            write_error(response, 503, "not_ready", "effective config is not available");
+            return;
+        }
+        Json document;
+        try {
+            document = Json::parse(config_.effective_config_json);
+        } catch (const std::exception&) {
+            write_error(response, 500, "internal_error", "effective config is not valid JSON");
+            return;
+        }
+        Json body;
+        body["config"] = std::move(document);
+        body["redacted"] = true;
+        body["auth_enabled"] = !config_.token.empty();
+        write_json(response, 200, body);
+    }
+
+    void handle_engine_check(Response& response) {
+        try {
+            dispatch_.check_once();
+        } catch (const std::exception& ex) {
+            write_error(response, 500, "internal_error",
+                        std::string("engine check failed: ") + ex.what());
+            return;
+        }
+        const EngineStatus status = dispatch_.status(Engine::kZeek);
+        Json body;
+        body["checked_at_ms"] = status.checked_at_ms;
+        body["engines"] = Json::array({engine_status_to_json(Engine::kZeek, status)});
+        write_json(response, 200, body);
+    }
+
     void handle_engines(Response& response) {
         Json engines = Json::array();
         std::int64_t earliest = 0;
         const Engine order[] = {Engine::kZeek};
         for (const Engine engine : order) {
             const EngineStatus status = dispatch_.status(engine);
-            Json item;
-            item["engine"] = engine_name(engine);
-            item["veth"] = status.local_veth;
-            item["peer"] = status.peer_veth;
-            item["state"] = engine_state_name(status.state);
-            item["available"] = status.available();
-            item["detail"] = status.detail;
-            item["checked_at_ms"] = status.checked_at_ms;
-            item["created_by_program"] = status.created_by_program;
-            item["peer_up_seen"] = status.peer_up_seen;
-            item["peer_in_netns"] = status.peer_in_netns;
-            item["effective_mtu"] = status.effective_mtu;
-            item["mtu_errors"] = status.mtu_errors;
-            item["veth_status"] = veth_op_status_name(status.veth_status);
-            engines.push_back(item);
+            engines.push_back(engine_status_to_json(engine, status));
             if (status.checked_at_ms != 0 &&
                 (earliest == 0 || status.checked_at_ms < earliest)) {
                 earliest = status.checked_at_ms;

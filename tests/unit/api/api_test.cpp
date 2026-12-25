@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -166,6 +167,8 @@ public:
 class FakeDispatch final : public probe::IDispatch {
 public:
     std::array<probe::EngineStatus, probe::kEngineCount> statuses{};
+    int check_calls = 0;
+    bool fail_check_once = false;
 
     probe::OpResult start() override { return probe::OpResult::success(); }
     void stop() override {}
@@ -174,7 +177,12 @@ public:
         const std::size_t index = probe::engine_index(engine);
         return index < probe::kEngineCount ? statuses[index] : probe::EngineStatus{};
     }
-    void check_once() override {}
+    void check_once() override {
+        ++check_calls;
+        if (fail_check_once) {
+            throw std::runtime_error("check_once failed");
+        }
+    }
     bool any_available() const noexcept override { return true; }
 };
 
@@ -204,10 +212,13 @@ struct Fixture {
     std::unique_ptr<probe::IApiServer> api;
     int port = 0;
 
-    bool start_api(std::size_t max_body_bytes = 4096) {
+    bool start_api(std::size_t max_body_bytes = 4096, std::string token = {},
+                   std::string effective_config = {}) {
         std::string error;
         probe::ApiConfig config;
         config.max_body_bytes = max_body_bytes;
+        config.token = std::move(token);
+        config.effective_config_json = std::move(effective_config);
         for (int candidate = 18200; candidate < 18400; ++candidate) {
             config.port = static_cast<std::uint16_t>(candidate);
             std::unique_ptr<probe::IApiServer> server =
@@ -231,15 +242,20 @@ struct Response {
     int status = 0;
     std::string body;
     std::string allow_header;
+    std::string www_authenticate;
 };
 
 Response request(Fixture& fixture, const char* method, const std::string& path,
                  const std::string& body = std::string(),
-                 const char* content_type = "application/json") {
+                 const char* content_type = "application/json",
+                 const char* authorization = nullptr) {
     httplib::Client client("127.0.0.1", fixture.port);
     client.set_read_timeout(5, 0);
     client.set_write_timeout(5, 0);
     httplib::Headers headers;
+    if (authorization != nullptr) {
+        headers.emplace("Authorization", authorization);
+    }
     httplib::Result result;
     const std::string http_method(method);
     if (http_method == "GET") {
@@ -260,6 +276,7 @@ Response request(Fixture& fixture, const char* method, const std::string& path,
     out.status = result->status;
     out.body = result->body;
     out.allow_header = result->get_header_value("Allow");
+    out.www_authenticate = result->get_header_value("WWW-Authenticate");
     return out;
 }
 
@@ -499,6 +516,124 @@ void test_engines_and_stats(Fixture& fixture) {
     CHECK_EQ(stats_body["flow"]["active_flows"].get<int>(), 2);
 }
 
+void test_config_effective() {
+    Fixture fixture;
+    const std::string effective =
+        R"({"capture":{"interface":"any"},"api":{"host":"127.0.0.1","port":8787,"max_body_bytes":1048576}})";
+    if (!fixture.start_api(4096, "", effective)) {
+        return;
+    }
+    const Response response = request(fixture, "GET", "/api/v1/config/effective");
+    CHECK_EQ(response.status, 200);
+    const Json body = parse_body(response);
+    CHECK_TRUE(body["redacted"].get<bool>());
+    CHECK_FALSE(body["auth_enabled"].get<bool>());
+    CHECK_EQ(body["config"]["api"]["port"].get<int>(), 8787);
+    CHECK_EQ(body["config"]["capture"]["interface"].get<std::string>(), std::string("any"));
+
+    const Response wrong_method = request(fixture, "POST", "/api/v1/config/effective");
+    CHECK_EQ(wrong_method.status, 405);
+    CHECK_TRUE(wrong_method.allow_header.find("GET") != std::string::npos);
+}
+
+void test_engine_check(Fixture& fixture) {
+    probe::EngineStatus status;
+    status.engine = probe::Engine::kZeek;
+    status.state = probe::EngineState::kPeerWaitUp;
+    status.local_veth = "zeek-out";
+    status.peer_veth = "zeek-in";
+    status.checked_at_ms = 1234;
+    fixture.dispatch.statuses[0] = status;
+
+    const Response response = request(fixture, "POST", "/api/v1/engines/zeek/check");
+    CHECK_EQ(response.status, 200);
+    CHECK_EQ(fixture.dispatch.check_calls, 1);
+    const Json body = parse_body(response);
+    CHECK_EQ(body["checked_at_ms"].get<std::int64_t>(), static_cast<std::int64_t>(1234));
+    CHECK_EQ(body["engines"].size(), static_cast<std::size_t>(1));
+    CHECK_EQ(body["engines"][0]["engine"].get<std::string>(), std::string("zeek"));
+    CHECK_EQ(body["engines"][0]["state"].get<std::string>(), std::string("peer_wait_up"));
+
+    const Response wrong_method = request(fixture, "GET", "/api/v1/engines/zeek/check");
+    CHECK_EQ(wrong_method.status, 405);
+    CHECK_TRUE(wrong_method.allow_header.find("POST") != std::string::npos);
+
+    // check_once 抛异常必须映射为 500 internal_error。
+    fixture.dispatch.fail_check_once = true;
+    const Response failed = request(fixture, "POST", "/api/v1/engines/zeek/check");
+    CHECK_EQ(failed.status, 500);
+    const Json failed_body = parse_body(failed);
+    CHECK_EQ(failed_body["error"]["code"].get<std::string>(),
+             std::string("internal_error"));
+    fixture.dispatch.fail_check_once = false;
+}
+
+void test_bearer_auth() {
+    // 低熵占位值：避免 secret-scan（gitleaks generic-api-key）误报测试 token。
+    const std::string token = "testtesttesttest";
+    const std::string effective = R"({"api":{"token":"<redacted>"},"capture":{"interface":"any"}})";
+    Fixture fixture;
+    if (!fixture.start_api(4096, token, effective)) {
+        return;
+    }
+
+    const Response missing = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(missing.status, 401);
+    CHECK_EQ(parse_body(missing)["error"]["code"].get<std::string>(),
+             std::string("unauthorized"));
+    CHECK_TRUE(missing.www_authenticate.find("Bearer") != std::string::npos);
+
+    const Response wrong = request(fixture, "GET", "/api/v1/health", "", "application/json",
+                                   "Bearer wrong-token-1234");
+    CHECK_EQ(wrong.status, 401);
+
+    const Response wrong_scheme = request(fixture, "GET", "/api/v1/health", "",
+                                          "application/json", "Basic testtesttesttest");
+    CHECK_EQ(wrong_scheme.status, 401);
+
+    const Response duplicate_space =
+        request(fixture, "GET", "/api/v1/health", "", "application/json",
+                "Bearer  testtesttesttest");
+    CHECK_EQ(duplicate_space.status, 401);
+
+    const Response accepted = request(fixture, "GET", "/api/v1/health", "",
+                                      "application/json", "Bearer testtesttesttest");
+    CHECK_EQ(accepted.status, 200);
+
+    // scheme 大小写不敏感。
+    const Response lowercase = request(fixture, "GET", "/api/v1/health", "",
+                                       "application/json", "bearer testtesttesttest");
+    CHECK_EQ(lowercase.status, 200);
+
+    // 写请求同样受保护。
+    const std::string rule =
+        R"({"src_ip":"any","dst_ip":"any","dst_port":443,"proto":"tcp"})";
+    const Response add_without = request(fixture, "POST", "/api/v1/filters", rule);
+    CHECK_EQ(add_without.status, 401);
+    const Response add_with = request(fixture, "POST", "/api/v1/filters", rule,
+                                      "application/json", "Bearer testtesttesttest");
+    CHECK_EQ(add_with.status, 201);
+
+    // 引擎检查端点也受保护。
+    const Response check_without = request(fixture, "POST", "/api/v1/engines/zeek/check");
+    CHECK_EQ(check_without.status, 401);
+    const Response check_with =
+        request(fixture, "POST", "/api/v1/engines/zeek/check", "", "application/json",
+                "Bearer testtesttesttest");
+    CHECK_EQ(check_with.status, 200);
+
+    // 有效配置端点也要求鉴权，并报告 auth_enabled。
+    const Response config_without = request(fixture, "GET", "/api/v1/config/effective");
+    CHECK_EQ(config_without.status, 401);
+    const Response config_with =
+        request(fixture, "GET", "/api/v1/config/effective", "", "application/json",
+                "Bearer testtesttesttest");
+    CHECK_EQ(config_with.status, 200);
+    const Json config_body = parse_body(config_with);
+    CHECK_TRUE(config_body["auth_enabled"].get<bool>());
+    CHECK_EQ(config_body["config"]["api"]["token"].get<std::string>(), std::string("<redacted>"));
+}
+
 void test_lifecycle() {
     Fixture fixture;
     NullLogger logger;
@@ -553,8 +688,11 @@ int main() {
         Fixture fixture;
         if (fixture.start_api()) {
             test_engines_and_stats(fixture);
+            test_engine_check(fixture);
         }
     }
+    test_config_effective();
+    test_bearer_auth();
     test_lifecycle();
 
     if (g_failures != 0) {

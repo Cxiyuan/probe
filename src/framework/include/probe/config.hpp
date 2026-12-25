@@ -44,6 +44,8 @@ struct CliOptions {
     bool help = false;
     bool version = false;
     bool print_config = false;
+    // --check-config <path>：只解析/校验该文件，不建目录、不建库、不要求 root。
+    std::string check_config_path;
     std::string iface;
     std::string db_path;
     std::string api_host;
@@ -62,12 +64,19 @@ inline bool uses_default_config_file(const CliOptions& options) noexcept {
 bool parse_cli(int argc, char** argv, CliOptions& options, std::string& error);
 
 // 组装并校验最终配置（默认值 -> 文件 -> CLI）。失败返回 false。
+// PROBE_API_TOKEN 非空时覆盖 api.token。
 bool load_config(const CliOptions& options, AppConfig& config, std::string& error);
+
+// 只读校验一个配置文件：解析 + schema/取值校验，并应用非空 PROBE_API_TOKEN 覆盖
+// （与 load_config 一致）；不创建目录、不生成默认文件、不打开数据库、不检查 root。
+// 失败返回 false 并写入 error。
+bool check_config_file(const std::string& path, std::string& error);
 
 // 用法文本，以换行结尾。
 std::string usage_text();
 
-// 将最终配置序列化为 JSON（用于 --print-config）。失败返回 false。
+// 将最终配置序列化为 JSON（用于 --print-config 与 config/effective）。
+// api.token 非空时输出 "<redacted>"；未设置时不输出该字段（默认 JSON 不变）。
 bool config_to_json(const AppConfig& config, std::string& out, std::string& error);
 
 }  // namespace probe

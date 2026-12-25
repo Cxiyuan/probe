@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -385,9 +386,18 @@ void test_cli() {
     CHECK(run_parse({"probe", "--help"}, help_options, error));
     CHECK(help_options.help);
 
+    probe::CliOptions check_options;
+    CHECK(run_parse({"probe", "--check-config", "/tmp/probe-check.json"}, check_options, error));
+    CHECK(check_options.check_config_path == "/tmp/probe-check.json");
+
     probe::CliOptions bad_options;
     error.clear();
     CHECK(!run_parse({"probe", "--bogus"}, bad_options, error));
+    CHECK(!error.empty());
+
+    probe::CliOptions bad_check;
+    error.clear();
+    CHECK(!run_parse({"probe", "--check-config"}, bad_check, error));
     CHECK(!error.empty());
 
     probe::CliOptions bad_api;
@@ -527,6 +537,8 @@ void test_default_paths_and_root() {
     CHECK(parsed.at("flow").at("max_flows") == 65536);
     CHECK(parsed.at("flow").at("capacity_policy") == "fail_closed");
     CHECK(parsed.at("flow").at("internal_error_policy") == "fail_open");
+    // 默认 JSON 不能多出 token 字段：runtime-verification 做全量默认配置相等断言。
+    CHECK(!parsed.at("api").contains("token"));
 }
 
 void test_usage_text() {
@@ -534,6 +546,8 @@ void test_usage_text() {
     CHECK(usage.rfind("Usage: probe [options]\n", 0) == 0);
     CHECK(usage.find("default: /xbits/etc/probe.json") != std::string::npos);
     CHECK(usage.find("default: /xbits/data/filters.db") != std::string::npos);
+    CHECK(usage.find("--check-config") != std::string::npos);
+    CHECK(usage.find("PROBE_API_TOKEN") != std::string::npos);
     CHECK(usage.find("--version") != std::string::npos);
 }
 
@@ -541,16 +555,170 @@ void test_config_json_output() {
     probe::AppConfig config;
     config.capture.interface_name = "eth0";
     config.api.port = 8790;
+    // 低熵占位值：满足 16..512 校验，同时避免 secret-scan 把测试值误判为真实密钥。
+    config.api.token = "testtesttesttest";
     std::string output;
     std::string error;
     CHECK(probe::config_to_json(config, output, error));
     const auto parsed = nlohmann::json::parse(output);
     CHECK(parsed.at("capture").at("interface") == "eth0");
     CHECK(parsed.at("api").at("port") == 8790);
+    CHECK(parsed.at("api").at("token") == "<redacted>");
+    CHECK(output.find("testtesttesttest") == std::string::npos);
     CHECK(parsed.at("dispatch").at("engines").at("zeek").at("veth") == "zeek-out");
     CHECK(parsed.at("dispatch").at("veth_mtu") == 0);
     CHECK(parsed.at("dispatch").at("create_veth") == true);
     CHECK(parsed.at("platform").at("sysfs_root") == "/sys");
+}
+
+// 测试结束时恢复调用者的 PROBE_API_TOKEN，避免污染同进程后续用例/外部环境。
+class ScopedEnv {
+public:
+    explicit ScopedEnv(const char* name) : name_(name) {
+        const char* value = std::getenv(name);
+        if (value != nullptr) {
+            had_value_ = true;
+            value_ = value;
+        }
+    }
+    ~ScopedEnv() {
+        if (had_value_) {
+            setenv(name_.c_str(), value_.c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    std::string name_;
+    std::string value_;
+    bool had_value_ = false;
+};
+
+void test_check_config_file() {
+    ScopedEnv env_guard("PROBE_API_TOKEN");
+    unsetenv("PROBE_API_TOKEN");
+    std::error_code ec;
+    const auto should_not_exist =
+        std::filesystem::current_path() / "probe-check-config-should-not-exist";
+    std::filesystem::remove_all(should_not_exist, ec);
+
+    // 合法文件：只校验，不创建 store.path 的父目录。
+    const auto valid = write_temp_config(
+        "probe-check-config-valid.json",
+        R"json({"capture":{"interface":"any"},"store":{"path":"probe-check-config-should-not-exist/filters.db"},"api":{"token":"testtesttesttest"}})json");
+    std::string error;
+    CHECK(probe::check_config_file(valid.string(), error));
+    CHECK(error.empty());
+    CHECK(!std::filesystem::exists(should_not_exist));
+    std::filesystem::remove(valid);
+
+    // 非法 token 长度。
+    const auto short_token = write_temp_config(
+        "probe-check-config-short-token.json", R"json({"api":{"token":"short"}})json");
+    error.clear();
+    CHECK(!probe::check_config_file(short_token.string(), error));
+    CHECK(error.find("api.token") != std::string::npos);
+    std::filesystem::remove(short_token);
+
+    // 未知键必须被拒绝。
+    const auto unknown_key = write_temp_config(
+        "probe-check-config-unknown.json", R"json({"capture":{"bogus":1}})json");
+    error.clear();
+    CHECK(!probe::check_config_file(unknown_key.string(), error));
+    CHECK(!error.empty());
+    std::filesystem::remove(unknown_key);
+
+    // 非法 JSON。
+    const auto malformed = write_temp_config(
+        "probe-check-config-malformed.json", R"json({"capture":)json");
+    error.clear();
+    CHECK(!probe::check_config_file(malformed.string(), error));
+    CHECK(error.find("config parse error") != std::string::npos);
+    std::filesystem::remove(malformed);
+
+    // 非空 env 覆盖文件 token：短 env 即使文件合法也必须失败。
+    const auto env_file = write_temp_config(
+        "probe-check-config-env.json",
+        R"json({"capture":{"interface":"any"},"api":{"token":"testtesttesttest"}})json");
+    setenv("PROBE_API_TOKEN", "short", 1);
+    error.clear();
+    CHECK(!probe::check_config_file(env_file.string(), error));
+    CHECK(error.find("api.token") != std::string::npos);
+
+    // 非空 env 可覆盖文件中的非法 token（与 load_config 一致）。
+    const auto file_short = write_temp_config(
+        "probe-check-config-env-override.json", R"json({"api":{"token":"short"}})json");
+    setenv("PROBE_API_TOKEN", "envtestenvtesten", 1);
+    error.clear();
+    CHECK(probe::check_config_file(file_short.string(), error));
+    CHECK(error.empty());
+    unsetenv("PROBE_API_TOKEN");
+    std::filesystem::remove(env_file);
+    std::filesystem::remove(file_short);
+
+    // 文件不存在。
+    error.clear();
+    CHECK(!probe::check_config_file("/nonexistent/probe-config.json", error));
+    CHECK(!error.empty());
+
+    CHECK(!std::filesystem::exists(should_not_exist));
+}
+
+void test_api_token_env_override() {
+    ScopedEnv env_guard("PROBE_API_TOKEN");
+    unsetenv("PROBE_API_TOKEN");
+    const auto data_dir = std::filesystem::current_path() / "probe-framework-token-data";
+    std::error_code ec;
+    std::filesystem::remove_all(data_dir, ec);
+    const auto path = write_temp_config(
+        "probe-token-env.json",
+        R"json({"capture":{"interface":"any"},"api":{"token":"testtesttesttest"}})json");
+
+    probe::CliOptions options;
+    options.config_path = path.string();
+    options.db_path = (data_dir / "filters.db").string();
+    probe::AppConfig config;
+    std::string error;
+    setenv("PROBE_API_TOKEN", "envtestenvtesten", 1);
+    CHECK(probe::load_config(options, config, error));
+    CHECK(config.api.token == "envtestenvtesten");
+    unsetenv("PROBE_API_TOKEN");
+
+    // 空环境变量不覆盖配置文件中的 token。
+    setenv("PROBE_API_TOKEN", "", 1);
+    error.clear();
+    CHECK(probe::load_config(options, config, error));
+    CHECK(config.api.token == "testtesttesttest");
+    unsetenv("PROBE_API_TOKEN");
+
+    // 非法 env 必须被拒绝：长度、空白、非 ASCII、超长。
+    setenv("PROBE_API_TOKEN", "short", 1);
+    error.clear();
+    CHECK(!probe::load_config(options, config, error));
+    CHECK(error.find("api.token") != std::string::npos);
+
+    setenv("PROBE_API_TOKEN", "envtest envtesten", 1);
+    error.clear();
+    CHECK(!probe::load_config(options, config, error));
+    CHECK(error.find("api.token") != std::string::npos);
+
+    setenv("PROBE_API_TOKEN", "envtest\xC3\xA9testenv", 1);
+    error.clear();
+    CHECK(!probe::load_config(options, config, error));
+    CHECK(error.find("api.token") != std::string::npos);
+
+    const std::string long_token(513, 'a');
+    setenv("PROBE_API_TOKEN", long_token.c_str(), 1);
+    error.clear();
+    CHECK(!probe::load_config(options, config, error));
+    CHECK(error.find("api.token") != std::string::npos);
+    unsetenv("PROBE_API_TOKEN");
+
+    std::filesystem::remove(path);
+    std::filesystem::remove_all(data_dir, ec);
 }
 
 void test_engine_netns_config() {
@@ -935,6 +1103,8 @@ int main() {
     test_default_paths_and_root();
     test_usage_text();
     test_config_json_output();
+    test_check_config_file();
+    test_api_token_env_override();
     test_engine_netns_config();
     test_network_system_sysfs();
     test_veth_mtu_resolution();

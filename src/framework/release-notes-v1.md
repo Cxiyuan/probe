@@ -18,6 +18,16 @@
     `veth_status=netns_unavailable`，进程不退出。
 - HTTP/JSON API（仅 `127.0.0.1`）：规则增删改查、veth 七态状态（含 `peer_in_netns`）、
   实时流量统计；`/api/v1/engines` 与 stats 的 engines 数组只有 zeek 一项。
+- P1 增补（管理后台依赖，均为加法，`contract-v1.4.0` 不变）：
+  - `GET /api/v1/config/effective`：返回启动时合并后的有效配置；启用鉴权时
+    `api.token` 脱敏为 `<redacted>`，响应含 `redacted=true` 与 `auth_enabled`。
+  - `probe --check-config <path>`：只解析/校验配置（含非空 `PROBE_API_TOKEN` 覆盖），
+    不建目录、不建库、不要求 root；合法 exit 0，非法 exit 2。
+  - `POST /api/v1/engines/zeek/check`：立即执行一次 `check_once()` 并返回最新引擎状态。
+  - 本地 API 可选 Bearer 鉴权：配置 `api.token` 或环境变量 `PROBE_API_TOKEN`（非空覆盖）。
+    设置后所有 `/api/v1/*` 请求必须带 `Authorization: Bearer <token>`；默认空值保持无鉴权，
+    向后兼容。token 要求 16..512 个可打印非空白 ASCII 字符；建议用环境变量注入，
+    避免把 token 写进默认权限为 0644 的配置文件。
 - CI：编译、cppcheck、ctest、gitleaks、actionlint/yamllint、独立非阻塞 veth 探测；
   runtime-verification 覆盖真实 veth 建链、EMSGSIZE、MTU 恢复、netns 直挂与容器重启自愈。
 
@@ -25,7 +35,7 @@
 
 - **真实 zeek 消费未验证**：CI 的 netns 用例只验证对端建入容器 netns、MTU/up 与
   `rx_packets` 收到转发帧，不证明真实 zeek 进程正确解析流量。
-- 高 PPS 性能、IPv6 规则、HTTPS/鉴权均未验证或不在 v1 范围。
+- 高 PPS 性能、IPv6 规则未验证；HTTPS 不在 v1 范围。
 - 验收标准第 4、5 条仅由 dispatch 单元测试覆盖，不声称真实链路已验证。
 
 ## 部署前提
@@ -38,7 +48,9 @@
   文件（例如由 `docker inspect -f '{{.State.Pid}}'` 写入）。
 - 默认宿主 netns 模式下，**引擎侧必须执行 `ip link set <peer> up` 并将 MTU 设为不小于
   本端**；否则该路长期 `kPeerWaitUp` 并按 FR-4 丢弃流量。netns 直挂模式由程序接管。
-- API 只监听 `127.0.0.1`，无鉴权；SQLite 默认 `/xbits/data/filters.db`。
+- API 只监听 `127.0.0.1`。默认无鉴权（兼容旧部署）；设置 `api.token` 或
+  `PROBE_API_TOKEN` 后启用 Bearer 鉴权，管理后台需在请求头注入同一 token。
+- SQLite 默认 `/xbits/data/filters.db`。
 
 ## 校验
 

@@ -178,8 +178,47 @@ jobs:
           grep -Fq 'Usage: probe [options]' <<<"${help}"
           grep -Fq 'default: /xbits/etc/probe.json' <<<"${help}"
           grep -Fq 'default: /xbits/data/filters.db' <<<"${help}"
+          grep -Fq -- '--check-config' <<<"${help}"
           version="$(./build/probe --version)"
           grep -Fq 'contract-v1.4.0' <<<"${version}"
+      - name: Verify --check-config has no side effects and no root requirement
+        run: |
+          set -euo pipefail
+          cfg="${RUNNER_TEMP}/probe-check-config.json"
+          printf '{"capture":{"interface":"any"},"store":{"path":"%s/probe-should-not-exist/filters.db"}}\n' \
+            "${RUNNER_TEMP}" > "${cfg}"
+          ./build/probe --check-config "${cfg}"
+          test ! -e "${RUNNER_TEMP}/probe-should-not-exist"
+
+          # 非法输入必须恰好以 2 退出（配置错误），而不是任意非零。
+          expect_exit_2() {
+            local status=0
+            "$@" >/dev/null 2>&1 || status=$?
+            if [ "${status}" -ne 2 ]; then
+              echo "expected exit 2, got ${status}: $*" >&2
+              exit 1
+            fi
+          }
+          expect_exit_2 ./build/probe --check-config \
+            "${RUNNER_TEMP}/probe-missing-config.json"
+
+          printf '{"capture":\n' > "${RUNNER_TEMP}/probe-malformed-config.json"
+          expect_exit_2 ./build/probe --check-config \
+            "${RUNNER_TEMP}/probe-malformed-config.json"
+
+          printf '{"api":{"token":"short"}}\n' \
+            > "${RUNNER_TEMP}/probe-short-token-config.json"
+          expect_exit_2 ./build/probe --check-config \
+            "${RUNNER_TEMP}/probe-short-token-config.json"
+
+          # --check-config 与启动一致：非空 PROBE_API_TOKEN 覆盖文件 token。
+          status=0
+          PROBE_API_TOKEN=short ./build/probe --check-config "${cfg}" \
+            >/dev/null 2>&1 || status=$?
+          if [ "${status}" -ne 2 ]; then
+            echo "expected exit 2 for invalid PROBE_API_TOKEN, got ${status}" >&2
+            exit 1
+          fi
       - name: Static analysis
         run: |
           set -euo pipefail
