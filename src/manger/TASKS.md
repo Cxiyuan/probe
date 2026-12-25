@@ -133,7 +133,14 @@
 - [x] T-62 规则页：列表、创建/编辑、批量删除、导入导出。
 - [x] T-63 日志页：level/since/q/limit 查询与降级。
 - [x] T-64 设置页：只读参数、capabilities、改口令。
-- [ ] T-66 BFF 静态托管 `ui/dist`（`MANGER_UI_DIR` + SPA fallback）。
+- [x] T-66 BFF 静态托管 `ui/dist`（`MANGER_UI_DIR` + SPA fallback）：`manger/static_ui.py`
+      在现有路由之后挂载 GET/HEAD 的 SPA；自定义路径转换器把 `/api/**` 从静态路由正则里排除，
+      所以未知 API 路径仍是 JSON 404、405 与尾部斜杠 307 语义不变。路径按段拒绝 `..`/`%2e`/NUL，
+      `resolve()` 后必须仍在 `ui_dir` 后代（越界符号链接同样 404），目录不列清单；
+      `index.html` 为 `no-cache`、`assets/*` 长缓存，静态响应不带 Cookie；目录缺失或无
+      `index.html` 只告警降级，`--check` 回显 `ui_dir` 且不建目录。
+      187 个测试、总覆盖率 90.26%（门禁 65%），ruff/mypy/compileall/`--check` 冒烟全过
+      （run 51725046025，PR #81）。
 - [ ] T-67 OpenAPI 类型生成与漂移检查。
 - [ ] T-68 Playwright 五闭环 e2e 与截图产物。
 
