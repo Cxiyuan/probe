@@ -52,7 +52,9 @@ stats:
 
 # 唯一的业务输出：alert-only EVE → connector UDS。
 # community-id 固定 seed 0，与 Zeek 侧一致（ADR 4.4）；pcap-file: true 让每条
-# alert 带 pcap_filename，供去重键 (pcap_filename, flow_id, signature_id, ts) 使用。
+# alert 通常带 pcap_filename（可能为空，且检测滞后时不可靠——只是提示字段）。
+# 事件去重键是 OCSF 契约的 probe_id:event_id（只处理同一 envelope 的重复投递，
+# 不能去重重启重放）；(pcap_filename, flow_id, signature_id, ts) 不是当前契约键。
 # 注意：offline/pcap 模式下 unix_stream 是阻塞写；connector 必须持续排空，
 # 行为实测见 src/suricata-eve/DESIGN.md。
 outputs:

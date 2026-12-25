@@ -221,8 +221,18 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
   链接成功置 `linked=true`，此后永不再链（包括被容器隔离后）。
 - 配置校验（框架与模块一致）：`handoff_enabled` 要求 `spool.enabled`；`handoff_dir`
   非空、无控制字符、不得等于 `spool.path`；`handoff_gid ∈ [0, 2147483647]`。
-- 已知限制：被容器移入 quarantine 的文件不再计入 `used_bytes`（spool 段文件未被
-  修改，但其硬链接字节仍占盘）；真实可用空间低水位仍会触发 `disk_low`。quarantine
-  上限由容器 `QUARANTINE_MAX`（默认 256 个文件）控制，建议生产调小并监控。
+- 已知限制（quarantine 与字节记账）：容器把坏段从 ready/ 顶层 **rename** 到
+  `ready/quarantine/<name>`——那是同一 inode 的另一个名字，spool 段本身仍在，因此
+  在段被淘汰前仍计入 `used_bytes`。淘汰时先删 ready 顶层链接（此时该名字已不存在，
+  `fs::remove` 返回 false 不报错），再删 spool 段并释放 `used_bytes`；但 quarantine
+  中的名字仍持有 inode，字节要到容器按 `QUARANTINE_MAX`（默认 256 个文件）清理或
+  人工清理后才真正释放。因此 **quarantine 中的字节在段淘汰后不再计入
+  `used_bytes`，却仍占文件系统空间**（低水位判断基于真实可用空间，`disk_low`
+  仍会触发）。上限由容器 `QUARANTINE_MAX` 控制，建议生产调小或监控 quarantine 目录。
+- 已知限制（淘汰可能持续推迟）：若 ready 链接删除持续失败（EACCES/EIO/只读等），
+  `evict_segments` 每轮直接返回并下个恢复周期重试，**淘汰（含 retention 与预算）
+  持续推迟**；`used_bytes` 保持真实计入（未释放），因此盘占用可能持续超过
+  retention/预算。该失败只体现在 `handoff_errors` 计数与 30 s 限频 WARN，没有独立
+  gauge/API 字段；FEAT-06b 按“只增字段”补 gauge 后再暴露。
 - 未验证：跨盘/网络文件系统（硬链接不支持，启动即失败是预期）；SELinux 标签；
   非 10001 gid 的容器组合。
