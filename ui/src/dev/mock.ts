@@ -2,6 +2,11 @@ import { http, HttpResponse } from "msw"
 import { setupWorker } from "msw/browser"
 
 import type {
+  ConfigDraft,
+  ConfigRevision,
+  ConfigRevisionsResponse,
+  ConfigValidationResult,
+  EffectiveConfigResponse,
   HistoryResponse,
   LogEntry,
   LogsResponse,
@@ -257,6 +262,116 @@ const LOG_ENTRIES: LogEntry[] = [
   message,
 }))
 
+// ---- 配置管理（草稿/校验/应用/回滚/重启）mock 状态 ----
+// 状态放模块变量：dev 预览与 e2e 的多次请求共享同一份“探针”。
+const CONFIG_TEMPLATE = {
+  schema: "probe.config/v1",
+  capture: {
+    interface: "eth1",
+    snaplen: 262144,
+    promisc: true,
+    bpf: "not port 22",
+  },
+  queue: { max_packets: 65536, all_down_drop: true },
+  engines: [{ name: "zeek", enabled: true, veth: "zeek-out", peer: "zeek-in" }],
+  filters: { path: "/xbits/etc/filters.db" },
+  api: {
+    bind: "127.0.0.1",
+    port: 8787,
+    auth: "bearer",
+    token: "<redacted>",
+  },
+}
+
+const CONFIG_TEMPLATE_TEXT = JSON.stringify(CONFIG_TEMPLATE, null, 2)
+const DRAFT_LIMIT_BYTES = 48 * 1024
+
+const configRevisions: ConfigRevision[] = [
+  {
+    revision:
+      "9f2c4e7a1b3d5c6e8f0a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d9e",
+    size: new TextEncoder().encode(CONFIG_TEMPLATE_TEXT).length,
+    created_at: "2026-12-20T08:00:00Z",
+  },
+]
+let configActive = configRevisions[0].revision
+let configDraft: ConfigDraft | null = null
+
+/** mock 只需要 64 位小写 hex 的 revision 形状，不追求真 sha256。 */
+function configRevisionOf(text: string): string {
+  const hex = "0123456789abcdef"
+  let state = 0x811c9dc5
+  let out = ""
+  for (let index = 0; index < 64; index += 1) {
+    const code = text.length > 0 ? text.charCodeAt(index % text.length) : 0
+    state ^= code + index * 31
+    state = Math.imul(state, 0x01000193) >>> 0
+    out += hex[state & 0xf]
+  }
+  return out
+}
+
+function configByteSize(text: string): number {
+  return new TextEncoder().encode(text).length
+}
+
+function normalizeConfigText(text: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed)
+    ) {
+      return null
+    }
+    return JSON.stringify(parsed, null, 2)
+  } catch {
+    return null
+  }
+}
+
+function configValidation(text: string): {
+  valid: boolean
+  exit_code: number
+  stderr_tail: string
+} {
+  const normalized = normalizeConfigText(text)
+  if (normalized === null) {
+    return {
+      valid: false,
+      exit_code: 2,
+      stderr_tail: "probe: config parse error: invalid JSON object",
+    }
+  }
+  const parsed = JSON.parse(normalized) as Record<string, unknown>
+  if (!("capture" in parsed)) {
+    return {
+      valid: false,
+      exit_code: 2,
+      stderr_tail:
+        "probe: config validation failed: missing required section 'capture'",
+    }
+  }
+  return { valid: true, exit_code: 0, stderr_tail: "" }
+}
+
+function helperOfflineMode(): boolean {
+  return pageMockMode() === "offline"
+}
+
+function helperUnavailableResponse() {
+  return HttpResponse.json(
+    {
+      error: {
+        code: "helper_unavailable",
+        message: "特权 helper 未连接（mock ?mock=offline）",
+      },
+    },
+    { status: 503 }
+  )
+}
+
 function settingsPayload(): SettingsResponse {
   return {
     generated_at_ms: Date.now(),
@@ -299,6 +414,7 @@ function settingsPayload(): SettingsResponse {
       limit_max: 500,
       query_max_len: 128,
     },
+    // W5 配置契约：edit/apply/restart 都可用；helper 不在线时端点返回 503，由 UI 提示。
     capabilities: [
       {
         id: "change_password",
@@ -308,21 +424,21 @@ function settingsPayload(): SettingsResponse {
       },
       {
         id: "edit_config",
-        available: false,
-        path: null,
-        requires: "probe --check-config + root helper (P1)",
+        available: true,
+        path: "/api/ui/v1/config/draft",
+        requires: null,
       },
       {
         id: "apply_config",
-        available: false,
-        path: null,
-        requires: "root helper /run/probe-helper.sock (P1)",
+        available: true,
+        path: "/api/ui/v1/config/apply",
+        requires: null,
       },
       {
         id: "restart_probe",
-        available: false,
-        path: null,
-        requires: "root helper /run/probe-helper.sock (P1)",
+        available: true,
+        path: "/api/ui/v1/system/restart",
+        requires: null,
       },
       {
         id: "engine_check",
@@ -567,6 +683,199 @@ export const worker = setupWorker(
     })
   }),
   http.get(`${API}/settings`, () => HttpResponse.json(settingsPayload())),
+  http.get(`${API}/config`, () =>
+    HttpResponse.json<EffectiveConfigResponse>({
+      config: CONFIG_TEMPLATE,
+      redacted: true,
+      auth_enabled: true,
+    })
+  ),
+  http.get(`${API}/config/draft`, () => {
+    if (!configDraft) {
+      return HttpResponse.json(
+        { error: { code: "draft_not_found", message: "还没有草稿" } },
+        { status: 404 }
+      )
+    }
+    return HttpResponse.json(configDraft)
+  }),
+  http.put(`${API}/config/draft`, async ({ request }) => {
+    const body = await parseBody<{ content?: string }>(request)
+    const content = body.content ?? ""
+    const size = configByteSize(content)
+    const normalized = normalizeConfigText(content)
+    if (size === 0 || size > DRAFT_LIMIT_BYTES || normalized === null) {
+      return HttpResponse.json(
+        {
+          error: {
+            code: "invalid_draft",
+            message: `草稿必须是 JSON 对象，且不超过 48 KiB（当前 ${size} 字节）`,
+          },
+        },
+        { status: 400 }
+      )
+    }
+    if (configDraft && configDraft.content === normalized) {
+      return HttpResponse.json(configDraft)
+    }
+    const revision = configRevisionOf(normalized)
+    const draft: ConfigDraft = {
+      revision,
+      sha256: revision,
+      size: configByteSize(normalized),
+      created_at: new Date().toISOString(),
+      content: normalized,
+    }
+    configDraft = draft
+    return HttpResponse.json(draft)
+  }),
+  http.post(`${API}/config/validate`, async ({ request }) => {
+    if (helperOfflineMode()) {
+      return helperUnavailableResponse()
+    }
+    const body = await parseBody<{ content?: string; revision?: string }>(
+      request
+    )
+    let content = body.content
+    if (content === undefined && body.revision) {
+      if (configDraft && configDraft.revision === body.revision) {
+        content = configDraft.content
+      } else {
+        content = CONFIG_TEMPLATE_TEXT
+      }
+    }
+    if (content === undefined) {
+      return HttpResponse.json(
+        { error: { code: "draft_not_found", message: "revision 不存在" } },
+        { status: 404 }
+      )
+    }
+    const outcome = configValidation(content)
+    if (!outcome.valid) {
+      return HttpResponse.json(
+        {
+          error: {
+            code: "config_invalid",
+            message: "配置校验未通过",
+            detail: {
+              stderr_tail: outcome.stderr_tail,
+              exit_code: outcome.exit_code,
+            },
+          },
+        },
+        { status: 422 }
+      )
+    }
+    const normalized = normalizeConfigText(content) ?? content
+    const revision =
+      configDraft && configDraft.content === normalized
+        ? configDraft.revision
+        : configRevisionOf(normalized)
+    return HttpResponse.json<ConfigValidationResult>({
+      revision,
+      valid: true,
+      exit_code: 0,
+      stderr_tail: "",
+    })
+  }),
+  http.post(`${API}/config/apply`, async ({ request }) => {
+    if (helperOfflineMode()) {
+      return helperUnavailableResponse()
+    }
+    const body = await parseBody<{
+      revision?: string
+      expected_revision?: string
+      restart?: boolean
+    }>(request)
+    if (!configDraft || body.revision !== configDraft.revision) {
+      return HttpResponse.json(
+        { error: { code: "draft_not_found", message: "草稿不存在或已变化" } },
+        { status: 404 }
+      )
+    }
+    const draft = configDraft
+    if (body.expected_revision && body.expected_revision !== configActive) {
+      return HttpResponse.json(
+        {
+          error: {
+            code: "revision_conflict",
+            message: "活动版本已变化",
+            detail: { active: configActive },
+          },
+        },
+        { status: 409 }
+      )
+    }
+    const previous = configActive
+    const existing = configRevisions.find(
+      (revision) => revision.revision === draft.revision
+    )
+    if (existing) {
+      configActive = existing.revision
+    } else {
+      configRevisions.unshift({
+        revision: draft.revision,
+        size: draft.size,
+        created_at: new Date().toISOString(),
+      })
+      configActive = draft.revision
+    }
+    return HttpResponse.json({
+      path: "/xbits/etc/probe.json",
+      revision: configActive,
+      previous_revision: previous,
+      backup: `/xbits/etc/probe.json.bak.${previous.slice(0, 12)}`,
+      restarted: body.restart === true,
+      draft_revision: draft.revision,
+    })
+  }),
+  http.get(`${API}/config/revisions`, () => {
+    if (helperOfflineMode()) {
+      return helperUnavailableResponse()
+    }
+    return HttpResponse.json<ConfigRevisionsResponse>({
+      revisions: configRevisions,
+      active: configActive,
+    })
+  }),
+  http.post(
+    `${API}/config/revisions/:revision/rollback`,
+    async ({ request, params }) => {
+      if (helperOfflineMode()) {
+        return helperUnavailableResponse()
+      }
+      const revision = String(params.revision)
+      const target = configRevisions.find((item) => item.revision === revision)
+      if (!target) {
+        return HttpResponse.json(
+          { error: { code: "not_found", message: "revision 不存在" } },
+          { status: 404 }
+        )
+      }
+      const body = await parseBody<{ restart?: boolean }>(request)
+      const previous = configActive
+      configActive = target.revision
+      return HttpResponse.json({
+        path: "/xbits/etc/probe.json",
+        revision: target.revision,
+        previous_revision: previous,
+        backup: `/xbits/etc/probe.json.bak.${previous.slice(0, 12)}`,
+        restarted: body.restart === true,
+        draft_revision: configDraft?.revision ?? null,
+        rolled_back_from: previous,
+      })
+    }
+  ),
+  http.post(`${API}/system/restart`, () => {
+    if (helperOfflineMode()) {
+      return helperUnavailableResponse()
+    }
+    return HttpResponse.json({
+      unit: "probe.service",
+      exit_code: 0,
+      stderr_tail: "",
+    })
+  }),
   http.post(`${API}/settings/password`, () => {
     setAuthenticated(true)
     return HttpResponse.json({

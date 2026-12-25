@@ -277,3 +277,52 @@ export interface PasswordChangeResponse {
 }
 
 export type RuleInput = Pick<Rule, "src_ip" | "dst_ip" | "dst_port" | "proto">
+
+// 配置管理（BFF /api/ui/v1/config*，写操作经 root helper）。
+export interface EffectiveConfigResponse {
+  config: unknown
+  redacted: boolean
+  auth_enabled: boolean
+}
+
+export interface ConfigDraft {
+  revision: string
+  sha256: string
+  size: number
+  created_at: string | number
+  content: string
+}
+
+export interface ConfigValidationResult {
+  revision: string
+  valid: boolean
+  exit_code: number
+  stderr_tail: string
+}
+
+export interface ConfigApplyResult {
+  path: string
+  revision: string
+  previous_revision: string | null
+  backup: string | null
+  restarted: boolean
+  draft_revision: string | null
+  rolled_back_from?: string
+}
+
+export interface ConfigRevision {
+  revision: string
+  size: number
+  created_at: string | number
+}
+
+export interface ConfigRevisionsResponse {
+  revisions: ConfigRevision[]
+  active: string | null
+}
+
+export interface SystemRestartResponse {
+  unit: string
+  exit_code: number
+  stderr_tail: string
+}

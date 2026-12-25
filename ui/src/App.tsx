@@ -11,6 +11,7 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty"
 import { LoginPage } from "@/features/auth/login-page"
+import { ConfigPage } from "@/features/config/config-page"
 import { LogsPage } from "@/features/logs/logs-page"
 import { OverviewPage } from "@/features/overview/overview-page"
 import { RulesPage } from "@/features/rules/rules-page"
@@ -45,6 +46,7 @@ export default function App() {
           }
         >
           <Route index element={<OverviewPage />} />
+          <Route path="config" element={<ConfigPage />} />
           <Route path="rules" element={<RulesPage />} />
           <Route path="logs" element={<LogsPage />} />
           <Route path="settings" element={<SettingsPage />} />

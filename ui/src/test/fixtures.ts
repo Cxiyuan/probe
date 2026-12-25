@@ -1,4 +1,10 @@
-import type { SessionResponse, SettingsResponse } from "@/api/types"
+import type {
+  ConfigDraft,
+  ConfigRevision,
+  EffectiveConfigResponse,
+  SessionResponse,
+  SettingsResponse,
+} from "@/api/types"
 
 export const anonymousSession: SessionResponse = {
   authenticated: false,
@@ -67,4 +73,58 @@ export const settingsFixture: SettingsResponse = {
       requires: "probe --check-config + root helper (P1)",
     },
   ],
+}
+
+// 配置页：能力全开（W5 契约里 edit/apply/restart 都 available=true）。
+export const configSettingsFixture: SettingsResponse = {
+  ...settingsFixture,
+  capabilities: [
+    {
+      id: "edit_config",
+      available: true,
+      path: "/api/ui/v1/config/draft",
+      requires: null,
+    },
+    {
+      id: "apply_config",
+      available: true,
+      path: "/api/ui/v1/config/apply",
+      requires: null,
+    },
+    {
+      id: "restart_probe",
+      available: true,
+      path: "/api/ui/v1/system/restart",
+      requires: null,
+    },
+  ],
+}
+
+const configDocument = {
+  schema: "probe.config/v1",
+  capture: { interface: "eth1", snaplen: 131072, promisc: true },
+  engines: [{ name: "zeek", enabled: true, veth: "zeek-out" }],
+}
+
+export const configTemplateFixture: EffectiveConfigResponse = {
+  config: {
+    ...configDocument,
+    capture: { ...configDocument.capture, snaplen: 262144 },
+  },
+  redacted: true,
+  auth_enabled: true,
+}
+
+export const configDraftFixture: ConfigDraft = {
+  revision: "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
+  sha256: "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
+  size: 168,
+  created_at: "2026-12-25T10:00:00Z",
+  content: JSON.stringify(configDocument, null, 2),
+}
+
+export const activeRevisionFixture: ConfigRevision = {
+  revision: "9f2c4e7a1b3d5c6e8f0a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d9e",
+  size: 512,
+  created_at: "2026-12-20T08:00:00Z",
 }
