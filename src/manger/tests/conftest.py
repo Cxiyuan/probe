@@ -84,6 +84,15 @@ STATS_PAYLOAD: dict[str, Any] = {
     ],
 }
 
+CONFIG_PAYLOAD: dict[str, Any] = {
+    "config": {
+        "capture": {"interface": "eth1"},
+        "api": {"token": "<redacted>"},
+    },
+    "redacted": True,
+    "auth_enabled": True,
+}
+
 RULE_FIELDS = ("src_ip", "dst_ip", "dst_port", "proto")
 
 
@@ -117,6 +126,10 @@ class FakeProbe:
             return httpx.Response(200, json=ENGINES_PAYLOAD)
         if path == "/api/v1/stats":
             return httpx.Response(200, json=STATS_PAYLOAD)
+        if path == "/api/v1/config/effective":
+            return httpx.Response(200, json=CONFIG_PAYLOAD)
+        if path == "/api/v1/engines/zeek/check" and request.method == "POST":
+            return httpx.Response(200, json=ENGINES_PAYLOAD)
         if path == "/api/v1/filters":
             return self._filters(request)
         if path == "/api/v1/filters/delete":

@@ -80,7 +80,7 @@
 
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
-| AC-36 | `GET /api/ui/v1/openapi.json` 200，且 P0 端点集合完整（21 个操作，固定列表比对） | `tests/test_contract.py::test_openapi_has_p0_endpoints` |
+| AC-36 | `GET /api/ui/v1/openapi.json` 200，且 P0 端点集合完整（23 个操作，固定列表比对） | `tests/test_contract.py::test_openapi_has_p0_endpoints` |
 | AC-37 | 未知路由 404 与请求体校验失败 422 均使用统一错误封套 `{"error":{"code",...}}` | `tests/test_app.py::test_error_envelope_*` |
 | AC-38 | 免鉴权端点仅 `GET /healthz` 与 `/auth/*`、`/openapi.json`；其余未登录一律 401 | `tests/test_app.py::test_endpoints_require_session` |
 | AC-39 | 生产代码（`src/manger/manger/*.py`）中不存在 `shell=True`、`os.setuid/setgid/seteuid/setegid`、`/etc/sudoers`；systemd 单元非 root 且以 `User=probe-ui` 运行 | CI step `Privilege guard` |
@@ -127,3 +127,13 @@
 | AC-64 | probe 客户端：未登记方法/路径（含 `..`/`//`/`?`）直接 `ValueError`；超时→504、连接失败→502、非 JSON→`raw`、超大 body 标 `truncated`；并发不超上限 | `tests/test_probe_client.py` |
 | AC-65 | `GET /logs` 的 `limit` 是过滤前抓取上限（文档口径），因此带 `q` 时返回条数可小于 `limit` | 约定项（接口文档 + FEATURES F-1B） |
 
+
+## J. P1 接入（probe PR #58）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-66 | `GET /config` 原样透传 probe `config/effective`（含 `config/redacted/auth_enabled`）；探针不可达 → `502 probe_unreachable` | `tests/test_p1_routes.py::test_effective_config_passthrough`、`test_p1_routes_probe_down` |
+| AC-67 | `POST /engines/zeek/check` 缺/错 CSRF → `403 csrf_invalid`；带 CSRF → 200 且 `engines[].state` 与 probe 一致 | `tests/test_p1_routes.py::test_engine_check_requires_csrf`、`test_engine_check_passthrough` |
+| AC-68 | 配置 `MANGER_PROBE_TOKEN` 后，所有 probe 调用都带 `Authorization: Bearer <token>`；未配置时不发送该头 | `tests/test_p1_routes.py::test_probe_token_is_injected_on_every_call`、`test_probe_without_token_sends_no_authorization`、`tests/test_probe_client.py::test_token_header_is_sent` |
+| AC-69 | token 不出现在 `/settings` 响应与 `--check` 输出；非法 token（长度/空白/非 ASCII）→ 启动失败 | `tests/test_p1_routes.py::test_settings_reports_bearer_without_leaking_token`、`tests/test_settings.py::test_check_mode_never_prints_probe_token`、`test_validate_probe_token` |
+| AC-70 | `capabilities` 中 `view_config`、`engine_check` 为 `available=true` 且给出 BFF 路径 | `tests/test_settings_api.py::test_settings_capability_matrix` |

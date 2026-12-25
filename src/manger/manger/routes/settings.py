@@ -43,6 +43,12 @@ CAPABILITIES: tuple[dict[str, Any], ...] = (
         "requires": None,
     },
     {
+        "id": "view_config",
+        "available": True,
+        "path": "/api/ui/v1/config",
+        "requires": None,
+    },
+    {
         "id": "edit_config",
         "available": False,
         "path": None,
@@ -62,9 +68,9 @@ CAPABILITIES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "engine_check",
-        "available": False,
-        "path": None,
-        "requires": "probe POST /api/v1/engines/zeek/check (P1)",
+        "available": True,
+        "path": "/api/ui/v1/engines/zeek/check",
+        "requires": None,
     },
     {
         "id": "pcap_diagnostics",
@@ -99,7 +105,7 @@ async def read_settings(request: Request) -> dict[str, Any]:
             "base_url": settings.probe_url,
             "unit": settings.probe_unit,
             "api_scope": "loopback-only",
-            "probe_auth": "none",
+            "probe_auth": "bearer" if settings.probe_token else "none",
         },
         "security": {
             "admin_username": settings.admin_username,

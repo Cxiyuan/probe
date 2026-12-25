@@ -146,6 +146,7 @@ def create_app(
         timeout_s=resolved.probe_timeout_s,
         max_concurrency=resolved.probe_max_concurrency,
         max_body=resolved.max_upstream_body,
+        token=resolved.probe_token,
     )
     if store is None:
         store = StateStore(resolved.db_path)

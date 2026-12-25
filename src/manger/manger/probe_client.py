@@ -24,6 +24,8 @@ _FIXED_ROUTES: dict[str, frozenset[str]] = {
     "/api/v1/health": frozenset({"GET"}),
     "/api/v1/engines": frozenset({"GET"}),
     "/api/v1/stats": frozenset({"GET"}),
+    "/api/v1/config/effective": frozenset({"GET"}),
+    "/api/v1/engines/zeek/check": frozenset({"POST"}),
     "/api/v1/filters": frozenset({"GET", "POST"}),
     "/api/v1/filters/delete": frozenset({"POST"}),
 }
@@ -88,11 +90,15 @@ class ProbeClient:
         max_connections: int = 8,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         max_body: int = DEFAULT_MAX_BODY,
+        token: str = "",
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout = httpx.Timeout(timeout_s, connect=min(timeout_s, 1.0))
         self._max_body = max(1024, max_body)
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             timeout=self._timeout,
@@ -101,7 +107,7 @@ class ProbeClient:
                 max_connections=max(1, max_connections),
                 max_keepalive_connections=4,
             ),
-            headers={"Accept": "application/json"},
+            headers=headers,
         )
 
     @property
@@ -169,3 +175,9 @@ class ProbeClient:
 
     async def stats(self) -> ProbeResult:
         return await self.call("GET", "/api/v1/stats")
+
+    async def config_effective(self) -> ProbeResult:
+        return await self.call("GET", "/api/v1/config/effective")
+
+    async def zeek_check(self) -> ProbeResult:
+        return await self.call("POST", "/api/v1/engines/zeek/check")

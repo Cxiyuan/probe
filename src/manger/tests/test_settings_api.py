@@ -12,7 +12,6 @@ BLOCKED_CAPABILITIES = (
     "edit_config",
     "apply_config",
     "restart_probe",
-    "engine_check",
     "pcap_diagnostics",
 )
 
@@ -46,6 +45,10 @@ def test_settings_capability_matrix(client: TestClient, csrf: str) -> None:
     by_id = {item["id"]: item for item in capabilities}
     assert by_id["change_password"]["available"] is True
     assert by_id["change_password"]["path"] == "/api/ui/v1/settings/password"
+    assert by_id["view_config"]["available"] is True
+    assert by_id["view_config"]["path"] == "/api/ui/v1/config"
+    assert by_id["engine_check"]["available"] is True
+    assert by_id["engine_check"]["path"] == "/api/ui/v1/engines/zeek/check"
     for blocked in BLOCKED_CAPABILITIES:
         assert by_id[blocked]["available"] is False
         assert by_id[blocked]["path"] is None

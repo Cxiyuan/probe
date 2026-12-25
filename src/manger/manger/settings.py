@@ -32,6 +32,16 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def valid_probe_token(token: str) -> bool:
+    """与 probe 侧一致：空 = 关闭鉴权；否则 16..512 个可打印非空白 ASCII。"""
+
+    if not token:
+        return True
+    if not 16 <= len(token) <= 512:
+        return False
+    return all(33 <= ord(char) <= 126 for char in token)
+
+
 def origin_allowed(origin: str, allowed: tuple[str, ...]) -> bool:
     """写请求的 Origin 必须落在回环白名单内（防跨站简单请求）。"""
 
@@ -112,6 +122,8 @@ class Settings:
     port: int = 8080
     probe_url: str = "http://127.0.0.1:8787"
     probe_unit: str = "probe.service"
+    # 与 probe 的 api.token / PROBE_API_TOKEN 相同；空表示 probe 未启用 Bearer 鉴权。
+    probe_token: str = ""
     db_path: str = "/var/lib/probe-ui/manger.db"
     session_ttl_s: int = 28800
     probe_timeout_s: float = 3.0
@@ -143,6 +155,7 @@ class Settings:
             port=_env_int(source, "MANGER_PORT", defaults.port),
             probe_url=_env_text(source, "MANGER_PROBE_URL", defaults.probe_url),
             probe_unit=_env_text(source, "MANGER_PROBE_UNIT", defaults.probe_unit),
+            probe_token=_env_text(source, "MANGER_PROBE_TOKEN", defaults.probe_token),
             db_path=_env_text(source, "MANGER_DB_PATH", defaults.db_path),
             session_ttl_s=_env_int(source, "MANGER_SESSION_TTL_S", defaults.session_ttl_s),
             probe_timeout_s=_env_float(
@@ -194,6 +207,10 @@ class Settings:
         if parsed.port is not None and not (1 <= parsed.port <= 65535):
             raise ConfigError("MANGER_PROBE_URL has an invalid port")
 
+        if not valid_probe_token(self.probe_token):
+            raise ConfigError(
+                "MANGER_PROBE_TOKEN must be 16..512 printable non-whitespace ASCII characters"
+            )
         if not self.db_path.strip():
             raise ConfigError("MANGER_DB_PATH must not be empty")
         if self.session_ttl_s < 60:

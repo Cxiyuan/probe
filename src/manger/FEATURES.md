@@ -73,6 +73,17 @@
 | F-25 | stats 历史落库与保留策略 | BFF | 已提前到 P0（F-1D），本行仅留记录 |
 | F-26 | probe 本地 API 鉴权（Bearer token） | probe 新增 | 现任何本机进程均可改规则 |
 
+### P1 已接入（依赖 probe PR #58）
+
+| 编号 | 功能点 | 归属 | 端点 | 状态 |
+| --- | --- | --- | --- | --- |
+| F-1H | 有效配置只读透传（脱敏由 probe 保证） | BFF 透传 | `GET /api/ui/v1/config` → `GET /api/v1/config/effective` | 已实现 |
+| F-1I | 引擎安全 `check` 透传（同步 check_once） | BFF 透传 | `POST /api/ui/v1/engines/zeek/check` | 已实现 |
+| F-1J | probe Bearer token 统一注入 | BFF | 所有 probe 调用（`MANGER_PROBE_TOKEN`） | 已实现 |
+
+> 2026-12-25：probe PR #58 交付 F-20/F-23/F-26；BFF 已接入上述三项。
+> `probe --check-config` 与配置应用/回滚/重启仍待 root helper（T-34/T-36/T-37/T-38）。
+
 ## P2（诊断与运维，前置依赖未完成前不做）
 
 | 编号 | 功能点 | 归属 | 依赖 |
@@ -122,5 +133,7 @@
 | `GET /api/ui/v1/rules/export` | `GET /api/v1/filters` | 全量包装 |
 | `POST /api/ui/v1/rules/import` | `POST /api/v1/filters` × N | 逐条，返回每条结果 |
 | `GET /api/ui/v1/overview` | health + engines + stats | 聚合 |
+| `GET /api/ui/v1/config` | `GET /api/v1/config/effective` | 只读透传（脱敏） |
+| `POST /api/ui/v1/engines/zeek/check` | `POST /api/v1/engines/zeek/check` | 同步 check_once |
 
 不允许任何形式的通用反向代理：路径与方法必须逐个登记。

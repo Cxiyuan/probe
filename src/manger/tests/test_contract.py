@@ -19,6 +19,8 @@ EXPECTED_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
         ("get", "/api/ui/v1/stats"),
         ("get", "/api/ui/v1/stats/history"),
         ("get", "/api/ui/v1/engines"),
+        ("get", "/api/ui/v1/config"),
+        ("post", "/api/ui/v1/engines/zeek/check"),
         ("get", "/api/ui/v1/rules"),
         ("post", "/api/ui/v1/rules"),
         ("get", "/api/ui/v1/rules/export"),

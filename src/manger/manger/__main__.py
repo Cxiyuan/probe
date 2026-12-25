@@ -65,6 +65,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "probe": {
                         "max_concurrency": settings.probe_max_concurrency,
                         "max_body": settings.max_upstream_body,
+                        "auth": "bearer" if settings.probe_token else "none",
                     },
                 },
                 ensure_ascii=False,

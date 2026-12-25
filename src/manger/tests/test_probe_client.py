@@ -32,6 +32,8 @@ def test_registered_path_whitelist() -> None:
     assert registered_path("PUT", "/api/v1/filters/42")
     assert registered_path("DELETE", "/api/v1/filters/42")
     assert registered_path("POST", "/api/v1/filters/delete")
+    assert registered_path("GET", "/api/v1/config/effective")
+    assert registered_path("POST", "/api/v1/engines/zeek/check")
 
 
 @pytest.mark.parametrize(
@@ -44,6 +46,8 @@ def test_registered_path_whitelist() -> None:
         ("GET", "/api/v1/health#frag"),
         ("GET", "/api/v1/filters/abc"),
         ("POST", "/api/v1/filters/1"),
+        ("POST", "/api/v1/config/effective"),
+        ("GET", "/api/v1/engines/zeek/check"),
         ("GET", "/other/v1/health"),
         ("GET", "api/v1/health"),
     ],
@@ -141,3 +145,28 @@ def test_concurrency_limit() -> None:
 
     asyncio.run(scenario())
     assert state["peak"] <= 2
+
+
+def test_token_header_is_sent() -> None:
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["authorization"] = request.headers.get("authorization", "")
+        return httpx.Response(200, json={"ok": True})
+
+    token = "y" * 16
+    client = _client(handler, token=token)
+    asyncio.run(client.call("GET", "/api/v1/health"))
+    assert seen["authorization"] == f"Bearer {token}"
+
+
+def test_no_token_sends_no_authorization() -> None:
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["authorization"] = request.headers.get("authorization", "")
+        return httpx.Response(200, json={"ok": True})
+
+    client = _client(handler)
+    asyncio.run(client.call("GET", "/api/v1/health"))
+    assert seen["authorization"] == ""
