@@ -125,6 +125,9 @@ class Settings:
     # 与 probe 的 api.token / PROBE_API_TOKEN 相同；空表示 probe 未启用 Bearer 鉴权。
     probe_token: str = ""
     db_path: str = "/var/lib/probe-ui/manger.db"
+    # root helper 的 Unix socket：配置校验/应用/回滚/重启都经它执行，BFF 不持 root。
+    helper_socket: str = "/run/probe-helper.sock"
+    helper_timeout_s: float = 10.0
     session_ttl_s: int = 28800
     probe_timeout_s: float = 3.0
     sample_interval_s: float = 5.0
@@ -160,6 +163,12 @@ class Settings:
             probe_unit=_env_text(source, "MANGER_PROBE_UNIT", defaults.probe_unit),
             probe_token=_env_text(source, "MANGER_PROBE_TOKEN", defaults.probe_token),
             db_path=_env_text(source, "MANGER_DB_PATH", defaults.db_path),
+            helper_socket=_env_text(
+                source, "MANGER_HELPER_SOCKET", defaults.helper_socket
+            ),
+            helper_timeout_s=_env_float(
+                source, "MANGER_HELPER_TIMEOUT_S", defaults.helper_timeout_s
+            ),
             session_ttl_s=_env_int(source, "MANGER_SESSION_TTL_S", defaults.session_ttl_s),
             probe_timeout_s=_env_float(
                 source, "MANGER_PROBE_TIMEOUT_S", defaults.probe_timeout_s
@@ -217,6 +226,16 @@ class Settings:
             )
         if not self.db_path.strip():
             raise ConfigError("MANGER_DB_PATH must not be empty")
+        # socket 路径不存在不阻止启动（helper 可能后装/后启），只校验形态；
+        # AF_UNIX 的 sun_path 只有 108 字节，这里按 helper 自己的 100 字节上限收紧。
+        if not self.helper_socket.startswith("/"):
+            raise ConfigError("MANGER_HELPER_SOCKET must be an absolute path")
+        if "\x00" in self.helper_socket:
+            raise ConfigError("MANGER_HELPER_SOCKET must not contain NUL bytes")
+        if len(self.helper_socket.encode("utf-8")) > 100:
+            raise ConfigError("MANGER_HELPER_SOCKET must be at most 100 bytes")
+        if not (0 < self.helper_timeout_s <= 60):
+            raise ConfigError("MANGER_HELPER_TIMEOUT_S must be within 0..60")
         if self.session_ttl_s < 60:
             raise ConfigError("MANGER_SESSION_TTL_S must be >= 60")
         if self.probe_timeout_s <= 0:

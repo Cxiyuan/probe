@@ -8,12 +8,13 @@ from tests.conftest import ADMIN_PASSWORD, API, CSRF_HEADER
 
 NEW_PASSWORD = "brand-new-passphrase"
 
-BLOCKED_CAPABILITIES = (
-    "edit_config",
-    "apply_config",
-    "restart_probe",
-    "pcap_diagnostics",
-)
+BLOCKED_CAPABILITIES = ("pcap_diagnostics",)
+# 配置写路径由 root helper v2 支持：能力表里 available=true 并给出 BFF 路径。
+HELPER_CAPABILITIES = {
+    "edit_config": "/api/ui/v1/config/draft",
+    "apply_config": "/api/ui/v1/config/apply",
+    "restart_probe": "/api/ui/v1/system/restart",
+}
 
 
 def test_settings_shape(client: TestClient, csrf: str) -> None:
@@ -49,6 +50,10 @@ def test_settings_capability_matrix(client: TestClient, csrf: str) -> None:
     assert by_id["view_config"]["path"] == "/api/ui/v1/config"
     assert by_id["engine_check"]["available"] is True
     assert by_id["engine_check"]["path"] == "/api/ui/v1/engines/zeek/check"
+    for capability, path in HELPER_CAPABILITIES.items():
+        assert by_id[capability]["available"] is True
+        assert by_id[capability]["path"] == path
+        assert by_id[capability]["requires"] is None
     for blocked in BLOCKED_CAPABILITIES:
         assert by_id[blocked]["available"] is False
         assert by_id[blocked]["path"] is None

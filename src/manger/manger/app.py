@@ -19,8 +19,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from manger import SERVICE_NAME, __version__
 from manger.errors import ApiError, error_body, error_response
+from manger.helper_client import HelperClient
 from manger.probe_client import ProbeClient
 from manger.routes import auth as auth_routes
+from manger.routes import config as config_routes
 from manger.routes import logs as logs_routes
 from manger.routes import overview as overview_routes
 from manger.routes import rules as rules_routes
@@ -178,6 +180,10 @@ def create_app(
         ),
         throttle=throttle if throttle is not None else AttemptThrottle(),
         started_at=time.time(),
+        helper=HelperClient(
+            resolved.helper_socket,
+            timeout_s=resolved.helper_timeout_s,
+        ),
     )
 
     @app.middleware("http")
@@ -247,6 +253,7 @@ def create_app(
     app.include_router(system_routes.public_router)
     app.include_router(auth_routes.router)
     app.include_router(overview_routes.router)
+    app.include_router(config_routes.router)
     app.include_router(rules_routes.router)
     app.include_router(logs_routes.router)
     app.include_router(settings_routes.router)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 OPENAPI_PATHS = "/api/ui/v1/openapi.json"
@@ -20,6 +21,13 @@ EXPECTED_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
         ("get", "/api/ui/v1/stats/history"),
         ("get", "/api/ui/v1/engines"),
         ("get", "/api/ui/v1/config"),
+        ("put", "/api/ui/v1/config/draft"),
+        ("get", "/api/ui/v1/config/draft"),
+        ("post", "/api/ui/v1/config/validate"),
+        ("post", "/api/ui/v1/config/apply"),
+        ("get", "/api/ui/v1/config/revisions"),
+        ("post", "/api/ui/v1/config/revisions/{revision}/rollback"),
+        ("post", "/api/ui/v1/system/restart"),
         ("post", "/api/ui/v1/engines/zeek/check"),
         ("get", "/api/ui/v1/rules"),
         ("post", "/api/ui/v1/rules"),
@@ -43,6 +51,12 @@ def test_openapi_is_public(client: TestClient) -> None:
     response = client.get(OPENAPI_PATHS)
     assert response.status_code == 200
     assert response.json()["info"]["version"] == "0.1.0"
+
+
+def test_get_config_is_registered_once(app: FastAPI) -> None:
+    # GET /config 从 overview 移到 routes/config.py；重复注册会让“哪个处理器生效”变得不确定。
+    paths = [getattr(route, "path", "") for route in app.routes]
+    assert paths.count("/api/ui/v1/config") == 1
 
 
 def test_openapi_has_p0_endpoints(client: TestClient) -> None:

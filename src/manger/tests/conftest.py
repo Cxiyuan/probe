@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,7 @@ from fastapi.testclient import TestClient
 from manger.app import create_app
 from manger.probe_client import ProbeClient
 from manger.settings import Settings
+from tests.fake_helper import FakeHelper
 
 ADMIN_PASSWORD = "correct-horse-battery-staple"
 CSRF_HEADER = "X-CSRF-Token"
@@ -252,6 +255,19 @@ def settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
 @pytest.fixture()
 def fake_probe() -> FakeProbe:
     return FakeProbe()
+
+
+@pytest.fixture()
+def fake_helper() -> Iterator[FakeHelper]:
+    # socket 路径要短（AF_UNIX sun_path 108 字节），所以不用 pytest 的 tmp_path。
+    directory = tempfile.mkdtemp(prefix="mh-")
+    helper = FakeHelper(directory)
+    helper.start()
+    try:
+        yield helper
+    finally:
+        helper.stop()
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 @pytest.fixture()

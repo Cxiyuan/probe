@@ -16,6 +16,7 @@ from typing import Any, cast
 from fastapi import Depends, Request
 
 from manger.errors import ApiError
+from manger.helper_client import HelperClient
 from manger.probe_client import ProbeClient
 from manger.sampler import StatsSampler
 from manger.security import (
@@ -39,6 +40,7 @@ class AppState:
     sampler: StatsSampler
     throttle: AttemptThrottle
     started_at: float
+    helper: HelperClient
     # 口令校验是阻塞的 scrypt；整个进程只允许少量并发，避免把 CPU 吃满。
     password_semaphore: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(2)

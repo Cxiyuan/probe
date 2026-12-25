@@ -51,6 +51,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "probe_url": settings.probe_url,
                     "probe_unit": settings.probe_unit,
                     "db_path": settings.db_path,
+                    "helper": {
+                        "socket": settings.helper_socket,
+                        "timeout_s": settings.helper_timeout_s,
+                    },
                     "security": {
                         "cookie_name": settings.cookie_name,
                         "cookie_secure": settings.cookie_secure,

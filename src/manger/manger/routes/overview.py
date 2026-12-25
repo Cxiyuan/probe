@@ -104,14 +104,6 @@ async def engines(request: Request) -> dict[str, Any]:
     return await forward(state.probe, "GET", "/api/v1/engines")
 
 
-@router.get("/config")
-async def effective_config(request: Request) -> dict[str, Any]:
-    """probe 启动时合并后的有效配置（凭据已脱敏）。只读，不含写入能力。"""
-
-    state = get_state(request)
-    return await forward(state.probe, "GET", "/api/v1/config/effective")
-
-
 @router.post("/engines/zeek/check")
 async def engine_check(request: Request) -> dict[str, Any]:
     """透传 probe 的同步 check_once()；POST 需要 CSRF（路由级已挂载）。"""

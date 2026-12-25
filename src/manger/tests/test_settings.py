@@ -80,6 +80,27 @@ def test_from_env_rejects_bad_bool() -> None:
         Settings.from_env({"MANGER_ENABLE_SAMPLER": "maybe"})
 
 
+def test_from_env_parses_helper_socket() -> None:
+    settings = Settings.from_env(
+        {
+            "MANGER_HELPER_SOCKET": "/run/other-helper.sock",
+            "MANGER_HELPER_TIMEOUT_S": "3.5",
+        }
+    )
+    assert settings.helper_socket == "/run/other-helper.sock"
+    assert settings.helper_timeout_s == 3.5
+
+
+def test_validate_helper_socket() -> None:
+    Settings().validate()
+    for socket_path in ("run/probe-helper.sock", "/run/" + "x" * 100):
+        with pytest.raises(ConfigError):
+            replace(Settings(), helper_socket=socket_path).validate()
+    for timeout in (0.0, -1.0, 61.0):
+        with pytest.raises(ConfigError):
+            replace(Settings(), helper_timeout_s=timeout).validate()
+
+
 def test_validate_accepts_defaults() -> None:
     Settings().validate()
 
@@ -175,6 +196,10 @@ def test_check_mode_does_not_touch_db(
     assert payload["host"] == "127.0.0.1"
     assert payload["phase"] == "P0"
     assert payload["db_path"] == str(db_path)
+    assert payload["helper"] == {
+        "socket": "/run/probe-helper.sock",
+        "timeout_s": 10.0,
+    }
     assert payload["sampler"]["persist_retention_s"] == 86400
     assert payload["probe"]["auth"] == "none"
     assert not db_path.exists()

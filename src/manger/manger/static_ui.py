@@ -7,6 +7,9 @@
 安全口径：
 - 只登记 GET/HEAD（FastAPI 不会自动给 API 路由补 HEAD，所以显式列出），
   POST/PUT 等写方法保持原有 404/405。
+- 路由正则只认得**小写** ``api/`` 前缀；``/API/x``、``/./api/x``、``//api/x``
+  仍会匹配到静态路由。因此静态入口先归一化路径（折叠空段与 ``.``、首段转小写
+  比较）再判 API 前缀，这些拼写一律回 JSON 404，不能掉进 SPA fallback。
 - 请求路径按 ``/`` 切段，拒绝 ``..``、``%2e`` 与 NUL；再 ``resolve()``，
   确认最终路径仍是 ``ui_dir`` 的后代，越界/越界符号链接一律拒绝。
 - 目录不列清单：命中目录直接回 ``index.html``。
@@ -65,6 +68,25 @@ def resolve_ui_root(ui_dir: str) -> Path | None:
     return root
 
 
+def path_segments(full_path: str) -> list[str]:
+    """按 ``/`` 切段并折叠空段与 ``.``；反斜杠当分隔符处理。"""
+
+    cleaned = full_path.replace("\\", "/")
+    return [part for part in cleaned.split("/") if part not in {"", "."}]
+
+
+def is_api_path(full_path: str) -> bool:
+    """归一化后首段大小写不敏感地等于 ``api``。
+
+    路由正则里的 ``(?!api(?:/|$))`` 只挡得住全小写写法；``/API/x``、``/./api/x``、
+    ``//api/x`` 都会走到静态 handler 里。这里按与路由正则同一口径（归一化后再比较）
+    把 API 前缀拦掉，保证任何拼写的不存在的 API 都是 JSON 404，而不是 index.html。
+    """
+
+    segments = path_segments(full_path)
+    return bool(segments) and segments[0].lower() == API_PREFIX
+
+
 def resolve_target(root: Path, full_path: str) -> Path | None:
     """把请求路径映射成 ``root`` 内的真实路径；越界返回 None。"""
 
@@ -74,7 +96,7 @@ def resolve_target(root: Path, full_path: str) -> Path | None:
     # 逆代理/服务器若未解码百分号转义，%2e%2e 等价于 ..：直接拒，不靠解码靠运气。
     if "%2e" in cleaned.lower():
         return None
-    parts = [part for part in cleaned.split("/") if part not in {"", "."}]
+    parts = path_segments(cleaned)
     if any(part == ".." for part in parts):
         return None
     candidate = root.joinpath(*parts) if parts else root
@@ -93,8 +115,14 @@ def _cache_control(relative: Path) -> str:
 
 
 def static_response(root: Path, method: str, full_path: str) -> Response:
-    """``root`` 内找文件；找不到（或越界）回退 ``index.html``，目录不列清单。"""
+    """``root`` 内找文件；找不到（或越界）回退 ``index.html``，目录不列清单。
 
+    API 前缀的判断放在这里（静态处理入口），而不是只依赖路由正则：正则只挡小写
+    ``/api``，大小写/``.``/重复斜杠的变体必须在这里归一化后拒绝。
+    """
+
+    if is_api_path(full_path):
+        raise HTTPException(status_code=404, detail="Not Found")
     resolved = resolve_target(root, full_path)
     if resolved is None:
         raise HTTPException(status_code=404, detail="Not Found")
@@ -122,7 +150,11 @@ def _make_handler(root: Path | None) -> Handler:
 
 
 class UiPathConvertor(Convertor):
-    """除 ``/api/**`` 以外的任意路径；保证静态层永远不会接管 API。"""
+    """除小写 ``/api/**`` 以外的任意路径。
+
+    这是第一道闸门（让 API 路由先匹配、保留 307/405 原样）；大小写与 ``.``/重复
+    斜杠的变体由 ``static_response`` 里的 ``is_api_path`` 兜底成 JSON 404。
+    """
 
     regex = UI_PATH_REGEX
 
@@ -152,6 +184,8 @@ def install_ui_static(app: FastAPI, ui_dir: str) -> None:
 
 __all__ = [
     "install_ui_static",
+    "is_api_path",
+    "path_segments",
     "resolve_target",
     "resolve_ui_root",
     "static_response",

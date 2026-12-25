@@ -13,8 +13,11 @@
 ## 当前实测（随 CI 更新）
 
 - `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
-- 146 个测试通过，总覆盖率 89.77%（门禁 65%）。
-- 证据：run 51606170874（2026-12-24，含 T.2 P0 加固）与 run 51605069854（鉴权边界批次）。
+- 272 个测试通过，总覆盖率 91%（门禁 65%）；新代码 `routes/config.py` 100%、
+  `manger/static_ui.py` 100%、`helper_client.py` 95%、`store.py` 98%。
+- 证据：run 51755525764（push）与 run 51755533034（pull_request），head `4bcb6c0`，
+  2026-12-25，含 W7 加固 T-69（AC-83/AC-84）。上一批：run 51751891031 / 51751896658
+  （配置写路径 T-36..T-38）、51606170874（T.2 P0 加固）、51605069854（鉴权边界）。
 
 ## A. 配置与进程
 
@@ -80,7 +83,7 @@
 
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
-| AC-36 | `GET /api/ui/v1/openapi.json` 200，且 P0 端点集合完整（23 个操作，固定列表比对） | `tests/test_contract.py::test_openapi_has_p0_endpoints` |
+| AC-36 | `GET /api/ui/v1/openapi.json` 200，且 P0 端点集合完整（30 个操作，固定列表比对） | `tests/test_contract.py::test_openapi_has_p0_endpoints` |
 | AC-37 | 未知路由 404 与请求体校验失败 422 均使用统一错误封套 `{"error":{"code",...}}` | `tests/test_app.py::test_error_envelope_*` |
 | AC-38 | 免鉴权端点仅 `GET /healthz` 与 `/auth/*`、`/openapi.json`；其余未登录一律 401 | `tests/test_app.py::test_endpoints_require_session` |
 | AC-39 | 生产代码（`src/manger/manger/*.py`）中不存在 `shell=True`、`os.setuid/setgid/seteuid/setegid`、`/etc/sudoers`；systemd 单元非 root 且以 `User=probe-ui` 运行 | CI step `Privilege guard` |
@@ -93,7 +96,7 @@
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
 | AC-48 | `GET /settings` 200，含 `bff/probe/security/sampler/logs/capabilities` 六段；`security.password_initialized=true`、`active_sessions` 与会话表一致 | `tests/test_settings_api.py::test_settings_shape` |
-| AC-49 | `capabilities` 中 `change_password.available=true` 且给出 `path`；`edit_config/apply_config/restart_probe/engine_check/pcap_diagnostics` 为 `false` 且 `requires` 非空（P1/P2 依赖显式暴露给 UI） | `tests/test_settings_api.py::test_settings_capability_matrix` |
+| AC-49 | `capabilities` 中 `change_password.available=true` 且给出 `path`；`pcap_diagnostics` 为 `false` 且 `requires` 非空（P2 依赖显式暴露给 UI） | `tests/test_settings_api.py::test_settings_capability_matrix` |
 | AC-50 | 设置响应不含明文口令、`scrypt$` 哈希或 `password_hash` 字段 | `tests/test_settings_api.py::test_settings_has_no_secrets` |
 | AC-51 | `POST /settings/password`：缺 CSRF → `403 csrf_invalid`；当前口令错 → `400 invalid_password`；新口令过短 → `400 weak_password`；新旧相同 → `400 invalid_argument`（失败均不改动口令） | `tests/test_settings_api.py::test_change_password_*` |
 | AC-52 | 改口令成功 → 200 + 新 `csrf_token` + `sessions_revoked`；旧 CSRF 立即失效（403），新会话可用；新口令可登录、旧口令 401 | `tests/test_settings_api.py::test_change_password_rotates_sessions` |
@@ -105,7 +108,7 @@
 | AC-43 | `systemctl status probe-ui` 显示 `User=probe-ui`、`Restart=on-failure`、bind 于 `127.0.0.1:<port>`（`ss -ltnp`） |
 | AC-44 | BFF 进程 `ps -o user=` 不是 root；`id probe-ui` 无 `sudo`/`docker` 组成员 |
 | AC-45 | 从另一台机器直接访问该端口失败；经 SSH 端口转发可正常登录 |
-| AC-46 | 静态 UI（P0 由前端提供）能完成五个闭环：登录 → 概览 → 规则 → 日志 → 设置（改口令） |
+| AC-46 | 静态 UI（P0 由前端提供）能完成六个闭环：登录 → 概览 → 规则 → 日志 → 设置（改口令）→ 配置（草稿/校验/应用/回滚） |
 | AC-47 | 停掉 probe 进程后 UI 显示离线态且不报 500；恢复后自动回到在线 |
 
 
@@ -137,3 +140,27 @@
 | AC-68 | 配置 `MANGER_PROBE_TOKEN` 后，所有 probe 调用都带 `Authorization: Bearer <token>`；未配置时不发送该头 | `tests/test_p1_routes.py::test_probe_token_is_injected_on_every_call`、`test_probe_without_token_sends_no_authorization`、`tests/test_probe_client.py::test_token_header_is_sent` |
 | AC-69 | token 不出现在 `/settings` 响应与 `--check` 输出；非法 token（长度/空白/非 ASCII）→ 启动失败 | `tests/test_p1_routes.py::test_settings_reports_bearer_without_leaking_token`、`tests/test_settings.py::test_check_mode_never_prints_probe_token`、`test_validate_probe_token` |
 | AC-70 | `capabilities` 中 `view_config`、`engine_check` 为 `available=true` 且给出 BFF 路径 | `tests/test_settings_api.py::test_settings_capability_matrix` |
+
+## K. 配置写路径（root helper v2，P1）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-71 | `PUT /config/draft` 把正文规范化为 `json.dumps(obj, indent=2, ensure_ascii=False)`，响应含 `revision/sha256/size/created_at/content`；同内容（含不同空白）幂等、不新增行且保留首次 `created_at` | `tests/test_config_routes.py::test_save_draft_normalizes_and_is_idempotent` |
+| AC-72 | 草稿正文按 UTF-8 字节限制 1..48 KiB；空/非 JSON/非对象/原始或规范化后超限 → `400 invalid_draft`（message 写清 49152 与 65536）；缺 `content` → `400 invalid_argument` | `test_save_draft_rejects_invalid_content`、`test_save_draft_rejects_missing_content`、`test_save_draft_enforces_48_kib_utf8_limit`、`test_save_draft_rejects_normalized_growth` |
+| AC-73 | `GET /config/draft`：无草稿 → `404 draft_not_found`；有草稿返回最新一份；`config_drafts` 只保留最新 20 份（同 revision 幂等） | `test_read_draft_404_before_first_save`、`test_read_draft_returns_latest`、`test_drafts_keep_latest_20`、`tests/test_store.py::test_draft_lifecycle` |
+| AC-74 | 配置写端点缺/错 CSRF → `403 csrf_invalid`；未登录读 `GET /config`、`/config/draft`、`/config/revisions` → `401 unauthenticated` | `test_draft_writes_require_csrf`、`test_validate_requires_csrf`、`test_apply_requires_csrf`、`test_rollback_requires_csrf`、`test_restart_requires_csrf`、`test_config_reads_require_session` |
+| AC-75 | `POST /config/validate` 只接受 `content` 或 `revision` 恰一（否则 `400 invalid_argument`），返回 `{revision,valid,exit_code,stderr_tail}`；probe 拒绝是 **200 + valid=false**；helper `config_invalid` → `422 config_invalid` 且 `detail.stderr_tail` = helper message；`invalid_params` → `400 invalid_argument` 且 detail 保留 helper code/message；未登记错误 → `502 helper_error` | `test_validate_by_content_calls_helper`、`test_validate_by_revision_uses_draft`、`test_validate_requires_exactly_one_argument`、`test_validate_reports_probe_rejection_as_data`、`test_validate_config_invalid_maps_to_422_with_stderr`、`test_validate_invalid_params_maps_to_400`、`test_validate_unknown_helper_error_maps_to_502`、`test_validate_unknown_revision_is_404` |
+| AC-76 | `POST /config/apply` 用草稿正文、透传 `expected_revision`/`restart`（空串省略）、响应加 `draft_revision` 且成功后保留草稿；草稿不存在 → `404 draft_not_found`；`revision_conflict` → `409`；`apply_busy` → `409 helper_error`；`unsupported` → `501 helper_unsupported` | `test_apply_uses_draft_and_keeps_it`、`test_apply_omits_empty_expected_revision`、`test_apply_unknown_draft_is_404`、`test_apply_revision_conflict_maps_to_409`、`test_apply_busy_maps_to_409`、`test_apply_unsupported_maps_to_501` |
+| AC-77 | apply/rollback 在“配置已落盘、仅重启失败”时返回 `502 helper_error`，message 保留，`detail.applied=true`；写路径失败的 502 不带 `applied`（不谎报已写入） | `test_apply_restart_failure_reports_applied`、`test_apply_write_failure_does_not_claim_applied`、`test_rollback_restart_failure_reports_applied` |
+| AC-78 | `GET /config/revisions` 原样透传 helper 结果；`POST /config/revisions/{rev}/rollback` 的 revision 必须是 64 位小写 hex（否则 `400 invalid_argument` 且不调用 helper），成功时透传 `rolled_back_from` | `test_revisions_passthrough`、`test_rollback_passthrough`、`test_rollback_rejects_bad_revision_format` |
+| AC-79 | helper 不在线 → `503 helper_unavailable`（detail.socket）；超时 → `504 helper_timeout`（按 `MANGER_HELPER_TIMEOUT_S`，不是默认 10s）；非法帧/断连 → `502 helper_error`；客户端另测请求/响应帧上限与未登记动作 | `test_helper_offline_maps_to_503`、`test_helper_timeout_maps_to_504`、`test_helper_garbage_response_maps_to_502`、`test_helper_dropped_connection_maps_to_502`、`tests/test_helper_client.py` |
+| AC-80 | `capabilities` 中 `view_config/edit_config/apply_config/restart_probe` 均 `available=true` 且给出 BFF 路径（helper 依赖由运行时 503 表达） | `tests/test_settings_api.py::test_settings_capability_matrix` |
+| AC-81 | `POST /system/restart` 透传 helper `{unit,exit_code,stderr_tail}`；helper `unsupported` → `501 helper_unsupported` 且 message 保留开关说明 | `test_restart_probe_passthrough`、`test_restart_unsupported_maps_to_501` |
+| AC-82 | `GET /config` 从 overview 移到 `routes/config.py` 后契约不变（仍透传 `config/effective`），OpenAPI 中只注册一次，总操作数 30 | `test_effective_config_passthrough`、`tests/test_contract.py::test_openapi_has_p0_endpoints` |
+
+## L. W7 加固（静态托管的 API 前缀 + helper 语义对齐）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-83 | 静态托管对 API 前缀做路径归一化（折叠空段/`.`、首段大小写不敏感）：`/API/x`、`/./api/x`、`//api/x` 一律 JSON `404 not_found`，不得回 `index.html`；全小写 `/api/**` 的路由排除、307/405、未知路径 404 语义不变；普通 SPA 路径（`/rules`）与 `assets/*` 仍正常 | `test_api_lookalike_paths_are_json_404`、`test_api_lookalike_never_reads_index_from_disk`、`test_is_api_path_normalises_before_comparing`、`test_spa_paths_survive_api_normalisation`、`test_unknown_api_path_is_json_404`、`test_spa_fallback_serves_index` |
+| AC-84 | 配置路由兼容 helper 的两个边界语义：`expected_revision=""`（目标不存在）只省略不送空串（两代 helper 都接受的唯一写法），非空值原样透传；恰 48 KiB 正文能过 BFF 闸门与 helper 帧/内容上限，helper 的 `max_content_bytes` 小于 1 MiB 时其 `invalid_content` 映射成 `400 invalid_draft`（带 `detail.helper_code`） | `test_apply_omits_empty_expected_revision`、`test_apply_forwards_nonempty_expected_revision_verbatim`、`test_boundary_draft_passes_helper_frame_and_content_gates`、`test_helper_content_limit_maps_to_invalid_draft` |
