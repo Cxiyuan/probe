@@ -9,6 +9,7 @@ import type {
   ConfigRevision,
   ConfigRevisionsResponse,
   ConfigRollbackInput,
+  ConfigRollbackResult,
   ConfigValidateInput,
   ConfigValidationResult,
   EffectiveConfigResponse,
@@ -90,9 +91,9 @@ export function applyConfig(
 export function rollbackConfig(
   revision: string,
   restart: boolean
-): Promise<ConfigApplyResult> {
+): Promise<ConfigRollbackResult> {
   const body: ConfigRollbackInput = { restart }
-  return apiFetch<ConfigApplyResult>(
+  return apiFetch<ConfigRollbackResult>(
     `/config/revisions/${encodeURIComponent(revision)}/rollback`,
     { method: "POST", body }
   )
@@ -115,7 +116,7 @@ export function shortRevision(revision: string | null | undefined): string {
   return revision ? revision.slice(0, 12) : "—"
 }
 
-/** 历史版本时间兼容 ISO 字符串与 epoch 秒/毫秒。 */
+/** 时间格式化：草稿的 `created_at` 是 epoch 毫秒，历史版本是 ISO 字符串。 */
 export function revisionTime(
   value: string | number | null | undefined
 ): string {
@@ -181,16 +182,14 @@ export function isRevisionConflict(error: unknown): boolean {
   )
 }
 
+/** 历史版本按时间新→旧排列；契约里 `RevisionEntry.created_at` 是 ISO 字符串。 */
 export function sortRevisions(
   revisions: ConfigRevision[] | undefined
 ): ConfigRevision[] {
   if (!revisions) {
     return []
   }
-  const milliseconds = (value: string | number): number => {
-    if (typeof value === "number") {
-      return value < 1_000_000_000_000 ? value * 1000 : value
-    }
+  const milliseconds = (value: string): number => {
     const parsed = Date.parse(value)
     return Number.isNaN(parsed) ? 0 : parsed
   }

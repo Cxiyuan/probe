@@ -43,7 +43,7 @@ describe("ConfigPage", () => {
             {
               revision: configDraftFixture.revision,
               size: configDraftFixture.size,
-              created_at: configDraftFixture.created_at,
+              created_at: activeRevisionFixture.created_at,
             },
           ],
           active: activeRevisionFixture.revision,

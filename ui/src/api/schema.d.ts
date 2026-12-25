@@ -492,6 +492,38 @@ export interface components {
             /** Restart */
             restart: boolean;
         };
+        /**
+         * ApplyResponse
+         * @description ``POST /config/apply``：helper 结果 + 本次用掉的草稿 revision。
+         */
+        ApplyResponse: {
+            /** Path */
+            path: string;
+            /** Revision */
+            revision: string;
+            /** Previous Revision */
+            previous_revision: string;
+            /** Backup */
+            backup?: string | null;
+            /** Restarted */
+            restarted: boolean;
+            /** Draft Revision */
+            draft_revision: string;
+        };
+        /**
+         * BffInfo
+         * @description BFF 自身的版本/阶段/契约与进程运行时长。
+         */
+        BffInfo: {
+            /** Version */
+            version: string;
+            /** Phase */
+            phase: string;
+            /** Contract */
+            contract: string;
+            /** Uptime S */
+            uptime_s: number;
+        };
         /** BootstrapBody */
         BootstrapBody: {
             /** Token */
@@ -506,6 +538,22 @@ export interface components {
         };
         /** DraftBody */
         DraftBody: {
+            /** Content */
+            content: string;
+        };
+        /**
+         * DraftResponse
+         * @description ``GET|PUT /config/draft``：规范化后的草稿全文与它自己的 revision。
+         */
+        DraftResponse: {
+            /** Revision */
+            revision: string;
+            /** Sha256 */
+            sha256: string;
+            /** Size */
+            size: number;
+            /** Created At */
+            created_at: number;
             /** Content */
             content: string;
         };
@@ -529,6 +577,20 @@ export interface components {
             /** Password */
             password: string;
         };
+        /**
+         * OverviewResponse
+         * @description ``GET /overview``：一次请求喂满概览页。
+         */
+        OverviewResponse: {
+            /** Generated At Ms */
+            generated_at_ms: number;
+            /** Cached */
+            cached: boolean;
+            bff: components["schemas"]["BffInfo"];
+            probe: components["schemas"]["ProbeOverview"];
+            system: components["schemas"]["SystemOverview"];
+            sampler: components["schemas"]["SamplerOverview"];
+        };
         /** PasswordChangeBody */
         PasswordChangeBody: {
             /** Current Password */
@@ -536,10 +598,159 @@ export interface components {
             /** New Password */
             new_password: string;
         };
+        /**
+         * ProbeOverview
+         * @description 探针聚合态；``available=false`` 时三个 data 字段为 null，``error`` 带 code/message。
+         */
+        ProbeOverview: {
+            /** Available */
+            available: boolean;
+            /** Base Url */
+            base_url: string;
+            /** Unit */
+            unit: string;
+            /** Health */
+            health?: {
+                [key: string]: unknown;
+            } | null;
+            /** Engines */
+            engines?: {
+                [key: string]: unknown;
+            } | null;
+            /** Stats */
+            stats?: {
+                [key: string]: unknown;
+            } | null;
+            /** Error */
+            error?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /**
+         * RevisionEntry
+         * @description ``.revisions/`` 下的一份备份（不含内容）。
+         */
+        RevisionEntry: {
+            /** Revision */
+            revision: string;
+            /** Size */
+            size: number;
+            /** Created At */
+            created_at: string;
+        };
+        /**
+         * RevisionsResponse
+         * @description ``GET /config/revisions``：备份列表（新→旧）+ 当前生效 revision。
+         */
+        RevisionsResponse: {
+            /** Revisions */
+            revisions: components["schemas"]["RevisionEntry"][];
+            /** Active */
+            active: string;
+        };
         /** RollbackBody */
         RollbackBody: {
             /** Restart */
             restart: boolean;
+        };
+        /**
+         * RollbackResponse
+         * @description ``POST /config/revisions/{rev}/rollback``：回滚本身就是一次 apply。
+         */
+        RollbackResponse: {
+            /** Path */
+            path: string;
+            /** Revision */
+            revision: string;
+            /** Previous Revision */
+            previous_revision: string;
+            /** Backup */
+            backup?: string | null;
+            /** Restarted */
+            restarted: boolean;
+            /** Rolled Back From */
+            rolled_back_from: string;
+        };
+        /**
+         * SamplerOverview
+         * @description 采样器参数与计数器。
+         */
+        SamplerOverview: {
+            /** Interval S */
+            interval_s: number;
+            /** Retention S */
+            retention_s: number;
+            /** Samples */
+            samples: number;
+            /** Errors */
+            errors: number;
+            /** Last Ts Ms */
+            last_ts_ms?: number | null;
+            /** Persist Retention S */
+            persist_retention_s: number;
+            /** Persist Errors */
+            persist_errors: number;
+        };
+        /**
+         * SessionResponse
+         * @description ``/auth/login``、``/auth/bootstrap``、``/auth/session``、``/auth/logout``。
+         *
+         *     ``expires_at`` 是 Unix 秒；``phase`` 只在真会话里有值，logout 与匿名态返回 null
+         *     （字段存在并可为 null，而不是从 schema 里消失）。
+         */
+        SessionResponse: {
+            /** Authenticated */
+            authenticated: boolean;
+            /** Username */
+            username?: string | null;
+            /** Csrf Token */
+            csrf_token?: string | null;
+            /** Expires At */
+            expires_at?: number | null;
+            /** Phase */
+            phase?: string | null;
+        };
+        /**
+         * SystemOverview
+         * @description 本机 unit + 进程；任一环缺失只置 null 并 ``degraded=true``。
+         */
+        SystemOverview: {
+            unit?: components["schemas"]["SystemUnit"] | null;
+            process?: components["schemas"]["SystemProcess"] | null;
+            /** Degraded */
+            degraded: boolean;
+        };
+        /**
+         * SystemProcess
+         * @description ``/proc/<pid>/stat`` 的只读快照（sysinfo.ProcInfo）。
+         */
+        SystemProcess: {
+            /** Pid */
+            pid: number;
+            /** State */
+            state: string;
+            /** Threads */
+            threads: number;
+            /** Rss Bytes */
+            rss_bytes: number;
+        };
+        /**
+         * SystemUnit
+         * @description ``systemctl show`` 的只读快照（sysinfo.UnitStatus）。
+         */
+        SystemUnit: {
+            /** Unit */
+            unit: string;
+            /** Active State */
+            active_state: string;
+            /** Sub State */
+            sub_state: string;
+            /** Main Pid */
+            main_pid: number;
+            /** Restarts */
+            restarts: number;
+            /** Exec Main Start */
+            exec_main_start: string;
         };
         /** ValidateBody */
         ValidateBody: {
@@ -547,6 +758,20 @@ export interface components {
             content?: string | null;
             /** Revision */
             revision?: string | null;
+        };
+        /**
+         * ValidateResponse
+         * @description ``POST /config/validate``：probe 拒绝也是 200，用 ``valid=false`` 表达。
+         */
+        ValidateResponse: {
+            /** Revision */
+            revision: string;
+            /** Valid */
+            valid: boolean;
+            /** Exit Code */
+            exit_code: number;
+            /** Stderr Tail */
+            stderr_tail: string;
         };
         /** ValidationError */
         ValidationError: {
@@ -607,9 +832,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SessionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -642,9 +865,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SessionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -673,9 +894,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SessionResponse"];
                 };
             };
         };
@@ -695,9 +914,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SessionResponse"];
                 };
             };
         };
@@ -719,9 +936,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["OverviewResponse"];
                 };
             };
             /** @description Validation Error */
@@ -871,9 +1086,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["DraftResponse"];
                 };
             };
         };
@@ -897,9 +1110,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["DraftResponse"];
                 };
             };
             /** @description Validation Error */
@@ -932,9 +1143,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["ValidateResponse"];
                 };
             };
             /** @description Validation Error */
@@ -967,9 +1176,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["ApplyResponse"];
                 };
             };
             /** @description Validation Error */
@@ -998,9 +1205,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["RevisionsResponse"];
                 };
             };
         };
@@ -1026,9 +1231,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["RollbackResponse"];
                 };
             };
             /** @description Validation Error */

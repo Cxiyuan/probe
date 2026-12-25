@@ -12,7 +12,13 @@ import { CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts"
 
 import { useHistoryQuery, useOverviewQuery } from "@/api/overview"
 import { errorMessage } from "@/api/client"
-import type { OverviewResponse } from "@/api/types"
+import type {
+  EnginesPayload,
+  HealthPayload,
+  OverviewResponse,
+  ProbeErrorInfo,
+  StatsPayload,
+} from "@/api/types"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -53,6 +59,14 @@ const chartConfig = {
     color: "var(--chart-1)",
   },
 } satisfies ChartConfig
+
+/**
+ * `probe.health/engines/stats/error` 在契约里还是自由 dict（`ProbeOverview` 未给这几块
+ * 建模），概览页按 UI 视图读取已知字段；字段缺失仍是 undefined，展示逻辑不变。
+ */
+function probeView<T>(value: { [key: string]: unknown } | null | undefined) {
+  return (value ?? null) as T | null
+}
 
 function StatCard({
   label,
@@ -115,7 +129,7 @@ function probeState(overview: OverviewResponse) {
       label: "探针不可达",
     }
   }
-  const engine = overview.probe.engines?.engines?.[0]
+  const engine = probeView<EnginesPayload>(overview.probe.engines)?.engines?.[0]
   if (engine?.state && engine.state !== "available") {
     return { variant: "secondary" as const, label: `引擎 ${engine.state}` }
   }
@@ -159,7 +173,9 @@ export function OverviewPage() {
   }
 
   const overview = overviewQuery.data
-  const stats = overview.probe.stats
+  const health = probeView<HealthPayload>(overview.probe.health)
+  const stats = probeView<StatsPayload>(overview.probe.stats)
+  const probeError = probeView<ProbeErrorInfo>(overview.probe.error)
   const engineStats = stats?.engines?.[0]
   const state = probeState(overview)
   const samples = historyQuery.data?.samples ?? []
@@ -200,8 +216,8 @@ export function OverviewPage() {
           <CircleAlertIcon />
           <AlertTitle>探针 API 不可达</AlertTitle>
           <AlertDescription>
-            {overview.probe.error?.code ?? "probe_unreachable"} ·{" "}
-            {overview.probe.error?.message ?? "无法连接 probe"}
+            {probeError?.code ?? "probe_unreachable"} ·{" "}
+            {probeError?.message ?? "无法连接 probe"}
             。管理后台仍在运行，已隐藏探针实时数据。
           </AlertDescription>
         </Alert>
@@ -312,17 +328,11 @@ export function OverviewPage() {
           </CardHeader>
           <CardContent>
             <dl className="flex flex-col gap-2 text-sm">
-              <InfoRow
-                label="probe 版本"
-                value={overview.probe.health?.version ?? "—"}
-              />
-              <InfoRow
-                label="契约"
-                value={overview.probe.health?.contract ?? "—"}
-              />
+              <InfoRow label="probe 版本" value={health?.version ?? "—"} />
+              <InfoRow label="契约" value={health?.contract ?? "—"} />
               <InfoRow
                 label="运行时长"
-                value={formatDuration(overview.probe.health?.uptime_ms)}
+                value={formatDuration(health?.uptime_ms)}
               />
               <InfoRow
                 label="BFF 版本"

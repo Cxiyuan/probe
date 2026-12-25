@@ -37,6 +37,7 @@ import {
 } from "@/api/config"
 import { useSettingsQuery } from "@/api/settings"
 import type {
+  ConfigDraft,
   ConfigRevision,
   ConfigValidationResult,
   SettingsResponse,
@@ -155,7 +156,7 @@ function DraftCard({
   templateAvailable,
   dirty,
 }: {
-  draft: { revision: string; size: number; created_at: string | number } | null
+  draft: Pick<ConfigDraft, "revision" | "size" | "created_at"> | null
   templateAvailable: boolean
   dirty: boolean
 }) {
