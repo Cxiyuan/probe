@@ -44,7 +44,9 @@ def _build_parser() -> argparse.ArgumentParser:
     validate_parser = commands.add_parser(
         "validate", help="validate one or more envelope events"
     )
-    validate_parser.add_argument("paths", nargs="+", help="event JSON file(s)")
+    validate_parser.add_argument(
+        "paths", nargs="+", type=Path, help="event JSON file(s)"
+    )
     validate_parser.add_argument(
         "--topic",
         choices=sorted(CONTRACT.data["topics"]),
@@ -117,7 +119,8 @@ def _map(args: argparse.Namespace) -> int:
     return 0
 
 
-def _load_json(path: Path) -> Any:
+def _load_json(path: Path | str) -> Any:
+    path = Path(path)
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except OSError as exc:

@@ -48,7 +48,11 @@ def test_generated_event_id_uses_observed_time(fixtures_dir: Path):
 
 
 def test_mapper_output_validates_for_every_raw_fixture(fixtures_dir: Path, contract):
-    fixtures = list(RAW_FIXTURES.items()) + [FALLBACK_CASE]
+    fixtures = [
+        (stream, raw_rel, event_rel)
+        for stream, (raw_rel, event_rel) in RAW_FIXTURES.items()
+    ]
+    fixtures.append(FALLBACK_CASE)
     for stream, raw_rel, event_rel in fixtures:
         raw = load_json(fixtures_dir / raw_rel)
         expected = load_json(fixtures_dir / event_rel)
