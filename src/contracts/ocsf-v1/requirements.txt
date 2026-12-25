@@ -1,0 +1,3 @@
+# Runtime dependency for the contract validator (JSON Schema 2020-12).
+# CI installs pytest separately in the contract-tests job.
+jsonschema==4.23.0

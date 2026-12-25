@@ -1,0 +1,634 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "probe-owned provisional OCSF 1.10.0 contract v1.0.0 envelope schema. OCSF base classes only; no optional profile is enabled. Unknown attributes are permitted by the schema and audited by the validator (see ../CONTRACT.md section 6).",
+  "title": "probe OCSF v1 event envelope",
+  "description": "Envelope plus pinned OCSF 1.10.0 payload for probe.zeek.v1 and probe.suricata.alert.v1. A null payload is the raw fallback and requires a non-empty raw object.",
+  "type": "object",
+  "required": [
+    "probe_id",
+    "source",
+    "event_type",
+    "event_version",
+    "event_id",
+    "observed_at",
+    "community_id",
+    "zeek_uid",
+    "flow_id",
+    "payload",
+    "raw"
+  ],
+  "properties": {
+    "probe_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^\\S+$"
+    },
+    "source": {
+      "enum": ["zeek", "suricata"]
+    },
+    "event_type": {
+      "enum": ["zeek.conn", "zeek.dns", "zeek.http", "zeek.ssl", "zeek.files", "suricata.alert"]
+    },
+    "event_version": {
+      "const": "1.0.0"
+    },
+    "event_id": {
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "observed_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+    },
+    "community_id": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "zeek_uid": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "flow_id": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "payload": {
+      "type": ["object", "null"]
+    },
+    "raw": {
+      "type": ["object", "null"]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["payload"],
+        "properties": {"payload": {"type": "null"}}
+      },
+      "then": {
+        "properties": {
+          "raw": {"type": "object", "minProperties": 1}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["payload"],
+        "properties": {"payload": {"type": "object"}}
+      },
+      "then": {
+        "properties": {
+          "raw": {"type": "null"}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["event_type"],
+        "properties": {"event_type": {"const": "zeek.conn"}}
+      },
+      "then": {
+        "properties": {
+          "source": {"const": "zeek"},
+          "payload": {
+            "oneOf": [
+              {"type": "null"},
+              {"$ref": "#/$defs/zeekConnPayload"}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["event_type"],
+        "properties": {"event_type": {"const": "zeek.dns"}}
+      },
+      "then": {
+        "properties": {
+          "source": {"const": "zeek"},
+          "payload": {
+            "oneOf": [
+              {"type": "null"},
+              {"$ref": "#/$defs/zeekDnsPayload"}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["event_type"],
+        "properties": {"event_type": {"const": "zeek.http"}}
+      },
+      "then": {
+        "properties": {
+          "source": {"const": "zeek"},
+          "payload": {
+            "oneOf": [
+              {"type": "null"},
+              {"$ref": "#/$defs/zeekHttpPayload"}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["event_type"],
+        "properties": {"event_type": {"const": "zeek.ssl"}}
+      },
+      "then": {
+        "properties": {
+          "source": {"const": "zeek"},
+          "payload": {
+            "oneOf": [
+              {"type": "null"},
+              {"$ref": "#/$defs/zeekSslPayload"}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["event_type"],
+        "properties": {"event_type": {"const": "zeek.files"}}
+      },
+      "then": {
+        "properties": {
+          "source": {"const": "zeek"},
+          "payload": {
+            "oneOf": [
+              {"type": "null"},
+              {"$ref": "#/$defs/zeekFilesPayload"}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["event_type"],
+        "properties": {"event_type": {"const": "suricata.alert"}}
+      },
+      "then": {
+        "properties": {
+          "source": {"const": "suricata"},
+          "payload": {
+            "oneOf": [
+              {"type": "null"},
+              {"$ref": "#/$defs/suricataAlertPayload"}
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "metadata": {
+      "type": "object",
+      "required": ["version", "product", "profiles"],
+      "properties": {
+        "version": {"const": "1.10.0"},
+        "product": {
+          "type": "object",
+          "required": ["name", "vendor_name"],
+          "properties": {
+            "name": {"const": "probe"},
+            "vendor_name": {"const": "probe"}
+          },
+          "additionalProperties": false
+        },
+        "profiles": {
+          "type": "array",
+          "maxItems": 0,
+          "items": {"type": "string"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "commonPayload": {
+      "type": "object",
+      "required": [
+        "class_uid",
+        "class_name",
+        "category_uid",
+        "category_name",
+        "type_uid",
+        "activity_id",
+        "severity_id",
+        "time",
+        "metadata"
+      ],
+      "properties": {
+        "class_uid": {"type": "integer", "minimum": 1},
+        "class_name": {"type": "string", "minLength": 1},
+        "category_uid": {"type": "integer", "minimum": 0},
+        "category_name": {"type": "string", "minLength": 1},
+        "type_uid": {"type": "integer", "minimum": 1},
+        "activity_id": {"type": "integer", "minimum": 0},
+        "severity_id": {"type": "integer", "minimum": 0, "maximum": 5},
+        "time": {"type": "integer", "minimum": 0},
+        "start_time": {"type": ["integer", "null"], "minimum": 0},
+        "end_time": {"type": ["integer", "null"], "minimum": 0},
+        "metadata": {"$ref": "#/$defs/metadata"},
+        "unmapped": {"type": "object"},
+        "probe": {"$ref": "#/$defs/probe"}
+      },
+      "additionalProperties": true
+    },
+    "endpoint": {
+      "type": "object",
+      "required": ["ip"],
+      "properties": {
+        "ip": {"type": "string", "minLength": 1},
+        "port": {"type": ["integer", "null"], "minimum": 0, "maximum": 65535},
+        "hostname": {"type": ["string", "null"], "minLength": 1},
+        "mac": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "connectionInfo": {
+      "type": "object",
+      "properties": {
+        "protocol_num": {"type": ["integer", "null"], "minimum": 0, "maximum": 255},
+        "protocol_name": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true,
+      "not": {
+        "anyOf": [
+          {"required": ["community_id"]},
+          {"required": ["community_uid"]}
+        ]
+      }
+    },
+    "connectionInfoRequiredProto": {
+      "allOf": [
+        {"$ref": "#/$defs/connectionInfo"},
+        {"required": ["protocol_num"]}
+      ]
+    },
+    "sslConnectionInfo": {
+      "allOf": [
+        {"$ref": "#/$defs/connectionInfoRequiredProto"},
+        {
+          "properties": {
+            "protocol_num": {"const": 6}
+          }
+        }
+      ]
+    },
+    "traffic": {
+      "type": "object",
+      "required": ["bytes", "packets"],
+      "properties": {
+        "bytes": {"type": ["integer", "null"], "minimum": 0},
+        "packets": {"type": ["integer", "null"], "minimum": 0}
+      },
+      "additionalProperties": true
+    },
+    "httpHeader": {
+      "type": "object",
+      "required": ["name", "value"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "value": {"type": ["string", "null"]}
+      },
+      "additionalProperties": false
+    },
+    "httpRequest": {
+      "type": "object",
+      "required": ["http_method", "url"],
+      "properties": {
+        "http_method": {"type": "string", "minLength": 1},
+        "url": {
+          "type": "object",
+          "required": ["url_string"],
+          "properties": {
+            "url_string": {"type": "string", "minLength": 1},
+            "hostname": {"type": ["string", "null"], "minLength": 1}
+          },
+          "additionalProperties": true
+        },
+        "user_agent": {"type": ["string", "null"]},
+        "referrer": {"type": ["string", "null"]},
+        "http_headers": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/httpHeader"}
+        },
+        "body_length": {"type": ["integer", "null"], "minimum": 0},
+        "version": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "httpResponse": {
+      "type": "object",
+      "required": ["code"],
+      "properties": {
+        "code": {"type": "integer", "minimum": 100, "maximum": 599},
+        "length": {"type": ["integer", "null"], "minimum": 0},
+        "content_type": {"type": ["string", "null"]},
+        "http_headers": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/httpHeader"}
+        }
+      },
+      "additionalProperties": true
+    },
+    "dnsQuery": {
+      "type": "object",
+      "required": ["hostname", "type"],
+      "properties": {
+        "hostname": {"type": "string", "minLength": 1},
+        "type": {"type": "string", "minLength": 1},
+        "class": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "dnsAnswer": {
+      "type": "object",
+      "required": ["rdata"],
+      "properties": {
+        "rdata": {"type": "string", "minLength": 1},
+        "ttl": {"type": ["integer", "null"], "minimum": 0},
+        "type": {"type": ["string", "null"]},
+        "class": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "tlsCertificate": {
+      "type": "object",
+      "properties": {
+        "subject": {"type": ["string", "null"]},
+        "issuer": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "tls": {
+      "type": "object",
+      "required": ["version"],
+      "properties": {
+        "sni": {"type": ["string", "null"]},
+        "version": {"type": ["string", "null"]},
+        "cipher": {"type": ["string", "null"]},
+        "ja3_hash": {"type": ["string", "null"]},
+        "ja3s_hash": {"type": ["string", "null"]},
+        "certificate": {"$ref": "#/$defs/tlsCertificate"}
+      },
+      "additionalProperties": true
+    },
+    "findingInfo": {
+      "type": "object",
+      "required": ["uid", "title"],
+      "properties": {
+        "uid": {"type": "string", "minLength": 1},
+        "title": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": true
+    },
+    "probeZeek": {
+      "type": "object",
+      "properties": {
+        "orig_bytes": {"type": ["integer", "null"], "minimum": 0},
+        "resp_bytes": {"type": ["integer", "null"], "minimum": 0},
+        "orig_pkts": {"type": ["integer", "null"], "minimum": 0},
+        "resp_pkts": {"type": ["integer", "null"], "minimum": 0},
+        "duration": {"type": ["number", "null"], "minimum": 0},
+        "proto": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "probeHttp": {
+      "type": "object",
+      "properties": {
+        "request_body": {"type": ["string", "null"]},
+        "response_body": {"type": ["string", "null"]},
+        "response_mime_type": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "probeTls": {
+      "type": "object",
+      "properties": {
+        "validation_status": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "probeFile": {
+      "type": "object",
+      "required": ["tx_hosts", "rx_hosts"],
+      "properties": {
+        "fuid": {"type": ["string", "null"]},
+        "name": {"type": ["string", "null"]},
+        "mime_type": {"type": ["string", "null"]},
+        "size": {"type": ["integer", "null"], "minimum": 0},
+        "hashes": {
+          "type": "object",
+          "properties": {
+            "md5": {"type": ["string", "null"]},
+            "sha1": {"type": ["string", "null"]},
+            "sha256": {"type": ["string", "null"]}
+          },
+          "additionalProperties": true
+        },
+        "tx_hosts": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        },
+        "rx_hosts": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        },
+        "conn_uids": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        }
+      },
+      "additionalProperties": true
+    },
+    "probeSuricata": {
+      "type": "object",
+      "properties": {
+        "signature_id": {"type": ["integer", "null"], "minimum": 0},
+        "rev": {"type": ["integer", "null"], "minimum": 0},
+        "category": {"type": ["string", "null"]},
+        "action": {"type": ["string", "null"]},
+        "payload": {"type": ["string", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "probe": {
+      "type": "object",
+      "properties": {
+        "zeek": {"$ref": "#/$defs/probeZeek"},
+        "http": {"$ref": "#/$defs/probeHttp"},
+        "tls": {"$ref": "#/$defs/probeTls"},
+        "file": {"$ref": "#/$defs/probeFile"},
+        "suricata": {"$ref": "#/$defs/probeSuricata"},
+        "oracle": {"type": "object"},
+        "es": {"type": "object"}
+      },
+      "additionalProperties": true
+    },
+    "zeekConnPayload": {
+      "allOf": [
+        {"$ref": "#/$defs/commonPayload"},
+        {
+          "type": "object",
+          "required": [
+            "src_endpoint",
+            "dst_endpoint",
+            "connection_info",
+            "traffic",
+            "start_time"
+          ],
+          "properties": {
+            "class_uid": {"const": 4001},
+            "class_name": {"const": "Network Activity"},
+            "category_uid": {"const": 4},
+            "category_name": {"const": "Network Activity"},
+            "type_uid": {"const": 400100},
+            "activity_id": {"const": 0},
+            "severity_id": {"const": 0},
+            "src_endpoint": {"$ref": "#/$defs/endpoint"},
+            "dst_endpoint": {"$ref": "#/$defs/endpoint"},
+            "connection_info": {"$ref": "#/$defs/connectionInfoRequiredProto"},
+            "traffic": {"$ref": "#/$defs/traffic"},
+            "start_time": {"type": "integer", "minimum": 0},
+            "end_time": {"type": ["integer", "null"], "minimum": 0}
+          }
+        }
+      ]
+    },
+    "zeekDnsPayload": {
+      "allOf": [
+        {"$ref": "#/$defs/commonPayload"},
+        {
+          "type": "object",
+          "required": ["src_endpoint", "dst_endpoint", "query", "rcode"],
+          "properties": {
+            "class_uid": {"const": 4003},
+            "class_name": {"const": "DNS Activity"},
+            "category_uid": {"const": 4},
+            "category_name": {"const": "Network Activity"},
+            "type_uid": {"const": 400300},
+            "activity_id": {"const": 0},
+            "severity_id": {"const": 0},
+            "src_endpoint": {"$ref": "#/$defs/endpoint"},
+            "dst_endpoint": {"$ref": "#/$defs/endpoint"},
+            "query": {"$ref": "#/$defs/dnsQuery"},
+            "rcode": {"type": "string", "minLength": 1},
+            "answers": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/dnsAnswer"}
+            },
+            "transaction_id": {"type": ["integer", "null"], "minimum": 0},
+            "connection_info": {"$ref": "#/$defs/connectionInfo"}
+          }
+        }
+      ]
+    },
+    "zeekHttpPayload": {
+      "allOf": [
+        {"$ref": "#/$defs/commonPayload"},
+        {
+          "type": "object",
+          "required": ["src_endpoint", "dst_endpoint", "http_request"],
+          "properties": {
+            "class_uid": {"const": 4002},
+            "class_name": {"const": "HTTP Activity"},
+            "category_uid": {"const": 4},
+            "category_name": {"const": "Network Activity"},
+            "type_uid": {"const": 400200},
+            "activity_id": {"const": 0},
+            "severity_id": {"const": 0},
+            "src_endpoint": {"$ref": "#/$defs/endpoint"},
+            "dst_endpoint": {"$ref": "#/$defs/endpoint"},
+            "connection_info": {"$ref": "#/$defs/connectionInfo"},
+            "http_request": {"$ref": "#/$defs/httpRequest"},
+            "http_response": {"$ref": "#/$defs/httpResponse"}
+          }
+        }
+      ]
+    },
+    "zeekSslPayload": {
+      "allOf": [
+        {"$ref": "#/$defs/commonPayload"},
+        {
+          "type": "object",
+          "required": ["src_endpoint", "dst_endpoint", "connection_info"],
+          "properties": {
+            "class_uid": {"const": 4001},
+            "class_name": {"const": "Network Activity"},
+            "category_uid": {"const": 4},
+            "category_name": {"const": "Network Activity"},
+            "type_uid": {"const": 400100},
+            "activity_id": {"const": 0},
+            "severity_id": {"const": 0},
+            "src_endpoint": {"$ref": "#/$defs/endpoint"},
+            "dst_endpoint": {"$ref": "#/$defs/endpoint"},
+            "connection_info": {"$ref": "#/$defs/sslConnectionInfo"},
+            "tls": {"$ref": "#/$defs/tls"}
+          }
+        }
+      ]
+    },
+    "zeekFilesPayload": {
+      "allOf": [
+        {"$ref": "#/$defs/commonPayload"},
+        {
+          "type": "object",
+          "anyOf": [
+            {"required": ["src_endpoint"]},
+            {"required": ["dst_endpoint"]}
+          ],
+          "required": ["initiator_id", "probe"],
+          "properties": {
+            "class_uid": {"const": 4001},
+            "class_name": {"const": "Network Activity"},
+            "category_uid": {"const": 4},
+            "category_name": {"const": "Network Activity"},
+            "type_uid": {"const": 400100},
+            "activity_id": {"const": 0},
+            "severity_id": {"const": 0},
+            "src_endpoint": {"$ref": "#/$defs/endpoint"},
+            "dst_endpoint": {"$ref": "#/$defs/endpoint"},
+            "connection_info": {"$ref": "#/$defs/connectionInfo"},
+            "initiator_id": {"const": 0},
+            "probe": {
+              "type": "object",
+              "required": ["file"],
+              "properties": {
+                "file": {"$ref": "#/$defs/probeFile"}
+              },
+              "additionalProperties": true
+            }
+          }
+        }
+      ]
+    },
+    "suricataAlertPayload": {
+      "allOf": [
+        {"$ref": "#/$defs/commonPayload"},
+        {
+          "type": "object",
+          "required": ["finding_info"],
+          "properties": {
+            "class_uid": {"const": 2004},
+            "class_name": {"const": "Detection Finding"},
+            "category_uid": {"const": 2},
+            "category_name": {"const": "Findings"},
+            "type_uid": {"const": 200400},
+            "activity_id": {"const": 0},
+            "severity_id": {"type": "integer", "minimum": 0, "maximum": 5},
+            "finding_info": {"$ref": "#/$defs/findingInfo"},
+            "src_endpoint": {"$ref": "#/$defs/endpoint"},
+            "dst_endpoint": {"$ref": "#/$defs/endpoint"}
+          }
+        }
+      ]
+    }
+  }
+}

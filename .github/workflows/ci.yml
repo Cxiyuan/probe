@@ -499,6 +499,42 @@ jobs:
           fi
           echo "Zeek scripts and tooling validated; image/plugin smoke remains in zeek-ndpi.yml"
 
+  contract-tests:
+    name: contract-tests (OCSF 1.10.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: src/contracts/ocsf-v1/tools
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install --quiet -r src/contracts/ocsf-v1/requirements.txt pytest==8.3.4
+      - name: Contract tests (schema, mapping, validator, mock consumer)
+        run: |
+          set -euo pipefail
+          python -m pytest src/contracts/ocsf-v1/tests -q
+      - name: Validator CLI accepts all event fixtures
+        run: |
+          set -euo pipefail
+          for event in src/contracts/ocsf-v1/fixtures/events/*.json; do
+            python -m probe_ocsf.cli validate "${event}" >/dev/null
+          done
+          echo "all event fixtures passed the executable validator"
+      - name: Mock consumer consumes both topics
+        run: |
+          set -euo pipefail
+          python -m probe_ocsf.cli consume \
+            --topics-dir src/contracts/ocsf-v1/fixtures/topics | tee contract-report.json
+          python -c 'import json; report=json.load(open("contract-report.json")); assert report["ok"]; assert len(report["topics"]) == 2'
+
   dispatch-repeat:
     # item 305：dispatch 单测历史上的挂死不可复现，单独压测 20 轮作为证据。
     # 只跑 dispatch 一个测试；--timeout 120 保证挂起快速失败并指名用例。

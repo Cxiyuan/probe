@@ -1,0 +1,19 @@
+{
+  "ts": 1798202096.789,
+  "uid": "C1",
+  "id": {
+    "orig_h": "10.0.0.1",
+    "orig_p": 51515,
+    "resp_h": "10.0.0.2",
+    "resp_p": 443
+  },
+  "proto": "tcp",
+  "duration": 1.5,
+  "orig_bytes": 1200,
+  "resp_bytes": 3400,
+  "orig_pkts": 12,
+  "resp_pkts": 14,
+  "history": "ShADadFf",
+  "missed_bytes": 0,
+  "community_id": "1:abcdef"
+}

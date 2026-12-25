@@ -1,0 +1,9 @@
+{
+  "ts": 1798202096.789,
+  "uid": "C6",
+  "proto": "tcp",
+  "orig_bytes": 10,
+  "resp_bytes": 20,
+  "history": "S",
+  "community_id": "1:fallback"
+}
