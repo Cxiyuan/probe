@@ -797,23 +797,32 @@ class Env:
             pass
 
     def prime_capture(self, probe: Probe) -> None:
-        """Send one warm-up frame and wait until the probe counts it.
+        """Send one warm-up frame and wait until the probe has processed it.
 
         The very first frame on a freshly started probe can be lost while the
         capture path settles (observed once in CI: the first injected frame of
         the main scene was missing from an otherwise intact capture). The
-        warm-up uses a 5-tuple outside every measured flow and an IP ID outside
-        every asserted range, so it primes the path without touching any
-        assertion. It is retried because the loss, when it happens, affects the
-        first frame.
+        warm-up uses a source port outside every measured flow and an IP ID
+        outside every asserted range. Its destination port matches the rule
+        the scenarios add later, so the filter decision is the same whether the
+        frame is processed before or after that rule is installed; waiting for
+        ``matched`` keeps the warm-up out of the measured ``matched`` /
+        ``filtered_out`` deltas.
         """
-        warmup = build_udp_frame(CLIENT_IP, SERVER_IP, 49999, 49999, 1,
+        warmup = build_udp_frame(CLIENT_IP, SERVER_IP, 49999, SERVER_PORT, 1,
                                  "startup:warmup")
 
         def attempt() -> bool:
-            self.send([warmup])
-            time.sleep(0.02)
-            return stats_counter(probe.stats(), "captured") >= 1
+            stats = probe.stats()
+            if stats_counter(stats, "captured") < 1:
+                # Retry only while the path has not seen any frame; once the
+                # warm-up is captured, poll (without re-sending) until the
+                # filter decision is recorded.
+                self.send([warmup])
+                time.sleep(0.02)
+                stats = probe.stats()
+            return (stats_counter(stats, "captured") >= 1
+                    and stats_counter(stats, "matched") >= 1)
 
         wait_for("capture path warm-up frame", attempt, timeout=10.0)
 
@@ -2063,12 +2072,17 @@ def scenario_spool_queue_drop(env: Env) -> None:
     probe = env.start_probe("queue_drop", spool)
     env.add_rule(probe)
     # The startup warm-up (72-byte pcap record) fits the 1024-byte queue and
-    # is written; wait for it to leave the queue so the measured 1442-byte
-    # frames are the only submits this scenario counts.
-    wait_for(
-        "startup warm-up frame to leave the spool queue",
-        lambda: probe.stats()["spool"].get("frames_written", 0) >= 1, timeout=10.0,
-    )
+    # is written; wait for its submit outcome to settle so the measured
+    # 1442-byte frames are the only submits this scenario counts.
+    def warmup_settled() -> bool:
+        spool_stats = probe.stats()["spool"]
+        return (spool_stats.get("queue_depth", 0) == 0
+                and spool_stats.get("frames_written", 0)
+                + spool_stats.get("queue_drops", 0)
+                + spool_stats.get("degraded_drops", 0) >= 1)
+
+    wait_for("startup warm-up frame to settle in the spool", warmup_settled,
+             timeout=10.0)
     base = probe.stats()
     frames = [build_udp_frame(CLIENT_IP, SERVER_IP, CLIENT_SPORT, SERVER_PORT, 11000 + index,
                               f"queue:{index:03d}", payload_size=1400) for index in range(200)]
