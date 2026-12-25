@@ -13,11 +13,14 @@
 ## 当前实测（随 CI 更新）
 
 - `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
-- 306 个测试通过，总覆盖率 93.21%（门禁 65%）；`routes/logs.py`（78 行，含并发名额）、
-  `routes/config.py`（144 行，含 `_content_bytes`）与 `manger/static_ui.py` 仍为 100%，
-  `journal_stream.py` 94%、`helper_client.py` 95%、`store.py` 98%。
-- 证据：run 51784910053（push）与 run 51784915791（pull_request），head `6ff34a7`，
-  2026-12-25，含 W15 SSE 并发上限（AC-91）。上一批：run 51776717528 / 51777147311
+- 321 个测试通过，总覆盖率 93.87%（2463 行 / 151 未覆盖，`--cov` 显示 94%；门禁 65%）；
+  `routes/config.py`（145 行）、`routes/logs.py`（79 行，含并发名额）、`routes/system.py`
+  （21 行）、`manger/schemas.py`（233 行，含全部响应模型）与 `manger/static_ui.py` 为 100%，
+  `routes/rules.py` 96%、`routes/overview.py` 97%、`journal_stream.py` 94%、
+  `helper_client.py` 95%、`store.py` 98%。
+- 证据：run 51806111981（push）与 run 51806153437（pull_request），head `203e705`，
+  2026-12-25，含 W17 BFF 自有端点建模（AC-92）。上一批：run 51784910053 / 51784915791
+  （W15 SSE 并发上限，AC-91）、51776717528 / 51777147311
   （W12 QA S2，AC-87..AC-89）、51765843532 / 51765848596（W8 日志 SSE T-3A）、
   51755525764 / 51755533034（W7 加固 T-69）、51751891031 / 51751896658（配置写路径 T-36..T-38）、
   51606170874（T.2 P0 加固）、51605069854（鉴权边界）。
@@ -194,3 +197,9 @@
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
 | AC-91 | `GET /api/ui/v1/logs/stream` 有**全局**并发上限 `MANGER_LOG_STREAM_MAX`（默认 4，校验 1..32，`--check` 的 `logs.stream_max` 回显）：名额满时返回普通 JSON `429 too_many_streams`，message 含上限与当前活动数（`max N`/`active M`），且**不启动** journalctl；名额在启动失败 `503 logs_unavailable`、启动时意外异常/取消、流正常结束、客户端断开时都归还（不泄漏、重复 release 不会把上限“还”大）；`GET /settings` 的 `logs` 段给出 `stream_max` 与 `active_streams`（`source`/`unit`/`limit_max`/`query_max_len` 不变） | `tests/test_logs.py::test_logs_stream_rejects_when_slot_taken`、`test_logs_stream_start_failure_releases_slot`、`test_logs_stream_unexpected_start_error_releases_slot`、`test_stream_slot_helpers_guard_double_release`、`tests/test_settings.py::test_validate_rejects_bad_log_stream_max`、`tests/test_settings_api.py::test_settings_shape` |
+
+## Q. W17 BFF 自有端点建模（T-73）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-92 | BFF **自有**响应的 2xx 全部是具名模型：`GET /rules`→`RulesResponse`、`POST /rules`（仍 201）与 `GET`/`PUT /rules/{rule_id}`→`RuleResponse`、`GET /rules/export`→`ExportDocument`、`POST /rules/import`→`ImportResult`（逐条 `ImportItemResult`/`ImportItemError`）、`POST /rules/delete` 与 `DELETE /rules/{rule_id}`→`DeleteResult`、`GET /logs`→`LogsResponse`（`LogEntry`）、`GET /stats/history`→`HistoryResponse`（`StatsSample` 与 `sampler.StatsSample.to_dict()` 逐字段一致）、`GET /system`→`SystemState`（`SystemBffInfo`/`SystemProbeInfo`，`unit`/`process` 可为 null 但仍具名）、`GET /settings`→`SettingsResponse`（bff/probe/security/sampler/logs 六段 + 具名 `Capability` 列表）、`POST /system/restart`→`RestartResponse`、`GET /healthz`→`HealthzResponse`；这些 2xx 的 schema 是 `$ref` → `components.schemas`，`properties` 非空且不是整段 `additionalProperties`，模型名稳定；字段集合与现行响应逐字段一致（响应体不变，FastAPI 按模型过滤，漏字段由既有响应用例打红）。`GET /logs/stream` 只声明 `text/event-stream`，不挂 JSON 模型；**探针透传**的 `GET /stats`、`GET /engines`、`GET /config` 保持自由 dict（BFF 不复制 probe 契约）。`ui/` 与 `schema.d.ts` 不在本 PR 同步 | `tests/test_openapi_models_more.py::test_own_endpoints_use_named_response_models`、`test_created_rule_documents_201_and_keeps_the_envelope`、`test_import_result_models_every_item`、`test_nested_responses_are_modelled`、`test_system_and_logs_nested_models`、`test_history_samples_mirror_the_sampler`、`test_probe_passthrough_endpoints_stay_free_form`、`test_logs_stream_is_documented_as_sse`、`test_models_declared_in_components`、`test_own_endpoints_are_all_registered` |
