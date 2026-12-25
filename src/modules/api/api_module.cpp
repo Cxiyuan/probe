@@ -376,23 +376,25 @@ bool json_string_field(const Json& object, const char* key, std::string& out) {
 }
 
 struct ConnectorObservation {
-    bool enabled = false;
-    std::string state = "unknown";  // A / C / unknown / unavailable
-    bool stale = true;
-    bool has_epoch = false;
+    // 字段顺序按 clang-analyzer-optin.performance.Padding 的最优布局排列
+    // （大字段/字符串在前，bool/enum 聚在尾部），避免结构体填充。
     std::uint64_t epoch = 0;
-    bool has_pid = false;
     std::int64_t pid = 0;
-    bool has_updated_at = false;
     std::int64_t updated_at_ms = 0;
-    bool has_age = false;
     std::int64_t age_ms = 0;
-    bool has_reason = false;
+    std::string state = "unknown";  // A / C / unknown / unavailable
     std::string reason;
     std::string last_state;  // 文件里报告过的 A/C（即使已 stale/不可信）
     std::string detail;
-    LogLevel audit_level = LogLevel::kDebug;
     std::string audit;
+    bool enabled = false;
+    bool stale = true;
+    bool has_epoch = false;
+    bool has_pid = false;
+    bool has_updated_at = false;
+    bool has_age = false;
+    bool has_reason = false;
+    LogLevel audit_level = LogLevel::kDebug;
 };
 
 ConnectorObservation observe_connector_state(const ConnectorStateConfig& config) {
