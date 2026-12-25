@@ -5,6 +5,16 @@
 
 正文上限是 48 KiB（按 UTF-8 字节）：helper 的单帧上限是 64 KiB，正文嵌进
 JSON 字符串后还要算转义开销，所以 BFF 在 64 KiB 之下留出 16 KiB 余量。
+
+两道「正文大小」闸门不要搞混：
+
+* BFF 的 48 KiB（``MAX_DRAFT_BYTES``）：写草稿/校验之前就拒，同时受 helper 帧上限
+  与草稿表存储约束；
+* helper 自己的 ``max_content_bytes``：由 helper 的帧上限推导，可能被运维通过
+  ``HELPER_MAX_FRAME_BYTES`` 调到**小于 1 MiB**。默认帧上限 64 KiB 时它仍远大于
+  48 KiB，所以「BFF 放行的正文」一定能过 helper 的内容闸门；即使运维把 helper 的
+  帧上限压到 48 KiB 以下，helper 也只回 ``invalid_content``（BFF → ``400 invalid_draft``），
+  既不截断也不落盘，语义仍然安全。
 """
 
 from __future__ import annotations
@@ -37,7 +47,9 @@ router = APIRouter(
     dependencies=[Depends(require_csrf)],
 )
 
-# helper 的帧上限是 64 KiB；正文 48 KiB 给 JSON 转义与帧头留余量。
+# helper 的帧上限默认 64 KiB；正文 48 KiB 给 JSON 转义与帧头留余量。
+# helper 侧的内容闸门（max_content_bytes）由它的帧上限推导、可能小于 1 MiB，但默认
+# 帧上限下仍远大于 48 KiB：BFF 通过 = 正文不会被 helper 的内容上限挡住。
 MAX_DRAFT_BYTES = 48 * 1024
 # revision 只接受 64 位小写 sha256 hex（与 helper 的 is_revision 一致）。
 _REVISION_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -264,7 +276,13 @@ async def apply_config(request: Request, body: ApplyBody) -> dict[str, Any]:
             404, "draft_not_found", f"config draft {body.revision} does not exist"
         )
     params: dict[str, Any] = {"content": row.content, "restart": body.restart}
-    # 空串表示「没有基线」，helper 只接受 64 位 hex，直接省略而不是送一个必错的值。
+    # 空串表示「没有基线」：冻结的 BFF 契约（AC-76 / UI 用 revisions.active）把
+    # expected_revision="" 当「不加乐观锁」，UI 的 mock 也是这个口径。
+    #
+    # helper 新语义把 "" 理解成「目标不存在」（会真做一次冲突判定），老版本则按非法
+    # revision 回 400 invalid_params。两代 helper 的共同子集是「省略字段」，所以这里
+    # 省略而不是送空串：既不会在旧 helper 上变成 400，也不会把「无基线」升级成
+    # 「必须不存在」——那会让 UI 在空 active 上收到没预期的 409。
     if body.expected_revision:
         params["expected_revision"] = body.expected_revision
     result = await _call_helper(state, "config.apply", params, apply_path=True)

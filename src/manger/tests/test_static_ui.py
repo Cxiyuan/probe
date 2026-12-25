@@ -10,17 +10,30 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import HTTPException
+from fastapi.responses import FileResponse
 from fastapi.testclient import TestClient
 
 from manger.__main__ import main
 from manger.app import create_app
 from manger.probe_client import ProbeClient
 from manger.settings import Settings
-from manger.static_ui import INDEX_FILE, UiPathConvertor, resolve_target, resolve_ui_root
+from manger.static_ui import (
+    INDEX_FILE,
+    UiPathConvertor,
+    is_api_path,
+    path_segments,
+    resolve_target,
+    resolve_ui_root,
+    static_response,
+)
 from tests.conftest import ADMIN_PASSWORD, API, CSRF_HEADER, FakeProbe
 
 INDEX_HTML = "<!doctype html><html><body><div id='root'>probe-ui</div></body></html>"
 APP_JS = "console.log('probe-ui');"
+# TestClient 的 base_url；测试里手动拼绝对 URL，避免 httpx 把 ``//api/x`` 当成
+# 协议相对地址（那样打到的是 ``/x``，根本没覆盖到静态入口）。
+TEST_HOST = "testserver"
 
 
 def build_ui(root: Path) -> Path:
@@ -133,6 +146,104 @@ def test_unknown_api_path_is_json_404(
     assert response.json()["error"]["code"] == "not_found"
     assert bare_api.status_code == 404
     assert bare_api.json()["error"]["code"] == "not_found"
+
+
+def test_api_lookalike_paths_are_json_404(
+    settings: Settings, fake_probe: FakeProbe, tmp_path: Path
+) -> None:
+    """大小写 / ``.`` / 重复斜杠的 API 拼写不得掉进 SPA fallback。
+
+    路由正则只排除全小写 ``api/``；这些变体会匹配到静态路由，所以必须在静态
+    入口归一化后回 JSON 404。``/%2e/...`` 由 httpx 解码成 ``/./...``，用来覆盖
+    “字面 ``.`` 段”之后 handler 实际看到的路径。
+    """
+
+    ui = build_ui(tmp_path / "ui")
+    with ui_client(settings, fake_probe, str(ui)) as client:
+        responses = {
+            path: client.get(httpx.URL(f"http://{TEST_HOST}{path}"))
+            for path in (
+                "/API/x",
+                "/API",
+                "/Api/healthz",
+                "/%2e/api/x",
+                "/%2E/API/x",
+                "//api/x",
+                "//API/x",
+            )
+        }
+    for path, response in responses.items():
+        assert response.status_code == 404, path
+        assert response.headers["content-type"].startswith("application/json"), path
+        assert response.json()["error"]["code"] == "not_found", path
+        assert "probe-ui" not in response.text, path
+
+
+def test_spa_paths_survive_api_normalisation(
+    settings: Settings, fake_probe: FakeProbe, tmp_path: Path
+) -> None:
+    """归一化只针对 API 前缀：普通 SPA 路径还是 index，assets 还是文件。"""
+
+    ui = build_ui(tmp_path / "ui")
+    with ui_client(settings, fake_probe, str(ui)) as client:
+        rules = client.get("/rules")
+        nested = client.get("/rules/42/detail")
+        asset = client.get("/assets/app.js")
+    for response in (rules, nested):
+        assert response.status_code == 200
+        assert "probe-ui" in response.text
+        assert response.headers["content-type"].startswith("text/html")
+    assert asset.status_code == 200
+    assert asset.text == APP_JS
+
+
+def test_api_lookalike_never_reads_index_from_disk(tmp_path: Path) -> None:
+    """直接打静态入口：字面 ``./api/x`` / ``//api/x`` 都是 404，不读 index。"""
+
+    root = build_ui(tmp_path / "ui").resolve()
+    index = str(root / INDEX_FILE)
+    for path in ("./api/x", "//api/x", "API/x", "api", "api/x"):
+        with pytest.raises(HTTPException) as excinfo:
+            static_response(root, "GET", path)
+        assert excinfo.value.status_code == 404, path
+    # 非 API 前缀（含 ``apis`` 这种近似）继续走 SPA fallback。
+    for path in ("./rules", "apis/x"):
+        response = static_response(root, "GET", path)
+        assert isinstance(response, FileResponse), path
+        assert response.path == Path(index), path
+    # 目录里没有 index.html 时同样是 404，不能变成 500。
+    bare = tmp_path / "no-index"
+    bare.mkdir()
+    with pytest.raises(HTTPException) as excinfo:
+        static_response(bare.resolve(), "GET", "missing.js")
+    assert excinfo.value.status_code == 404
+
+
+def test_is_api_path_normalises_before_comparing() -> None:
+    for path in (
+        "api",
+        "api/rules",
+        "/api/rules",
+        "//api/rules",
+        "API/rules",
+        "/Api/",
+        "./api/rules",
+        "/./API/rules",
+        "\\api\\rules",
+    ):
+        assert is_api_path(path) is True, path
+    for path in (
+        "",
+        "/",
+        "rules",
+        "apis/x",
+        "assets/api.js",
+        "./rules",
+        "a/api",
+        "a/./api",
+    ):
+        assert is_api_path(path) is False, path
+    assert path_segments("//a/./b//") == ["a", "b"]
 
 
 def test_overview_still_requires_session(

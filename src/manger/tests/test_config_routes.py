@@ -15,7 +15,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from manger.app import create_app
+from manger.helper_client import MAX_REQUEST_FRAME_BYTES
 from manger.probe_client import ProbeClient
+from manger.routes.config import MAX_DRAFT_BYTES as MAX_DRAFT_LIMIT
 from manger.routes.deps import state_of
 from manger.settings import Settings
 from tests.conftest import ADMIN_PASSWORD, API, CONFIG_PAYLOAD, CSRF_HEADER, FakeProbe
@@ -335,6 +337,60 @@ def test_validate_rejects_content_that_overflows_helper_frame(
     assert fake_helper.calls("config.validate_content") == []
 
 
+def test_helper_content_limit_maps_to_invalid_draft(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
+) -> None:
+    """helper 的 max_content_bytes 可能小于 1 MiB（运维调低帧上限）。
+
+    BFF 不去猜 helper 的运行时上限：helper 回 ``invalid_content`` 就映射成
+    ``400 invalid_draft``，detail 保留 helper code/message，不落盘、不静默截断。
+    """
+
+    message = "content must be at most 32768 bytes, got 40000"
+    fake_helper.errors["config.validate_content"] = ("invalid_content", message)
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"content": DRAFT_CONTENT},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_draft"
+    assert error["message"] == message
+    assert error["detail"]["helper_code"] == "invalid_content"
+    assert error["detail"]["helper_message"] == message
+
+
+def test_boundary_draft_passes_helper_frame_and_content_gates(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
+) -> None:
+    """恰好 48 KiB 的正文必须能同时过 BFF 闸门与 helper 的帧/内容上限。
+
+    helper 的 ``max_content_bytes`` 由它的帧上限推导（可能 < 1 MiB），默认 64 KiB 帧下
+    仍大于 48 KiB。这里把「BFF 上限 + 16 KiB 余量 = helper 帧上限」写成断言，防止以后
+    把 MAX_DRAFT_BYTES 调大后正文在 helper 侧才被拒。
+    """
+
+    assert MAX_DRAFT_BYTES == MAX_DRAFT_LIMIT
+    assert MAX_REQUEST_FRAME_BYTES - MAX_DRAFT_BYTES == 16 * 1024
+    skeleton = json.dumps({"blob": ""}, indent=2, ensure_ascii=False)
+    padding = MAX_DRAFT_BYTES - len(skeleton.encode("utf-8"))
+    exact = json.dumps({"blob": "x" * padding}, indent=2, ensure_ascii=False)
+    assert len(exact.encode("utf-8")) == MAX_DRAFT_BYTES
+
+    draft = draft_of(config_client, config_csrf, exact)
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"revision": draft["revision"]},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["valid"] is True
+    sent = fake_helper.params_of("config.validate_content")
+    assert len(sent) == 1
+    assert len(sent[0]["content"].encode("utf-8")) == MAX_DRAFT_BYTES
+
+
 def test_validate_config_invalid_maps_to_422_with_stderr(
     config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
 ) -> None:
@@ -432,7 +488,13 @@ def test_apply_uses_draft_and_keeps_it(
 def test_apply_omits_empty_expected_revision(
     config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
 ) -> None:
-    # W6 把 revisions.active（可能是空串）直接当 expected_revision 传；空串不是 hex，省略。
+    """空串 = 「无基线」：省略字段，不送空串。
+
+    W6 把 ``revisions.active``（可能是空串）直接当 expected_revision 传。helper 新语义
+    把 ``""`` 当作「目标不存在」，老版本则当非法 revision（400 invalid_params）；两代
+    都接受「省略字段」，所以 BFF 只省略、不送空串（写入口径见 AC-76 与 UI 的 mock）。
+    """
+
     draft = draft_of(config_client, config_csrf)
     response = config_client.post(
         f"{API}/config/apply",
@@ -446,6 +508,34 @@ def test_apply_omits_empty_expected_revision(
     assert response.status_code == 200
     assert fake_helper.params_of("config.apply") == [
         {"content": draft["content"], "restart": False}
+    ]
+
+
+def test_apply_forwards_nonempty_expected_revision_verbatim(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
+) -> None:
+    """非空 expected_revision 原样透传：格式权威是 helper，BFF 不重写也不预判。"""
+
+    fake_helper.errors["config.apply"] = (
+        "invalid_params",
+        "expected_revision must be 64 lowercase hex characters",
+    )
+    draft = draft_of(config_client, config_csrf)
+    response = config_client.post(
+        f"{API}/config/apply",
+        json={
+            "revision": draft["revision"],
+            "expected_revision": "ABCDEF",
+            "restart": False,
+        },
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_argument"
+    assert error["detail"]["helper_code"] == "invalid_params"
+    assert fake_helper.params_of("config.apply") == [
+        {"content": draft["content"], "restart": False, "expected_revision": "ABCDEF"}
     ]
 
 

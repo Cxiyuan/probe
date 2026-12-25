@@ -156,3 +156,10 @@
 | AC-80 | `capabilities` 中 `view_config/edit_config/apply_config/restart_probe` 均 `available=true` 且给出 BFF 路径（helper 依赖由运行时 503 表达） | `tests/test_settings_api.py::test_settings_capability_matrix` |
 | AC-81 | `POST /system/restart` 透传 helper `{unit,exit_code,stderr_tail}`；helper `unsupported` → `501 helper_unsupported` 且 message 保留开关说明 | `test_restart_probe_passthrough`、`test_restart_unsupported_maps_to_501` |
 | AC-82 | `GET /config` 从 overview 移到 `routes/config.py` 后契约不变（仍透传 `config/effective`），OpenAPI 中只注册一次，总操作数 30 | `test_effective_config_passthrough`、`tests/test_contract.py::test_openapi_has_p0_endpoints` |
+
+## L. W7 加固（静态托管的 API 前缀 + helper 语义对齐）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-83 | 静态托管对 API 前缀做路径归一化（折叠空段/`.`、首段大小写不敏感）：`/API/x`、`/./api/x`、`//api/x` 一律 JSON `404 not_found`，不得回 `index.html`；全小写 `/api/**` 的路由排除、307/405、未知路径 404 语义不变；普通 SPA 路径（`/rules`）与 `assets/*` 仍正常 | `test_api_lookalike_paths_are_json_404`、`test_api_lookalike_never_reads_index_from_disk`、`test_is_api_path_normalises_before_comparing`、`test_spa_paths_survive_api_normalisation`、`test_unknown_api_path_is_json_404`、`test_spa_fallback_serves_index` |
+| AC-84 | 配置路由兼容 helper 的两个边界语义：`expected_revision=""`（目标不存在）只省略不送空串（两代 helper 都接受的唯一写法），非空值原样透传；恰 48 KiB 正文能过 BFF 闸门与 helper 帧/内容上限，helper 的 `max_content_bytes` 小于 1 MiB 时其 `invalid_content` 映射成 `400 invalid_draft`（带 `detail.helper_code`） | `test_apply_omits_empty_expected_revision`、`test_apply_forwards_nonempty_expected_revision_verbatim`、`test_boundary_draft_passes_helper_frame_and_content_gates`、`test_helper_content_limit_maps_to_invalid_draft` |

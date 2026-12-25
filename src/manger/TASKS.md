@@ -130,6 +130,14 @@
       冒烟 / `pytest`），265 个测试、总覆盖率 91.40%；新代码 `routes/config.py` 100%、
       `helper_client.py` 95%、`store.py` 98%。run 51751891031（push）/ 51751896658（PR）。
 - [ ] T-3A BFF `GET /logs/stream`（SSE，journald `--follow`）。
+- [x] T-69（W7 加固，PR #88 追加）：
+      1. 静态入口先归一化路径再判 API 前缀（`manger/static_ui.py::is_api_path`）：
+         `/API/x`、`/./api/x`、`//api/x` 以前会落进 SPA 返回 `index.html`，现在一律
+         JSON 404；全小写 `/api/**`、307/405、普通 SPA 路径行为不变（AC-83）。
+      2. 配置路由与 helper 新语义对齐：`expected_revision=""` 只省略不送空串（新 helper
+         当「目标不存在」、老版本回 400，仅「省略」两代都接受）；恰好 48 KiB 正文仍能
+         过 helper 的帧/内容上限，helper `max_content_bytes` < 1 MiB 时的 `invalid_content`
+         映射成 `400 invalid_draft`（AC-84）。不改端点/字段/错误码。
 
 ## T.6 探针侧状态（外部依赖，不在本分支实现）
 
@@ -185,7 +193,7 @@
       `index.html` 为 `no-cache`、`assets/*` 长缓存，静态响应不带 Cookie；目录缺失或无
       `index.html` 只告警降级，`--check` 回显 `ui_dir` 且不建目录。
       187 个测试、总覆盖率 90.26%（门禁 65%），ruff/mypy/compileall/`--check` 冒烟全过
-      （run 51725046025，PR #81）。
+      （run 51725046025，PR #81）。W7 追加 T-69 的路径归一化硬化（AC-83）。
 - [x] T-67 OpenAPI 类型生成与漂移检查：`ui/scripts/sync-openapi.mjs` + `openapi-contract`
       job（临时起 BFF 重新生成 `src/api/schema.d.ts`，`git diff --exit-code`），PR #82。
 - [x] T-68 Playwright 五闭环 e2e 与截图产物：6 条用例（chromium，MSW）+ 截图/report

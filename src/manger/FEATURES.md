@@ -107,6 +107,11 @@ BFF → root helper 的映射（白名单，无通配）：
 JSON 字符串后还要算转义开销。BFF 只存规范化后的 `json.dumps(obj, indent=2, ensure_ascii=False)`，
 `revision = sha256(规范化文本)`，同内容幂等。应用成功后保留草稿（便于再校验/回滚展示）。
 
+helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推导，可被
+`HELPER_MAX_FRAME_BYTES` 调到**小于 1 MiB**）：默认 64 KiB 帧下它仍远大于 48 KiB，
+所以 BFF 放行的正文一定能过；若运维把 helper 帧上限压到 48 KiB 以下，helper 回
+`invalid_content`，BFF 映射成 `400 invalid_draft`（不截断、不落盘）。
+
 ## P2（诊断与运维，前置依赖未完成前不做）
 
 | 编号 | 功能点 | 归属 | 依赖 |
@@ -141,6 +146,8 @@ JSON 字符串后还要算转义开销。BFF 只存规范化后的 `json.dumps(o
     报 `config_invalid` 才是 `422`，stderr 尾部在 `error.detail.stderr_tail`。
   - `POST /config/apply` 与 `rollback` 必须显式传 `restart: bool`；`expected_revision`
     用 `GET /config/revisions` 的 `active`（空串会被 BFF 省略，表示无基线）。
+    省略是刻意的：helper 新语义把空串当「目标不存在」，老版本当非法 revision（400），
+    只有「省略字段」两代都接受（详见 `ACCEPTANCE.md` AC-84）。
   - `502 helper_error` 且 `error.detail.applied=true` 表示**配置已落盘、仅重启失败**，
     不要提示“未写入”；`501 helper_unsupported` 表示 helper 的 apply/restart 开关关闭。
 

@@ -116,9 +116,14 @@ MANGER_UI_DIR=/opt/probe-ui/ui
 
 - 正文上限 **48 KiB（UTF-8 字节）**：helper 的帧上限是 64 KiB，正文作为 JSON 字符串
   还要算转义开销；超限/非 JSON/非对象 → `400 invalid_draft`，message 写清字节数。
+  helper 自己的 `max_content_bytes` 由它的帧上限推导、可小于 1 MiB，默认配置下仍大于
+  48 KiB；运维把 helper 帧上限压到 48 KiB 以下时，helper 回 `invalid_content`，BFF 映射成
+  同一个 `400 invalid_draft`（不截断、不落盘）。
 - 校验失败分两种：probe 拒绝配置是 `200 + valid=false`（`stderr_tail` 在响应体）；
   helper 判定 `config_invalid` 才是 `422`，`stderr_tail` 在 `error.detail.stderr_tail`。
 - `expected_revision` 用 `GET /config/revisions` 的 `active`（空串表示无基线，BFF 省略）。
+  省略是唯一同时兼容两代 helper 的写法：新 helper 把空串当「目标不存在」，老版本按非法
+  revision 回 400；BFF 不把「无基线」升级成「必须不存在」，否则 UI 会收到没预期的 409。
 - `502 helper_error` + `error.detail.applied=true` = **已落盘、仅重启失败**，UI 不要提示
   “未写入”；`501 helper_unsupported` = helper 的 `HELPER_ALLOW_CONFIG_APPLY` /
   `HELPER_ALLOW_RESTART` 开关关闭；`503 helper_unavailable` = helper 没装/没起。
