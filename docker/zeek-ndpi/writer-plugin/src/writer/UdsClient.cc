@@ -232,6 +232,7 @@ ClientStats UdsClient::stats() const {
     stats.enqueued = queue_.enqueued();
     stats.sent_frames = sent_frames_;
     stats.acked_frames = acked_frames_;
+    stats.requeued_frames = requeued_frames_;
     stats.connects = connects_;
     stats.connect_failures = connect_failures_;
     stats.dropped_queue_full = queue_.dropped_count();
@@ -239,6 +240,7 @@ ClientStats UdsClient::stats() const {
     stats.dropped_c_state = dropped_c_state_;
     stats.dropped_finish = dropped_finish_;
     stats.dropped_invalid = dropped_invalid_;
+    stats.dropped_oversize = dropped_oversize_;
     stats.backpressure_retries = backpressure_retries_;
     stats.protocol_errors = protocol_errors_;
     stats.kafka_unavailable_events = kafka_unavailable_events_;
@@ -266,6 +268,9 @@ void UdsClient::sender_loop() {
 
         if (kafka_unavailable_) {
             lock.unlock();
+            // stat() must never run under mu_: a hung filesystem would block
+            // enqueue() on Zeek's logging thread.
+            capture_c_entry_stamp();
             const bool recovered = check_state_recovery();
             lock.lock();
             if (stopping_) {
@@ -425,8 +430,18 @@ void UdsClient::sender_loop() {
             lock.unlock();
 
             std::string write_error;
-            if (!write_all(fd, frame, write_error)) {
+            std::size_t partial = 0;
+            if (!write_all(fd, frame, write_error, partial)) {
                 std::lock_guard<std::mutex> relock(mu_);
+                if (partial > 0) {
+                    // A request frame was only partially written before the
+                    // connection failed; the whole payload is requeued and
+                    // re-sent, so count/audit the half frame like the reader
+                    // does for responses.
+                    ++half_frames_;
+                    queue_audit_locked("half_frame",
+                                       "request bytes=" + std::to_string(partial));
+                }
                 mark_connection_failed_locked(
                     "backpressure_retry_failed", sanitize_detail(write_error));
                 continue;
@@ -501,6 +516,19 @@ void UdsClient::sender_loop() {
             lock.unlock();
             continue;
         }
+        if (payload.size() > config_.max_inflight_bytes) {
+            // A single record larger than the whole inflight byte window can
+            // never be admitted. Drop it instead of requeueing forever (a
+            // permanent requeue+backoff loop would also block later frames).
+            preparing_ = false;
+            ++dropped_oversize_;
+            queue_audit_locked("frame_too_large",
+                               "bytes=" + std::to_string(payload.size()) +
+                                   " limit=" + std::to_string(config_.max_inflight_bytes));
+            lock.unlock();
+            flush_audits();
+            continue;
+        }
         if (inflight_bytes_ + payload.size() > config_.max_inflight_bytes) {
             resend_.push_front(std::move(payload));
             preparing_ = false;
@@ -519,8 +547,14 @@ void UdsClient::sender_loop() {
         lock.unlock();
 
         std::string write_error;
-        if (!write_all(fd, frame, write_error)) {
+        std::size_t partial = 0;
+        if (!write_all(fd, frame, write_error, partial)) {
             std::lock_guard<std::mutex> relock(mu_);
+            if (partial > 0) {
+                ++half_frames_;
+                queue_audit_locked("half_frame",
+                                   "request bytes=" + std::to_string(partial));
+            }
             mark_connection_failed_locked("send_failed", sanitize_detail(write_error));
             continue;
         }
@@ -700,7 +734,9 @@ int UdsClient::connect_once(std::string& error) {
     return fd;
 }
 
-bool UdsClient::write_all(int fd, const std::string& bytes, std::string& error) {
+bool UdsClient::write_all(int fd, const std::string& bytes, std::string& error,
+                          std::size_t& partial_bytes) {
+    partial_bytes = 0;
     std::size_t offset = 0;
     auto last_progress = Clock::now();
     while (offset < bytes.size()) {
@@ -717,6 +753,7 @@ bool UdsClient::write_all(int fd, const std::string& bytes, std::string& error) 
         if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             if (Clock::now() - last_progress >= milliseconds(config_.write_stall_timeout_ms)) {
                 error = "send stalled";
+                partial_bytes = offset;
                 return false;
             }
             pollfd descriptor{};
@@ -728,16 +765,19 @@ bool UdsClient::write_all(int fd, const std::string& bytes, std::string& error) 
             }
             if (poll_result < 0) {
                 error = std::string("send poll: ") + std::strerror(errno);
+                partial_bytes = offset;
                 return false;
             }
             if (poll_result > 0 &&
                 (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
                 error = "send poll: connection error";
+                partial_bytes = offset;
                 return false;
             }
             continue;
         }
         error = std::string("send: ") + std::strerror(errno);
+        partial_bytes = offset;
         return false;
     }
     return true;
@@ -944,8 +984,11 @@ void UdsClient::enter_kafka_unavailable_locked(std::uint64_t seq,
     dropped_c_state_ += dropped;
 
     if (first_entry) {
-        c_entry_stamp_ = stat_state_file();
-        c_entry_wall_ns_ = wall_clock_ns();
+        // Capture the state-file stamp on the sender thread, outside mu_.
+        // stat() on the caller's thread here would run under mu_ (enqueue()).
+        c_entry_stamp_ = FileStamp{};
+        c_entry_wall_ns_ = 0;
+        c_entry_stamp_pending_ = true;
     }
     connection_failed_ = true;
     queue_audit_locked(
@@ -962,6 +1005,14 @@ void UdsClient::enter_kafka_unavailable_locked(std::uint64_t seq,
 UdsClient::FileStamp UdsClient::stat_state_file() const {
     FileStamp stamp;
     if (config_.state_file.empty()) {
+        return stamp;
+    }
+    if (config_.state_stat_hook) {
+        std::int64_t mtime_ns = 0;
+        if (config_.state_stat_hook(config_.state_file, mtime_ns)) {
+            stamp.valid = true;
+            stamp.mtime_ns = mtime_ns;
+        }
         return stamp;
     }
     struct stat info {};
@@ -998,12 +1049,30 @@ bool UdsClient::read_state_file(std::string& out) const {
     return true;
 }
 
+void UdsClient::capture_c_entry_stamp() {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!kafka_unavailable_ || !c_entry_stamp_pending_) {
+            return;
+        }
+    }
+    // Filesystem access happens here, on the sender thread and outside mu_.
+    const FileStamp stamp = stat_state_file();
+    const std::int64_t wall_ns = wall_clock_ns();
+    std::lock_guard<std::mutex> lock(mu_);
+    if (kafka_unavailable_ && c_entry_stamp_pending_) {
+        c_entry_stamp_ = stamp;
+        c_entry_wall_ns_ = wall_ns;
+        c_entry_stamp_pending_ = false;
+    }
+}
+
 bool UdsClient::check_state_recovery() {
     FileStamp entry_stamp;
     std::int64_t entry_wall_ns = 0;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!kafka_unavailable_) {
+        if (!kafka_unavailable_ || c_entry_stamp_pending_) {
             return false;
         }
         entry_stamp = c_entry_stamp_;
@@ -1086,6 +1155,7 @@ std::string UdsClient::stats_detail_locked() const {
     detail += " dropped_c=" + std::to_string(dropped_c_state_);
     detail += " dropped_finish=" + std::to_string(dropped_finish_);
     detail += " dropped_invalid=" + std::to_string(dropped_invalid_);
+    detail += " dropped_oversize=" + std::to_string(dropped_oversize_);
     detail += " connects=" + std::to_string(connects_);
     detail += " connect_failures=" + std::to_string(connect_failures_);
     detail += " backpressure_retries=" + std::to_string(backpressure_retries_);

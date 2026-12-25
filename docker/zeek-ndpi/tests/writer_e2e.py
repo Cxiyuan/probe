@@ -27,6 +27,11 @@ Scenarios:
   7. notice.log stays on the ASCII writer: a real notice is raised by the
      timer script but is never attached to PROBE_UDS or published.
 
+Delivery is at-least-once (DESIGN §11.3): a payload the connector already
+published but did not ACK is resent on the next connection, and the connector
+assigns a new event_id to every frame. The e2e therefore asserts delivery,
+ordering and payload content, never event_id uniqueness or dedupe.
+
 The script never builds or runs anything locally; it is the CI orchestrator.
 """
 
@@ -59,10 +64,30 @@ NDPI_FIELDS = (
     "ndpi_guessed",
 )
 NDPI_EXPECTED = {
-    40001: {"master": "TLS", "app": "Google"},
-    40002: {"master": "TLS", "app": "Cloudflare"},
-    40003: {"app": "HTTP"},
-    40004: {"app": "DNS"},
+    40001: {
+        "ndpi_master": "TLS",
+        "ndpi_app": "Google",
+        "ndpi_category": "Web",
+        "ndpi_confidence": "DPI",
+    },
+    40002: {
+        "ndpi_master": "TLS",
+        "ndpi_app": "Cloudflare",
+        "ndpi_category": "Web",
+        "ndpi_confidence": "DPI",
+    },
+    40003: {
+        "ndpi_master": "Unknown",
+        "ndpi_app": "HTTP",
+        "ndpi_category": "Web",
+        "ndpi_confidence": "DPI",
+    },
+    40004: {
+        "ndpi_master": "Unknown",
+        "ndpi_app": "DNS",
+        "ndpi_category": "Network",
+        "ndpi_confidence": "DPI",
+    },
 }
 TIMER_NOTICE = "writer e2e notice must stay on the ASCII notice.log"
 RFC3339_MS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d{3})Z$")
@@ -386,14 +411,54 @@ class Docker:
         return result.returncode == 0 and result.stdout.strip() == "true"
 
     def logs(self):
+        return self.container_logs()
+
+    def container_logs(self, name=None):
         result = subprocess.run(
-            ["docker", "logs", self.timer_name],
+            ["docker", "logs", name or self.timer_name],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             check=False,
         )
         return result.stdout
+
+    def start_default_entrypoint(self):
+        # Smoke the stock entrypoint: it must load probe-writer.zeek with the
+        # documented default /run/probe paths and create /run/probe/egress.
+        # The data-plane runs below override the socket, so this is the only
+        # check of the defaults. Zeek captures on lo as root in the container;
+        # non-root pcap/`zeek -N` coverage is elsewhere in this script.
+        name = f"{self.timer_name}-defaults"
+        self.run(
+            [
+                "-d",
+                "--name", name,
+                "--cap-add", "NET_RAW",
+                "--cap-add", "NET_ADMIN",
+                "-e", "ZEEK_IFACE=lo",
+                "-e", "HOME=/tmp",
+                "--entrypoint", "/usr/local/bin/zeek-ndpi-entrypoint",
+                self.image,
+            ],
+            timeout=60,
+        )
+        try:
+            wait_for(
+                lambda: "ProbeWriter: dns -> PROBE_UDS /run/probe/zeek-log.sock"
+                in self.container_logs(name),
+                20.0,
+                "default writer path from the entrypoint",
+            )
+            run(["docker", "exec", name, "test", "-d", "/run/probe/egress"],
+                timeout=60)
+        finally:
+            subprocess.run(
+                ["docker", "rm", "-f", name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
 
     def wait_log(self, needle, timeout, what):
         return wait_for(lambda: needle in self.logs(), timeout, what)
@@ -536,6 +601,12 @@ def check_pcap_records(records):
     check("zeek.dns" in event_types, "no dns event reached mock Kafka")
     check(not any(event_type == "zeek.notice" for event_type in event_types),
           "notice must never be routed to probe.zeek.v1")
+    # The M1 pcap is deterministic (17 conn + 3 http + 2 dns + 7 ssl + 2
+    # files). Delivery is at-least-once, so a retry would add a record with a
+    # new event_id; in a healthy run there is no reconnect and the count must
+    # be exact.
+    check(checked == 31,
+          f"expected 31 envelopes from the fixed M1 pcap, got {checked}")
     log(f"pcap envelopes validated: {checked} records, "
         f"event types {sorted(event_types)}")
 
@@ -551,17 +622,12 @@ def check_pcap_records(records):
         check(not missing,
               f"conn port {port} view {view_name} "
               f"lost nDPI fields {missing}: {view!r}")
-        if "master" in expected:
-            check(view["ndpi_master"] == expected["master"],
-                  f"port {port} ndpi_master={view['ndpi_master']!r}")
-        check(view["ndpi_app"] == expected["app"],
-              f"port {port} ndpi_app={view['ndpi_app']!r}")
+        for field, value in expected.items():
+            check(view[field] == value,
+                  f"port {port} {field}={view[field]!r}, expected {value!r} "
+                  f"(view {view_name})")
         check(view["ndpi_guessed"] is False,
               f"port {port} ndpi_guessed={view['ndpi_guessed']!r}")
-        check(view["ndpi_category"] not in ("", "-", "Unspecified"),
-              f"port {port} missing ndpi_category")
-        check(view["ndpi_confidence"] not in ("", "-", "Unknown"),
-              f"port {port} missing ndpi_confidence")
         log(f"nDPI preserved port={port} view={view_name} "
             f"master={view['ndpi_master']} app={view['ndpi_app']} "
             f"category={view['ndpi_category']} "
@@ -706,9 +772,15 @@ def run_timer_scenarios(docker, connector, root, uid, gid):
         if len(timer_seqs(connector)) > down_after:
             break
         time.sleep(0.1)
-    after_restart = timer_seqs(connector)
-    check(len(after_restart) > down_after,
+    check(len(timer_seqs(connector)) > down_after,
           "writer did not resume after the connector restart")
+    # The timer ticks every 100 ms and the connector was down for >= 1 s, so
+    # at least five records produced while it was down must be replayed from
+    # the bounded in-memory queue (exact counts are timing dependent). Wait
+    # for the replay to catch up instead of sampling the first record only.
+    wait_for(lambda: len(timer_seqs(connector)) >= down_after + 5, 10.0,
+             "replay of records queued while the connector was down")
+    after_restart = timer_seqs(connector)
     check_contiguous(after_restart, "connector restart")
     log(f"connector restart recovered: {len(after_restart)} records, "
         f"seq max={max(after_restart)}, seq contiguous")
@@ -792,6 +864,11 @@ def main():
         arch = run(["docker", "image", "inspect", "-f", "{{.Architecture}}",
                     args.image]).strip()
         check(arch == "amd64", f"image architecture is {arch!r}, expected amd64")
+
+        # 1b. stock entrypoint: default /run/probe paths and directory creation
+        docker.start_default_entrypoint()
+        log("default entrypoint: writer attached on /run/probe paths, "
+            "/run/probe/egress created")
 
         # 2. nDPI M1 regression stays green with the writer plugin present
         m1 = docker.m1_regression()

@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <limits>
 
+#include "Protocol.h"
+
 namespace probe {
 namespace writer {
 namespace {
@@ -123,7 +125,11 @@ bool parse_client_config(const std::map<std::string, std::string>& values,
     if (!apply_uint("queue_capacity", out.queue_capacity, 1, kMaxQueueCount) ||
         !apply_uint("queue_bytes", out.queue_bytes, 1024, kMaxQueueBytes) ||
         !apply_uint("max_inflight_frames", out.max_inflight_frames, 1, kMaxInflightFrames) ||
-        !apply_uint("max_inflight_bytes", out.max_inflight_bytes, 4096, kMaxInflightBytes)) {
+        // A single request body can be up to kMaxRequestFrameBytes. A limit
+        // below that can never admit one frame: the sender would requeue it
+        // forever. Keep the configured byte window at least one max frame.
+        !apply_uint("max_inflight_bytes", out.max_inflight_bytes, kMaxRequestFrameBytes,
+                    kMaxInflightBytes)) {
         return false;
     }
 

@@ -1,8 +1,11 @@
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "test_support.h"
 #include "writer/UdsClient.h"
@@ -559,6 +562,204 @@ TEST_CASE(client_rejects_empty_payload) {
     test::require_eq(harness.stats().dropped_invalid, std::uint64_t{1},
                      "empty payload counter");
     test::require(harness.audit_contains("empty_payload"), "empty payload audit missing");
+}
+
+// At-least-once: the connector published the record but the ACK was lost, so
+// the writer resends the same payload on a new connection (seq resets to 1).
+// The connector generates a new event_id for the second delivery; no writer
+// record ID exists, so probe_id:event_id cannot dedupe this. Tests must assert
+// delivery, not uniqueness.
+TEST_CASE(client_ack_loss_redelivers_same_payload) {
+    const std::string p1 = payload(1);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    std::mutex deliveries_mu;
+    std::vector<std::string> deliveries;
+
+    test::FakeServer server(path, [&](int fd, std::size_t index) {
+        if (index == 0) {
+            const test::Request first = test::read_request(fd);
+            test::require_eq(first.seq, std::uint64_t{1}, "first delivery seq");
+            {
+                std::lock_guard<std::mutex> lock(deliveries_mu);
+                deliveries.push_back(first.payload);
+            }
+            // Close without ACK: the writer must treat the frame as unacked.
+            return;
+        }
+        if (index == 1) {
+            const test::Request second = test::read_request(fd);
+            test::require_eq(second.seq, std::uint64_t{1}, "redelivery seq resets");
+            {
+                std::lock_guard<std::mutex> lock(deliveries_mu);
+                deliveries.push_back(second.payload);
+            }
+            test::send_ack(fd, 1, 5);
+            test::drain_connection(fd);
+            return;
+        }
+        test::require(false, "unexpected connection");
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.start();
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 4000,
+                   "ack after ack-loss redelivery");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.stats().requeued_frames >= 1, "requeue must be counted");
+    test::require(harness.audit_contains("event=disconnect"), "disconnect audit missing");
+
+    std::lock_guard<std::mutex> lock(deliveries_mu);
+    test::require_eq(deliveries.size(), std::size_t{2},
+                     "ack loss must redeliver the payload once");
+    test::require_eq(deliveries[0], p1, "first delivery payload");
+    test::require_eq(deliveries[1], p1, "redelivered payload must be identical");
+}
+
+TEST_CASE(client_oversize_payload_is_dropped_not_requeued) {
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+
+    test::FakeServer server(path, [](int fd, std::size_t index) {
+        test::require_eq(index, std::size_t{0}, "unexpected connection");
+        const test::Request first = test::read_request(fd);
+        test::require_eq(first.seq, std::uint64_t{1}, "first small payload seq");
+        test::require_eq(first.payload, payload(1), "first small payload");
+        test::send_ack(fd, 1, 2);
+        // The oversize record must be dropped before it consumes a seq.
+        const test::Request second = test::read_request(fd);
+        test::require_eq(second.seq, std::uint64_t{2}, "second small payload seq");
+        test::require_eq(second.payload, payload(2), "second small payload");
+        test::send_ack(fd, 2, 2);
+        test::drain_connection(fd);
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.config_.max_inflight_bytes = 16;
+    harness.start();
+    test::require(harness.enqueue(payload(1)), "enqueue p1");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 3000, "ack p1");
+    test::require(harness.enqueue(std::string(64, 'x')), "enqueue oversize record");
+    test::require(harness.enqueue(payload(2)), "enqueue p2");
+    test::wait_for([&] { return harness.stats().acked_frames >= 2; }, 3000,
+                   "ack after the oversize record was dropped");
+
+    const ClientStats stats = harness.stats();
+    test::require_eq(stats.dropped_oversize, std::uint64_t{1},
+                     "oversize record must be dropped and counted");
+    test::require_eq(stats.sent_frames, std::uint64_t{2}, "only small frames are sent");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.audit_contains("frame_too_large"), "oversize audit missing");
+}
+
+TEST_CASE(client_request_partial_write_counts_half_frame) {
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string big = payload(7) + std::string(900U * 1024U, 'x');
+
+    test::FakeServer server(path, [&big](int fd, std::size_t index) {
+        if (index == 0) {
+            // Do not read: the writer fills the socket buffer (900 KiB does
+            // not fit), then this close makes the pending send fail with a
+            // partially written request frame.
+            test::sleep_ms(500);
+            return;
+        }
+        if (index == 1) {
+            const test::Request request = test::read_request(fd);
+            test::require_eq(request.seq, std::uint64_t{1}, "resend seq after half frame");
+            test::require_eq(request.payload.size(), big.size(), "resend payload size");
+            test::require_eq(request.payload, big, "resend payload content");
+            test::send_ack(fd, 1, 3);
+            test::drain_connection(fd);
+            return;
+        }
+        test::require(false, "unexpected connection");
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.config_.queue_bytes = 2U * 1024U * 1024U;
+    harness.config_.max_inflight_bytes = 2U * 1024U * 1024U;
+    // Longer than the server's 500 ms pause: the failure must come from the
+    // peer closing with a partly written frame, not from a send timeout that
+    // could reconnect while the single-threaded FakeServer is still busy.
+    harness.config_.write_stall_timeout_ms = 1500;
+    harness.config_.flush_timeout_ms = 1000;
+    harness.start();
+    test::require(harness.enqueue(big), "enqueue big record");
+    test::wait_for([&] { return harness.stats().half_frames >= 1; }, 5000,
+                   "request partial write counted");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 8000,
+                   "ack after half frame resend");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.audit_contains("half_frame"), "half frame audit missing");
+    test::require(harness.audit_contains("request bytes="),
+                  "request half frame audit must carry the partial byte count");
+}
+
+TEST_CASE(client_enqueue_not_blocked_by_state_stat) {
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+
+    test::FakeServer server(path, [](int fd, std::size_t index) {
+        test::require_eq(index, std::size_t{0}, "unexpected connection");
+        test::send_error(fd, 0, 1, test::kKafkaUnavailable, "down");
+        test::sleep_ms(200);
+    });
+    server.start();
+
+    std::mutex hook_mu;
+    std::condition_variable hook_cv;
+    bool hook_entered = false;
+    bool hook_release = false;
+
+    Harness harness(path);
+    harness.config_.state_file = path + ".state";
+    harness.config_.state_poll_ms = 20;
+    harness.config_.state_stat_hook =
+        [&](const std::string&, std::int64_t& mtime_ns) {
+            std::unique_lock<std::mutex> lock(hook_mu);
+            hook_entered = true;
+            hook_cv.notify_all();
+            hook_cv.wait(lock, [&] { return hook_release; });
+            mtime_ns = 1;
+            return true;
+        };
+    harness.start();
+    test::wait_for([&] { return harness.stats().kafka_unavailable; }, 3000,
+                   "enter C after KAFKA_UNAVAILABLE");
+    {
+        std::unique_lock<std::mutex> lock(hook_mu);
+        test::require(hook_cv.wait_for(lock, std::chrono::seconds(2),
+                                       [&] { return hook_entered; }),
+                      "state file stat hook was not called");
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    const bool accepted = harness.enqueue(payload(9));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    test::require(!accepted, "C state must drop new records");
+    test::require(elapsed < 300,
+                  "enqueue must not wait for a blocked state-file stat");
+
+    {
+        std::lock_guard<std::mutex> lock(hook_mu);
+        hook_release = true;
+    }
+    hook_cv.notify_all();
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.audit_contains("kafka_unavailable"),
+                  "KAFKA_UNAVAILABLE audit missing");
 }
 
 }  // namespace

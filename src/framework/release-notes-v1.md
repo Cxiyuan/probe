@@ -88,6 +88,13 @@
   `KAFKA_UNAVAILABLE` → 停止写入（C，不缓存、逐条丢新并审计），
   `CONNECTOR_STOPPING` → 按 connector 不可用（B，有界队列 + 重连）；
   `INTERNAL`/`PROTOCOL`/半帧 → 关闭并按序重发未 ACK 帧。
+- **投递语义为 at-least-once**：重连/重试会重发未 ACK 的 payload；connector 对
+  每帧生成新的 `event_id`，writer 没有稳定 record_id，因此 Kafka 中可能出现同一
+  payload 的多条 envelope，`probe_id:event_id` 只能去掉同一 envelope 的重复投递，
+  不能去跨连接重复。下游需接受重复或用报文级键去重（稳定 record_id 列为后续工作）。
+- `max_inflight_bytes` 下限为一条最大请求 body（1 MiB），低于该值配置报错；单条
+  超过 inflight 字节窗口的记录由 sender 直接丢弃并审计（`frame_too_large`），
+  不会 requeue 死循环。
 - **本轮不实现磁盘缓存（SPK-04 推迟）**：B/C 期间只保留有界内存队列，超出或停机
   即丢弃并审计，记录**会丢**；C 的恢复只依赖 SPK-04 状态文件重新变为 `A`。
 - CI：`zeek-writer.yml`（push/PR，阻塞 job）构建镜像并以非 root `zeek -N` 验证双
@@ -95,8 +102,10 @@
   Kafka）端到端校验 conn/http/dns（有则 ssl/files）、两个 topic、envelope、
   `observed_at` 对齐 Zeek `ts`、`community_id`、nDPI 五个原始字段（当前在
   `raw`，同时接受未来 `payload.unmapped`）、routed stream 无 ASCII 数据行、
-  `notice` 不外发、connector 重启重连、mock probe 切 C 停写与恢复。另有 writer
-  核心单元/组件测试（含 ASan/UBSan）。
+  `notice` 不外发、connector 重启重连、mock probe 切 C 停写与恢复；e2e 只断言
+  投递、顺序与 payload，不断言 `event_id` 唯一或去重。另有 writer 核心单元/组件
+  测试（含 ASan/UBSan；覆盖 ACK 丢失重发、超限帧 drop、请求半帧计数、
+  状态文件 `stat()` 挂死不阻塞入队）。
 
 
 ## 明确未验证（不得当作已通过）

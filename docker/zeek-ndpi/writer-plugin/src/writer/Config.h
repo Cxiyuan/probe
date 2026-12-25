@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 
@@ -45,6 +46,11 @@ struct UdsClientConfig {
     // KAFKA_UNAVAILABLE error frame. Empty disables recovery detection.
     std::string state_file;
     int state_poll_ms = 500;
+
+    // Test seam only (never set from the script config): when set, replaces
+    // ::stat() for the state file. Returning false means "cannot stat".
+    std::function<bool(const std::string& path, std::int64_t& mtime_ns)>
+        state_stat_hook;
 
     // How long DoFinish() waits for the in-memory queue and unacked frames
     // to drain before dropping them (bounded, never unbounded on shutdown).

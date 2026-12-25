@@ -20,8 +20,16 @@
 //                         otherwise close and requeue with a new seq).
 //   INTERNAL/PROTOCOL  -> close the connection, audit, reconnect.
 //   Disconnect         -> discard any partial frame, requeue full payloads of
-//                         unacked frames (duplicates possible; dedupe by
-//                         event_id downstream), seq restarts at 1.
+//                         unacked frames; seq restarts at 1. Delivery is
+//                         at-least-once: a frame the connector already
+//                         published but did not ACK is sent again, so one
+//                         writer payload can produce several envelopes. The
+//                         writer has no stable record ID and the connector
+//                         assigns a new event_id per frame, so probe_id:
+//                         event_id only collapses duplicate deliveries of the
+//                         same envelope, never cross-connection resends.
+//                         Duplicates must be accepted, or deduped downstream
+//                         with a packet-level key.
 //
 // No disk cache is implemented in this round (SPK-04 deferred).
 
@@ -51,6 +59,9 @@ struct ClientStats {
     std::uint64_t enqueued = 0;
     std::uint64_t sent_frames = 0;
     std::uint64_t acked_frames = 0;
+    // Frames put back on the queue after a disconnect/retry (at-least-once:
+    // the same payload may be delivered again with a new event_id).
+    std::uint64_t requeued_frames = 0;
     std::uint64_t connects = 0;
     std::uint64_t connect_failures = 0;
     std::uint64_t dropped_queue_full = 0;
@@ -58,6 +69,7 @@ struct ClientStats {
     std::uint64_t dropped_c_state = 0;
     std::uint64_t dropped_finish = 0;
     std::uint64_t dropped_invalid = 0;
+    std::uint64_t dropped_oversize = 0;
     std::uint64_t backpressure_retries = 0;
     std::uint64_t protocol_errors = 0;
     std::uint64_t kafka_unavailable_events = 0;
@@ -117,12 +129,14 @@ private:
     void sender_loop();
     void reader_loop(int fd, std::uint64_t generation);
     int connect_once(std::string& error);
-    bool write_all(int fd, const std::string& bytes, std::string& error);
+    bool write_all(int fd, const std::string& bytes, std::string& error,
+                   std::size_t& partial_bytes);
     void teardown_connection(bool requeue_unacked);
     void requeue_unacked_locked();
     void handle_response_locked(const ResponseFrame& frame);
     void mark_connection_failed_locked(const std::string& event, const std::string& detail);
     void enter_kafka_unavailable_locked(std::uint64_t seq, const std::string& message);
+    void capture_c_entry_stamp();
     bool check_state_recovery();
     FileStamp stat_state_file() const;
     bool read_state_file(std::string& out) const;
@@ -174,6 +188,7 @@ private:
     std::uint64_t dropped_c_state_ = 0;
     std::uint64_t dropped_finish_ = 0;
     std::uint64_t dropped_invalid_ = 0;
+    std::uint64_t dropped_oversize_ = 0;
     std::uint64_t backpressure_retries_ = 0;
     std::uint64_t protocol_errors_ = 0;
     std::uint64_t kafka_unavailable_events_ = 0;
@@ -184,6 +199,9 @@ private:
 
     FileStamp c_entry_stamp_;
     std::int64_t c_entry_wall_ns_ = 0;
+    // Set when entering C and cleared after the sender thread stats the state
+    // file outside mu_ (the filesystem must never block enqueue()).
+    bool c_entry_stamp_pending_ = false;
 
     std::deque<std::string> audit_outbox_;
     std::size_t audit_outbox_limit_ = 256;

@@ -42,7 +42,7 @@ TEST_CASE(config_overrides_and_validation) {
     values["queue_capacity"] = "4";
     values["queue_bytes"] = "4096";
     values["max_inflight_frames"] = "2";
-    values["max_inflight_bytes"] = "8192";
+    values["max_inflight_bytes"] = "1048576";
     values["reconnect_initial_ms"] = "10";
     values["reconnect_max_ms"] = "20";
     values["connect_timeout_ms"] = "100";
@@ -60,6 +60,8 @@ TEST_CASE(config_overrides_and_validation) {
     test::require_eq(config.queue_capacity, std::size_t{4}, "queue_capacity override");
     test::require_eq(config.queue_bytes, std::size_t{4096}, "queue_bytes override");
     test::require_eq(config.max_inflight_frames, std::size_t{2}, "inflight override");
+    test::require_eq(config.max_inflight_bytes, std::size_t{1048576},
+                     "inflight bytes override");
     test::require_eq(config.reconnect_initial_ms, 10, "initial override");
     test::require_eq(config.reconnect_max_ms, 20, "max override");
     test::require_eq(config.audit_interval_ms, 0, "audit override");
@@ -93,6 +95,26 @@ TEST_CASE(config_overrides_and_validation) {
     auto zero_queue = valid_config();
     zero_queue["queue_capacity"] = "0";
     expect_failure(zero_queue, "conn", "zero queue capacity must fail");
+
+    // A byte window smaller than one maximum request body can never admit a
+    // frame; the sender would requeue it forever. Reject it at parse time.
+    auto small_inflight = valid_config();
+    small_inflight["max_inflight_bytes"] = "4096";
+    expect_failure(small_inflight, "conn",
+                   "max_inflight_bytes below one max frame must fail");
+    auto just_below_inflight = valid_config();
+    just_below_inflight["max_inflight_bytes"] = "1048575";
+    expect_failure(just_below_inflight, "conn",
+                   "max_inflight_bytes just below one max frame must fail");
+    auto min_inflight = valid_config();
+    min_inflight["max_inflight_bytes"] = "1048576";
+    probe::writer::UdsClientConfig min_parsed;
+    std::string min_error;
+    test::require(probe::writer::parse_client_config(min_inflight, "conn", min_parsed,
+                                                     min_error),
+                  "max_inflight_bytes == one max frame must parse: " + min_error);
+    test::require_eq(min_parsed.max_inflight_bytes, std::size_t{1048576},
+                     "minimum inflight bytes");
 
     auto bad_backoff = valid_config();
     bad_backoff["reconnect_initial_ms"] = "100";

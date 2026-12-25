@@ -112,18 +112,24 @@ event zeek_init() &priority=-10
 		if ( id !in Log::active_streams )
 			next;
 
-		if ( remove_default_filter && "default" in Log::get_filter_names(id) )
-			Log::remove_filter(id, "default");
-
 		local filter = Log::Filter(
 			$name=filter_name,
 			$writer=Log::WRITER_PROBE_UDS,
 			$path=stream,
 			$config=filter_config());
 
+		# Add before removing anything: if the writer filter cannot be
+		# attached, keep the default ASCII writer instead of leaving the
+		# stream with no writer at all.
 		if ( ! Log::add_filter(id, filter) )
-			Reporter::warning(fmt("ProbeWriter: failed to attach PROBE_UDS to %s", stream));
-		else
-			Reporter::info(fmt("ProbeWriter: %s -> PROBE_UDS %s", stream, socket_path));
+			{
+			Reporter::warning(fmt("ProbeWriter: failed to attach PROBE_UDS to %s; keeping the default ASCII writer", stream));
+			next;
+			}
+
+		if ( remove_default_filter && "default" in Log::get_filter_names(id) )
+			Log::remove_filter(id, "default");
+
+		Reporter::info(fmt("ProbeWriter: %s -> PROBE_UDS %s", stream, socket_path));
 		}
 	}
