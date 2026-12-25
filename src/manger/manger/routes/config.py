@@ -41,6 +41,7 @@ from manger.routes.deps import AppState, get_state, require_csrf
 from manger.schemas import (
     ApplyResponse,
     DraftResponse,
+    RestartResponse,
     RevisionsResponse,
     RollbackResponse,
     ValidateResponse,
@@ -353,7 +354,7 @@ async def rollback_config(
     return result
 
 
-@router.post("/system/restart")
+@router.post("/system/restart", response_model=RestartResponse)
 async def restart_probe(request: Request) -> dict[str, Any]:
     state = get_state(request)
     return await _call_helper(state, "system.restart_probe", {})

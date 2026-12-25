@@ -19,6 +19,7 @@ from manger.errors import ApiError
 from manger.journal import JournalUnavailable, level_rank, read_journal, validate_since
 from manger.journal_stream import start_journal_stream
 from manger.routes.deps import AppState, get_state, require_csrf
+from manger.schemas import LogsResponse
 
 router = APIRouter(
     prefix="/api/ui/v1",
@@ -103,7 +104,7 @@ def parse_filters(
     return min_rank, needle
 
 
-@router.get("/logs")
+@router.get("/logs", response_model=LogsResponse)
 async def logs(
     request: Request,
     limit: int = 100,
@@ -146,6 +147,7 @@ async def logs(
     }
 
 
+# 下面这个是 SSE 流，不挂 JSON 响应模型（帧格式写在 ``responses`` 里）。
 @router.get(
     "/logs/stream",
     response_class=StreamingResponse,

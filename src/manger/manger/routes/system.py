@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Request
 
 from manger import CONTRACT, PHASE, SERVICE_NAME, __version__
 from manger.routes.deps import get_state, require_csrf
+from manger.schemas import HealthzResponse, SystemState
 from manger.sysinfo import collect_system_state
 from manger.upstream import safe_get
 
@@ -26,7 +27,7 @@ router = APIRouter(
 )
 
 
-@public_router.get("/healthz")
+@public_router.get("/healthz", response_model=HealthzResponse)
 async def healthz() -> dict[str, Any]:
     return {
         "status": "ok",
@@ -37,7 +38,7 @@ async def healthz() -> dict[str, Any]:
     }
 
 
-@router.get("/system")
+@router.get("/system", response_model=SystemState)
 async def system_info(request: Request) -> dict[str, Any]:
     state = get_state(request)
     system_state, health = await asyncio.gather(
