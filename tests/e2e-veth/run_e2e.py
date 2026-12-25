@@ -1231,7 +1231,17 @@ class HandoffMonitor:
         self.ready_seen.update(ready)
         self.spool_removed.update(self.last_spool - spool)
         self.ready_removed.update(self.last_ready - ready)
-        self.orphan_ready_seen.update(ready - spool)
+        # The two directories are read one after the other: a segment can be
+        # created (spool read first, handoff second) or evicted (handoff read
+        # first under the old order) between the reads, faking a ready link
+        # whose spool segment is gone. Re-read both directories and trust an
+        # orphan only when it is orphaned in both snapshots.
+        candidates = ready - spool
+        if candidates:
+            spool_check = set(complete_segments(self.spool_dir))
+            ready_check = set(complete_segments(self.handoff_dir))
+            candidates &= ready_check - spool_check
+        self.orphan_ready_seen.update(candidates)
         self.last_spool = spool
         self.last_ready = ready
 
