@@ -97,18 +97,19 @@ def running_server(
     config_dir: Path | None = None,
     runner: FakeRunner | None = None,
     policy: PeerPolicy | None = None,
+    actions: Actions | None = None,
     max_frame: int = 64 * 1024,
     timeout: float = 1.0,
 ) -> Iterator[tuple[Server, str, FakeRunner]]:
     settings = make_settings(socket_dir, max_frame=max_frame, timeout=timeout)
     fake_runner = FakeRunner() if runner is None else runner
-    actions = Actions(
+    effective_actions = actions or Actions(
         probe_bin="/opt/probe/bin/probe",
         config_dir=str(config_dir or socket_dir),
         runner=fake_runner,
     )
     effective_policy = policy or PeerPolicy(allowed_uid=os.getuid(), allowed_gid=os.getgid())
-    server = Server(settings, actions, effective_policy)
+    server = Server(settings, effective_actions, effective_policy)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -118,6 +119,20 @@ def running_server(
         server.shutdown()
         thread.join(timeout=READY_TIMEOUT_S)
         assert not thread.is_alive(), "server thread did not stop"
+
+
+def make_config_actions(root: Path, config_dir: Path, runner: FakeRunner) -> Actions:
+    """带临时写路径的 Actions：socket 端到端用例不去碰 /xbits。"""
+
+    return Actions(
+        probe_bin="/opt/probe/bin/probe",
+        config_dir=str(config_dir),
+        config_target=str(config_dir / "probe.json"),
+        revisions_dir=str(config_dir / ".revisions"),
+        drafts_dir=str(root / "run" / "drafts"),
+        lock_path=str(root / "run" / "apply.lock"),
+        runner=runner,
+    )
 
 
 @needs_so_peercred
@@ -291,3 +306,66 @@ def test_refuses_when_another_instance_is_live(short_dir: Path) -> None:
     finally:
         live.close()
 
+
+
+@needs_so_peercred
+def test_config_validate_content_over_socket(
+    short_dir: Path, config_dir: Path, runner: FakeRunner
+) -> None:
+    actions = make_config_actions(short_dir, config_dir, runner)
+    with running_server(short_dir, actions=actions) as (_server, path, _runner):
+        response = call(
+            path,
+            {
+                "id": "vc1",
+                "action": "config.validate_content",
+                "params": {"content": '{"capture":{"interface":"eth0"}}\n'},
+            },
+        )
+    assert response["ok"] is True
+    assert response["id"] == "vc1"
+    assert response["result"] == {"valid": True, "exit_code": 0, "stderr_tail": ""}
+    assert runner.last_argv[1] == "--check-config"
+
+
+@needs_so_peercred
+def test_config_apply_and_conflict_over_socket(
+    short_dir: Path, config_dir: Path, runner: FakeRunner
+) -> None:
+    actions = make_config_actions(short_dir, config_dir, runner)
+    content = '{"capture":{"interface":"eth0"}}\n'
+    with running_server(short_dir, actions=actions) as (_server, path, _runner):
+        applied = call(
+            path, {"id": "ap1", "action": "config.apply", "params": {"content": content}}
+        )
+        conflict = call(
+            path,
+            {
+                "id": "ap2",
+                "action": "config.apply",
+                "params": {"content": content, "expected_revision": "f" * 64},
+            },
+        )
+        revisions = call(path, {"id": "rv1", "action": "config.revisions", "params": {}})
+
+    assert applied["ok"] is True, applied
+    assert applied["result"]["path"] == str(config_dir / "probe.json")
+    assert applied["result"]["restarted"] is False
+    assert conflict["ok"] is False
+    assert conflict["result"] is None
+    assert conflict["error"]["code"] == "revision_conflict"
+    assert revisions["ok"] is True
+    assert revisions["result"]["active"] == applied["result"]["revision"]
+    assert [item["revision"] for item in revisions["result"]["revisions"]] == [
+        applied["result"]["previous_revision"]
+    ]
+
+
+@needs_so_peercred
+def test_config_revisions_over_socket_without_a_target(short_dir: Path) -> None:
+    runner = FakeRunner()
+    actions = make_config_actions(short_dir, short_dir / "config", runner)
+    with running_server(short_dir, actions=actions) as (_server, path, _runner):
+        response = call(path, {"id": "rv0", "action": "config.revisions"})
+    assert response["ok"] is True
+    assert response["result"] == {"revisions": [], "active": ""}
