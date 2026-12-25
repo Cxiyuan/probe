@@ -190,6 +190,8 @@ std::int64_t clock_ms(clockid_t clock_id) {
 
 // 状态文本进 JSON 前统一脱敏：控制字符变空格、非法 UTF-8 变 '?'、按字节限长，
 // 且只在完整 UTF-8 码点边界截断（避免 nlohmann::json::dump 因半截码点抛异常）。
+// UTF-8 校验按 Unicode 表 3-7：拒绝 overlong、surrogate、>U+10FFFF 与截断序列；
+// 否则 detail/reason 里的非 UTF-8 字节会让 strict dump 抛 type_error.316。
 std::string sanitize_utf8(const std::string& text, std::size_t max_bytes) {
     std::string out;
     out.reserve(std::min(text.size(), max_bytes));
@@ -203,29 +205,42 @@ std::string sanitize_utf8(const std::string& text, std::size_t max_bytes) {
             ++index;
             continue;
         }
-        std::size_t length = 1;
         if (byte < 0x80) {
-            length = 1;
-        } else if ((byte & 0xe0) == 0xc0) {
-            length = 2;
-        } else if ((byte & 0xf0) == 0xe0) {
-            length = 3;
-        } else if ((byte & 0xf8) == 0xf0) {
-            length = 4;
-        } else {
-            out.push_back('?');
+            out.push_back(static_cast<char>(byte));
             ++index;
             continue;
         }
-        if (index + length > text.size()) {
-            out.push_back('?');
-            break;
+        std::size_t length = 0;
+        if (byte >= 0xc2 && byte <= 0xdf) {
+            length = 2;
+        } else if (byte >= 0xe0 && byte <= 0xef) {
+            length = 3;
+        } else if (byte >= 0xf0 && byte <= 0xf4) {
+            length = 4;
         }
-        bool valid = true;
-        for (std::size_t offset = 1; offset < length; ++offset) {
-            if ((static_cast<unsigned char>(text[index + offset]) & 0xc0) != 0x80) {
-                valid = false;
-                break;
+        bool valid = length != 0 && index + length <= text.size();
+        if (valid) {
+            for (std::size_t offset = 1; offset < length; ++offset) {
+                if ((static_cast<unsigned char>(text[index + offset]) & 0xc0) != 0x80) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if (valid && length >= 3) {
+            const unsigned char second = static_cast<unsigned char>(text[index + 1]);
+            if (length == 3) {
+                if (byte == 0xe0 && second < 0xa0) {  // overlong
+                    valid = false;
+                } else if (byte == 0xed && second > 0x9f) {  // surrogate U+D800..DFFF
+                    valid = false;
+                }
+            } else {
+                if (byte == 0xf0 && second < 0x90) {  // overlong
+                    valid = false;
+                } else if (byte == 0xf4 && second > 0x8f) {  // > U+10FFFF
+                    valid = false;
+                }
             }
         }
         if (!valid) {
@@ -438,6 +453,11 @@ ConnectorObservation observe_connector_state(const ConnectorStateConfig& config)
             break;
     }
 
+    // vendored nlohmann 把 raw NUL 当作 end_of_input：若不做前置拒绝，
+    // “合法 JSON + NUL + 垃圾字节”会被 strict 解析当作完整文档接受。
+    if (text.find('\0') != std::string::npos) {
+        return degrade("unknown", "connector state file contains NUL bytes", true);
+    }
     if (!json_nesting_within_limit(text, kMaxConnectorStateNesting)) {
         return degrade("unknown", "connector state file nesting exceeds 32 levels", true);
     }
@@ -754,7 +774,15 @@ private:
 
     void write_json(Response& response, int status, const Json& body) {
         response.status = status;
-        response.set_content(body.dump(), kJsonContentType);
+        // 兜底：任何未预期进入 JSON 的非法 UTF-8 都以 U+FFFD 替换而不是让
+        // strict dump 抛 type_error.316（那会把健康端点变成 500）。
+        std::string payload;
+        try {
+            payload = body.dump(-1, ' ', false, Json::error_handler_t::replace);
+        } catch (const std::exception&) {
+            payload = R"({"error":{"code":"internal","message":"response serialization failed"}})";
+        }
+        response.set_content(std::move(payload), kJsonContentType);
     }
 
     void write_error(Response& response, int status, const char* code, const std::string& message) {

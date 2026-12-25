@@ -14,8 +14,9 @@
 #include <utility>
 #include <vector>
 
-#include <unistd.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "httplib.h"
 #include "nlohmann/json.hpp"
@@ -255,6 +256,47 @@ std::string connector_state_json(const std::string& state,
     return document.dump();
 }
 
+// 测试侧独立的 UTF-8 校验（Unicode 表 3-7），用于确认脱敏输出不会被 strict dump 拒绝。
+bool is_valid_utf8(const std::string& text) {
+    std::size_t index = 0;
+    while (index < text.size()) {
+        const unsigned char byte = static_cast<unsigned char>(text[index]);
+        std::size_t length = 0;
+        if (byte < 0x80) {
+            length = 1;
+        } else if (byte >= 0xc2 && byte <= 0xdf) {
+            length = 2;
+        } else if (byte >= 0xe0 && byte <= 0xef) {
+            length = 3;
+        } else if (byte >= 0xf0 && byte <= 0xf4) {
+            length = 4;
+        } else {
+            return false;
+        }
+        if (index + length > text.size()) {
+            return false;
+        }
+        for (std::size_t offset = 1; offset < length; ++offset) {
+            if ((static_cast<unsigned char>(text[index + offset]) & 0xc0) != 0x80) {
+                return false;
+            }
+        }
+        if (length == 3) {
+            const unsigned char second = static_cast<unsigned char>(text[index + 1]);
+            if ((byte == 0xe0 && second < 0xa0) || (byte == 0xed && second > 0x9f)) {
+                return false;
+            }
+        } else if (length == 4) {
+            const unsigned char second = static_cast<unsigned char>(text[index + 1]);
+            if ((byte == 0xf0 && second < 0x90) || (byte == 0xf4 && second > 0x8f)) {
+                return false;
+            }
+        }
+        index += length;
+    }
+    return true;
+}
+
 struct Fixture {
     NullLogger logger;
     FakeRuleAdmin admin;
@@ -467,6 +509,26 @@ void test_health_modules_and_connector_state(Fixture& fixture) {
     const std::string boot_id = current_boot_id();
     CHECK_TRUE(!boot_id.empty());
 
+    // 直接把 raw 字节塞进合法 JSON 的 reason 字符串（nlohmann 的 parse 不校验
+    // UTF-8，dump 才校验；用于验证 sanitizer 与响应序列化兜底）。
+    const auto write_state_with_raw_reason = [&](const std::string& raw_reason) {
+        Json document;
+        document["state"] = "A";
+        document["epoch"] = 7;
+        document["pid"] = 12345;
+        document["boot_id"] = boot_id;
+        document["updated_monotonic_ms"] = monotonic_ms();
+        document["reason"] = "ok";
+        std::string payload = document.dump();
+        const auto position = payload.find("\"ok\"");
+        if (position == std::string::npos) {
+            return false;
+        }
+        payload.replace(position, 4, "\"" + raw_reason + "\"");
+        write_text_file(fixture.connector_state_path, payload);
+        return true;
+    };
+
     // 合法 A：fresh、epoch/updated_at/age 可解析，kafka=available/running。
     write_text_file(fixture.connector_state_path,
                     connector_state_json("A", monotonic_ms(), boot_id, "ci ok"));
@@ -524,6 +586,121 @@ void test_health_modules_and_connector_state(Fixture& fixture) {
     CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("unknown"));
     CHECK_TRUE(body["modules"]["connector"]["detail"].get<std::string>().find("8192") !=
                std::string::npos);
+
+    // 8192/8193 字节边界：恰好 8192 的合法 JSON 可接受；8193 必须降级。
+    {
+        std::string payload =
+            connector_state_json("A", monotonic_ms(), boot_id, "boundary");
+        CHECK_TRUE(payload.size() < 8192);
+        payload.resize(8192, ' ');
+        write_text_file(fixture.connector_state_path, payload);
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("A"));
+        CHECK_FALSE(body["modules"]["connector"]["stale"].get<bool>());
+
+        payload.resize(8193, ' ');
+        write_text_file(fixture.connector_state_path, payload);
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+                 std::string("unknown"));
+        CHECK_TRUE(body["modules"]["connector"]["detail"].get<std::string>().find("8192") !=
+                   std::string::npos);
+    }
+
+    // NUL 后缀：合法 A JSON + NUL + 垃圾不得被当成完整文档（vendored nlohmann
+    // 把 raw NUL 视为 end_of_input，strict 尾随检查会直接通过）。
+    {
+        std::string payload = connector_state_json("A", monotonic_ms(), boot_id, "nul");
+        payload.push_back('\0');
+        payload += "garbage";
+        write_text_file(fixture.connector_state_path, payload);
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+                 std::string("unknown"));
+        CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+        CHECK_TRUE(body["modules"]["connector"]["detail"].get<std::string>().find("NUL") !=
+                   std::string::npos);
+        CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+    }
+
+    // 合法 JSON 后接截断的 UTF-8 多字节序列：尾随字节不得被忽略。
+    {
+        std::string payload = connector_state_json("A", monotonic_ms(), boot_id, "trail");
+        payload.push_back(static_cast<char>(0xe4));
+        payload.push_back(static_cast<char>(0xb8));
+        write_text_file(fixture.connector_state_path, payload);
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+                 std::string("unknown"));
+        CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+    }
+
+    // 深嵌套（>32 层）：解析前护栏直接降级 unknown。
+    {
+        std::string payload;
+        payload.append(40, '[');
+        payload.append(40, ']');
+        write_text_file(fixture.connector_state_path, payload);
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+                 std::string("unknown"));
+        CHECK_TRUE(body["modules"]["connector"]["detail"].get<std::string>().find("nesting") !=
+                   std::string::npos);
+        CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+    }
+
+    // reason 含 raw 非法 UTF-8（0xFF/0xFE/截断的多字节）：脱敏为 '?'，端点仍 200。
+    {
+        std::string invalid_reason = "bad";
+        const unsigned char invalid_bytes[] = {0xff, 0xfe, 0xe4, 0xb8};
+        for (const unsigned char byte : invalid_bytes) {
+            invalid_reason.push_back(static_cast<char>(byte));
+        }
+        CHECK_TRUE(write_state_with_raw_reason(invalid_reason));
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("A"));
+        CHECK_FALSE(body["modules"]["connector"]["stale"].get<bool>());
+        const std::string sanitized =
+            body["modules"]["connector"]["reason"].get<std::string>();
+        CHECK_TRUE(is_valid_utf8(sanitized));
+        CHECK_TRUE(sanitized.find('?') != std::string::npos);
+        CHECK_TRUE(sanitized.rfind("bad", 0) == 0);
+        CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(),
+                 std::string("available"));
+    }
+
+    // overlong(C0 AF) / surrogate(ED A0 80) / >U+10FFFF(F4 90 80 80)：同样必须脱敏。
+    {
+        std::string invalid_reason = "x";
+        const unsigned char invalid_bytes[] = {0xc0, 0xaf, 0xed, 0xa0, 0x80,
+                                               0xf4, 0x90, 0x80, 0x80};
+        for (const unsigned char byte : invalid_bytes) {
+            invalid_reason.push_back(static_cast<char>(byte));
+        }
+        CHECK_TRUE(write_state_with_raw_reason(invalid_reason));
+        health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        body = parse_body(health);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("A"));
+        CHECK_FALSE(body["modules"]["connector"]["stale"].get<bool>());
+        const std::string sanitized =
+            body["modules"]["connector"]["reason"].get<std::string>();
+        CHECK_TRUE(is_valid_utf8(sanitized));
+        CHECK_TRUE(sanitized.rfind("x", 0) == 0);
+        CHECK_TRUE(sanitized.find('?') != std::string::npos);
+    }
 
     // boot_id 不匹配（重启后的旧文件）：unknown，不采信 monotonic 时间。
     write_text_file(fixture.connector_state_path,
@@ -602,6 +779,67 @@ void test_connector_state_read_failure() {
     CHECK_TRUE(!body["modules"]["connector"]["detail"].get<std::string>().empty());
     CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
     std::filesystem::remove_all(state_dir, ec);
+}
+
+void test_connector_state_fifo() {
+    const auto fifo_path = std::filesystem::temp_directory_path() /
+                           ("probe-api-connector-state-fifo-" + std::to_string(::getpid()));
+    const std::string fifo = fifo_path.string();
+    std::error_code ec;
+    std::filesystem::remove(fifo, ec);
+    const int created = ::mkfifo(fifo.c_str(), 0600);
+    CHECK_EQ(created, 0);
+    if (created != 0) {
+        return;
+    }
+    Fixture fixture;
+    probe::ConnectorStateConfig connector_state;
+    connector_state.state_file = fifo;
+    if (!fixture.start_api(4096, "", "", connector_state)) {
+        std::filesystem::remove(fifo, ec);
+        return;
+    }
+    // O_NONBLOCK 打开 FIFO 不阻塞；非普通文件必须降级而不是让端点点挂起。
+    const Response health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    const Json body = parse_body(health);
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+             std::string("unavailable"));
+    CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+    CHECK_TRUE(body["modules"]["connector"]["detail"].get<std::string>().find("regular") !=
+               std::string::npos);
+    CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+    std::filesystem::remove(fifo, ec);
+}
+
+void test_connector_state_invalid_utf8_path() {
+    // 状态路径本身带 overlong 字节（C0 AF）：detail 会把路径回显给客户端，
+    // 必须经同一 sanitizer 脱敏，否则 strict dump 会 500。
+    std::string name = "probe-api-connector-state-bad-" + std::to_string(::getpid());
+    name.push_back(static_cast<char>(0xc0));
+    name.push_back(static_cast<char>(0xaf));
+    const auto dir = std::filesystem::temp_directory_path() / name;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    CHECK_FALSE(static_cast<bool>(ec));
+    Fixture fixture;
+    probe::ConnectorStateConfig connector_state;
+    connector_state.state_file = dir.string();
+    if (!fixture.start_api(4096, "", "", connector_state)) {
+        std::filesystem::remove_all(dir, ec);
+        return;
+    }
+    const Response health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    const Json body = parse_body(health);
+    CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+             std::string("unavailable"));
+    const std::string detail = body["modules"]["connector"]["detail"].get<std::string>();
+    CHECK_TRUE(is_valid_utf8(detail));
+    CHECK_TRUE(detail.find('?') != std::string::npos);
+    CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
+    std::filesystem::remove_all(dir, ec);
 }
 
 void test_rule_crud(Fixture& fixture) {
@@ -1021,6 +1259,8 @@ int main() {
     test_bearer_auth();
     test_connector_state_disabled();
     test_connector_state_read_failure();
+    test_connector_state_fifo();
+    test_connector_state_invalid_utf8_path();
     test_lifecycle();
 
     if (g_failures != 0) {

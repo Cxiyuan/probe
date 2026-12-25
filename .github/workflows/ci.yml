@@ -947,6 +947,46 @@ jobs:
             (.modules.connector.detail | length) > 0 and
             .modules.kafka.state == "unknown"
           ' <<<"${health}" >/dev/null
+          # NUL 后缀：vendored nlohmann 把 raw NUL 视为 end_of_input，合法 JSON 后接
+          # NUL + 垃圾必须降级，不能当作 fresh A。
+          printf '{"state":"A","epoch":7,"pid":12345,"boot_id":"%s","updated_monotonic_ms":%s,"reason":"nul"}\0garbage\n' \
+            "${boot_id}" "$(mono_ms)" |
+            sudo tee /run/probe/egress/connector-state.json >/dev/null
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "unknown" and
+            .modules.connector.stale == true and
+            (.modules.connector.detail | contains("NUL")) and
+            .modules.kafka.state == "unknown"
+          ' <<<"${health}" >/dev/null
+          # raw 非法 UTF-8（0xFF/0xFE）在 reason 中：脱敏后端点仍 200 且 JSON 可解析。
+          printf '{"state":"A","epoch":7,"pid":12345,"boot_id":"%s","updated_monotonic_ms":%s,"reason":"bad\xff\xfe"}\n' \
+            "${boot_id}" "$(mono_ms)" |
+            sudo tee /run/probe/egress/connector-state.json >/dev/null
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "A" and
+            .modules.connector.stale == false and
+            (.modules.connector.reason | startswith("bad")) and
+            .modules.kafka.state == "available"
+          ' <<<"${health}" >/dev/null
+          # 深嵌套（>32 层）与 8193 字节上限：解析前护栏直接降级。
+          python3 -c 'print("[" * 40 + "]" * 40)' |
+            sudo tee /run/probe/egress/connector-state.json >/dev/null
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "unknown" and
+            (.modules.connector.detail | contains("nesting")) and
+            .modules.kafka.state == "unknown"
+          ' <<<"${health}" >/dev/null
+          python3 -c 'print("x" * 8193)' |
+            sudo tee /run/probe/egress/connector-state.json >/dev/null
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "unknown" and
+            (.modules.connector.detail | contains("8192")) and
+            .modules.kafka.state == "unknown"
+          ' <<<"${health}" >/dev/null
           sudo rm -f /run/probe/egress/connector-state.json
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
           jq -e '
