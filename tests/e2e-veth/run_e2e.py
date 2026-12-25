@@ -108,6 +108,40 @@ def read_json(path: Path) -> dict:
         return {}
 
 
+def read_jsonl_strict(path: Path) -> list[dict]:
+    """Read a JSONL file, failing on a malformed line instead of skipping it."""
+    records: list[dict] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return records
+    for number, line in enumerate(lines, start=1):
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise Failure(f"{path}:{number} is not valid JSON: {exc}") from None
+        if not isinstance(value, dict):
+            raise Failure(f"{path}:{number} is not a JSON object")
+        records.append(value)
+    return records
+
+
+def assert_no_suricata_violations(env: Env, phase: str, strict: bool = False) -> dict:
+    """Fail on any ``.part``/unreadable record written by the Suricata stand-in.
+
+    ``strict`` is used after the stand-in has stopped, so a partial trailing
+    line is itself a harness bug rather than an in-flight write.
+    """
+    records = (read_jsonl_strict(env.suricata_violations)
+               if strict else read_jsonl(env.suricata_violations))
+    check(not records,
+          f"stand-in Suricata recorded handoff violations ({phase}): {records[:5]}")
+    return {"violations": 0}
+
+
 def tail(path: Path, lines: int = 120) -> str:
     try:
         content = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -1042,12 +1076,17 @@ def partial_segments(directory: Path) -> list[str]:
 
 
 def assert_handoff_links(spool_dir: Path, handoff_dir: Path,
-                         settle_timeout: float = 5.0) -> dict:
+                         settle_timeout: float = 5.0,
+                         require_nonempty: bool = True) -> dict:
     """Assert spool<->handoff parity, retrying while segments rotate/evict.
 
     The spool rotates and evicts segments concurrently with this check, so a
     single snapshot can straddle a rename/unlink. Every failed attempt is
     retried until ``settle_timeout``; only a persistent mismatch fails.
+    ``require_nonempty`` rejects the vacuous ``0 == 0`` result: callers that
+    claim to verify handoff links before eviction must observe at least one
+    complete segment. Retention's final cleanup intentionally allows empty
+    directories and passes ``False``.
     """
     deadline = time.monotonic() + settle_timeout
     last_problem = "not evaluated"
@@ -1062,6 +1101,10 @@ def assert_handoff_links(spool_dir: Path, handoff_dir: Path,
             partials = partial_segments(handoff_dir)
             if partials:
                 raise Failure(f"partial segment visible in handoff: {partials}")
+            if require_nonempty and not spool_names:
+                raise Failure(
+                    f"no complete spool segment in {spool_dir} (and no handoff link); "
+                    "the link assertion would be vacuous")
             for name in spool_names:
                 try:
                     spool_stat = (spool_dir / name).stat()
@@ -1082,26 +1125,86 @@ def assert_handoff_links(spool_dir: Path, handoff_dir: Path,
             time.sleep(0.05)
 
 
+def spool_file_bytes(spool_dir: Path) -> int:
+    """Return the on-disk bytes of every spool pcap/part file."""
+    try:
+        return sum(entry.stat().st_size for entry in spool_dir.iterdir()
+                   if entry.name.startswith("spool-"))
+    except FileNotFoundError:
+        return 0
+
+
+def assert_spool_accounting(probe: Probe, spool_dir: Path, description: str,
+                            timeout: float = 10.0) -> dict:
+    """Wait until spool ``used_bytes`` equals the files that still exist.
+
+    This is the orphan-accounting invariant: an evicted spool segment whose
+    ready hard link still exists (transient under #109's spool-first order)
+    must remain counted in ``used_bytes`` until the link is actually removed.
+    Equality after the queue drains therefore proves that no orphan bytes
+    leaked out of the budget accounting and no untracked file remains.
+    """
+    def attempt() -> dict | None:
+        stats = probe.stats()["spool"]
+        actual = spool_file_bytes(spool_dir)
+        used = int(stats.get("used_bytes", 0))
+        if int(stats.get("queue_depth", 0)) == 0 and used == actual:
+            return {"used_bytes": used, "spool_file_bytes": actual,
+                    "queue_depth": 0}
+        return None
+
+    return wait_for(description, attempt, timeout=timeout)
+
+
 # ---------------------------------------------------------------------------
-# Handoff monitor (link-before-file cleanup order evidence)
+# Handoff monitor (eviction lifecycle evidence)
 # ---------------------------------------------------------------------------
 
 
 class HandoffMonitor:
+    """Continuously observe the spool<->handoff link lifecycle.
+
+    The supported cleanup order is the one implemented by #109: the spool
+    segment is removed first, then its ready hard link. A sample can therefore
+    see a ready link whose spool segment is already gone; that transient is an
+    orphan to be cleaned by the next retry, not a violation. The monitor
+    asserts the order-independent final invariants instead:
+
+      * ``.part`` never appears in handoff (violation at any sample);
+      * spool segment removals are counted so callers can require a
+        non-vacuous eviction;
+      * every observed orphan ready link is gone at final;
+      * at final no ready link without its spool segment remains.
+
+    The old link-first order also satisfies these invariants, so the same
+    harness works on main before #109 merges and on #109's spool-first code.
+    """
+
     def __init__(self, spool_dir: Path, handoff_dir: Path) -> None:
         self.spool_dir = spool_dir
         self.handoff_dir = handoff_dir
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
-        self.violations: list[dict] = []
-        self.link_removed_observations = 0
-        self.linked_seen: set[str] = set()
+        self.partial_visible: set[str] = set()
+        self.spool_seen: set[str] = set()
+        self.spool_removed: set[str] = set()
+        self.ready_seen: set[str] = set()
+        self.ready_removed: set[str] = set()
+        self.orphan_ready_seen: set[str] = set()
+        self.last_spool: set[str] = set()
+        self.last_ready: set[str] = set()
+        self.final_spool: set[str] = set()
+        self.final_ready: set[str] = set()
+        self.stopped = False
 
     def start(self) -> None:
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
     def stop(self) -> None:
+        if self.stopped:
+            return
+        self.stopped = True
         self.stop_event.set()
         if self.thread is not None:
             self.thread.join(timeout=5)
@@ -1114,28 +1217,43 @@ class HandoffMonitor:
     def _sample(self, final: bool = False) -> None:
         spool = set(complete_segments(self.spool_dir))
         ready = set(complete_segments(self.handoff_dir))
-        for entry in partial_segments(self.handoff_dir):
-            self.violations.append({"event": "partial_visible", "name": entry})
-        if not final:
-            for name in ready:
-                self.linked_seen.add(name)
-        for name in list(self.linked_seen):
-            if name not in spool:
-                self.linked_seen.discard(name)
-                continue
-            if name not in ready:
-                self.link_removed_observations += 1
-                self.linked_seen.discard(name)
-        for name in ready:
-            if name not in spool:
-                self.violations.append({"event": "handoff_without_spool", "name": name})
+        self.partial_visible.update(partial_segments(self.handoff_dir))
+        if final:
+            self.final_spool = spool
+            self.final_ready = ready
+            return
+        self.spool_seen.update(spool)
+        self.ready_seen.update(ready)
+        self.spool_removed.update(self.last_spool - spool)
+        self.ready_removed.update(self.last_ready - ready)
+        self.orphan_ready_seen.update(ready - spool)
+        self.last_spool = spool
+        self.last_ready = ready
 
     def assert_clean(self) -> dict:
         self.stop()
-        check(not self.violations, f"handoff monitor violations: {self.violations[:5]}")
+        problems: list[str] = []
+        if self.partial_visible:
+            problems.append(f".part visible in handoff: {sorted(self.partial_visible)[:5]}")
+        final_orphans = self.final_ready - self.final_spool
+        if final_orphans:
+            problems.append(
+                f"ready links without spool segment at final: {sorted(final_orphans)[:5]}")
+        uncleaned = self.orphan_ready_seen & self.final_ready
+        if uncleaned:
+            problems.append(
+                f"orphan ready links still present at final: {sorted(uncleaned)[:5]}")
+        check(not problems, "handoff monitor violations: " + "; ".join(problems))
         return {
-            "link_removed_before_spool_observations": self.link_removed_observations,
-            "violations": 0,
+            "spool_segments_seen": len(self.spool_seen),
+            "spool_segments_removed": len(self.spool_removed),
+            "ready_links_seen": len(self.ready_seen),
+            "ready_links_removed": len(self.ready_removed),
+            "orphan_ready_observations": len(self.orphan_ready_seen),
+            "orphan_ready_cleaned": len(self.orphan_ready_seen - self.final_ready),
+            "final_spool_segments": len(self.final_spool),
+            "final_ready_links": len(self.final_ready),
+            "partial_violations": len(self.partial_visible),
         }
 
 
@@ -1311,6 +1429,9 @@ def scenario_main(env: Env) -> None:
     spool = env.spool_config(main_dir / "spool", handoff=True)
     probe = env.start_probe("main", spool)
     env.add_rule(probe)
+    main_monitor = HandoffMonitor(main_dir / "spool", main_dir / "handoff")
+    main_monitor.start()
+    env.cleanup.add("stop main handoff monitor", main_monitor.stop)
 
     frames, expected, captured_expected = build_main_frames()
     check(captured_expected == 93, f"main frame model drifted: {captured_expected}")
@@ -1372,6 +1493,11 @@ def scenario_main(env: Env) -> None:
              lambda: len(complete_segments(main_dir / "spool")) >= 1, timeout=15.0)
     link_evidence = assert_handoff_links(main_dir / "spool", main_dir / "handoff",
                                          settle_timeout=10.0)
+    check(link_evidence["segments"] > 0,
+          "main handoff link assertion would be vacuous (no complete segment)")
+    main_monitor_evidence = main_monitor.assert_clean()
+    time.sleep(0.1)
+    suricata_violation_evidence = assert_no_suricata_violations(env, "main")
 
     writer = env.trigger_zeek_logs()
     check(writer.get("ok") is True, f"stand-in Zeek SPK-01 writer failed: {writer}")
@@ -1415,6 +1541,8 @@ def scenario_main(env: Env) -> None:
             "pcap_frames": len(pcap_keys),
             "forward_tuples": len(zeek_tuples),
             **link_evidence,
+            **main_monitor_evidence,
+            **suricata_violation_evidence,
             **zeek_evidence,
             **alert_evidence,
             "invalid_timestamps": invalid,
@@ -1966,7 +2094,17 @@ def scenario_eviction(env: Env) -> None:
     # The stand-in Zeek consumer parses/writes every frame in Python; keep the
     # injection rate below its throughput so a scheduling hiccup cannot drop
     # frames in the kernel packet socket and turn the fan-out assertion flaky.
-    env.send(frames, pacing_s=0.002)
+    # Split the batch to prove that handoff links exist while the probe is
+    # running and before max_bytes eviction starts (800 frames stay below the
+    # 1 MiB budget).
+    env.send(frames[:800], pacing_s=0.002)
+    wait_for("budget pre-eviction spool segment",
+             lambda: len(complete_segments(budget_spool)) >= 1, timeout=15.0)
+    budget_pre_links = assert_handoff_links(budget_spool, budget_handoff,
+                                            settle_timeout=10.0)
+    check(budget_pre_links["segments"] > 0,
+          "budget pre-eviction handoff assertion is vacuous (no segment)")
+    env.send(frames[800:], pacing_s=0.002)
 
     def budget_attempt() -> dict | None:
         stats = probe.stats()["spool"]
@@ -1992,30 +2130,37 @@ def scenario_eviction(env: Env) -> None:
           "budget eviction bytes were not counted")
     check(not partial_segments(budget_handoff),
           "handoff contains a partial segment during budget eviction")
+    budget_accounting = assert_spool_accounting(
+        probe, budget_spool, "budget eviction used_bytes to match on-disk bytes")
     assert_handoff_links(budget_spool, budget_handoff, settle_timeout=10.0)
     env.stop_probe()
     assert_handoff_links(budget_spool, budget_handoff, settle_timeout=10.0)
     budget_monitor = monitor.assert_clean()
+    check(budget_monitor["spool_segments_removed"] > 0,
+          "handoff monitor did not observe a spool segment removal during max_bytes eviction")
     env.results.add(
         "spool_rotation_budget_eviction",
         "pass",
-        "small segment sizes rotated the spool; max_bytes eviction was counted; handoff "
-        "never exposed .part and the 10ms monitor never saw a handoff link outlive its spool "
-        "segment",
+        "small segment sizes rotated the spool; max_bytes eviction was counted; "
+        "pre-eviction handoff links were verified while running; the 10ms monitor "
+        "observed spool segment removal and no .part; used_bytes matched on-disk bytes",
         {
             "segments_completed": budget.get("segments_completed"),
             "budget_segments": budget["evicted"]["budget_segments"],
             "budget_bytes": budget["evicted"]["budget_bytes"],
+            "pre_eviction_links": budget_pre_links,
+            "accounting": budget_accounting,
             **budget_monitor,
         },
     )
+
 
     retention_dir = env.run_dir / "eviction_retention"
     retention_spool = retention_dir / "spool"
     retention_handoff = retention_dir / "handoff"
     retention_config = env.spool_config(retention_spool, handoff=True, max_bytes=64 << 20,
                                         segment_bytes=65536, segment_interval_ms=100,
-                                        retention_ms=1000, recovery_interval_ms=100,
+                                        retention_ms=3000, recovery_interval_ms=100,
                                         queue_capacity=8192, queue_bytes=8 << 20)
     probe2 = env.start_probe("eviction_retention", retention_config)
     env.add_rule(probe2)
@@ -2024,7 +2169,20 @@ def scenario_eviction(env: Env) -> None:
     base2 = probe2.stats()
     second = [build_udp_frame(CLIENT_IP, SERVER_IP, CLIENT_SPORT, SERVER_PORT, 10600 + index,
                               f"retain:{index:03d}", payload_size=700) for index in range(300)]
-    env.send(second, pacing_s=0.002)
+    # Prove handoff links exist before retention eviction, while the probe is
+    # still running. A small first batch creates a complete segment well
+    # inside the 3s retention window; the rest of the traffic follows after
+    # the pre-eviction inode/nlink assertion, so retention cannot race it.
+    env.send(second[:20], pacing_s=0.001)
+    wait_for("retention pre-eviction spool segment",
+             lambda: len(complete_segments(retention_spool)) >= 1, timeout=15.0)
+    retention_pre_links = assert_handoff_links(retention_spool, retention_handoff,
+                                               settle_timeout=10.0)
+    check(retention_pre_links["segments"] > 0 and retention_pre_links["links"] > 0,
+          "retention pre-eviction handoff assertion is vacuous (no segment/link)")
+    pre_eviction_names = set(complete_segments(retention_spool))
+    check(pre_eviction_names, "pre-eviction spool segment disappeared before it was recorded")
+    env.send(second[20:], pacing_s=0.002)
     wait_for(
         "all 300 retention-phase frames captured",
         lambda: stats_counter(probe2.stats(), "captured")
@@ -2036,29 +2194,54 @@ def scenario_eviction(env: Env) -> None:
         "spool segments to rotate in the retention phase",
         lambda: probe2.stats()["spool"].get("segments_completed", 0) >= 2, timeout=20.0,
     )
-    time.sleep(2.0)
+    time.sleep(4.0)
 
     def retention_attempt() -> dict | None:
         stats_now = probe2.stats()["spool"]
-        return stats_now if stats_now.get("evicted", {}).get("retention_segments", 0) >= 1 else None
+        if (stats_now.get("evicted", {}).get("retention_segments", 0) >= 1
+                and not complete_segments(retention_spool)
+                and not complete_segments(retention_handoff)):
+            return stats_now
+        return None
 
-    retention = wait_for("retention_ms eviction", retention_attempt, timeout=20.0)
+    retention = wait_for(
+        "retention_ms eviction to remove spool segments and ready links",
+        retention_attempt, timeout=20.0)
     check(retention["evicted"]["retention_segments"] >= 1,
           "retention eviction did not happen")
     check(not partial_segments(retention_handoff),
           "handoff contains a .part after retention eviction")
+    retention_accounting = assert_spool_accounting(
+        probe2, retention_spool, "retention eviction used_bytes to match on-disk bytes")
     env.stop_probe()
-    assert_handoff_links(retention_spool, retention_handoff, settle_timeout=10.0)
+    retention_final_links = assert_handoff_links(retention_spool, retention_handoff,
+                                                 settle_timeout=10.0,
+                                                 require_nonempty=False)
+    final_spool = set(complete_segments(retention_spool))
+    final_ready = set(complete_segments(retention_handoff))
+    check(not (pre_eviction_names & final_spool),
+          f"pre-eviction spool segments survived retention eviction: "
+          f"{sorted(pre_eviction_names & final_spool)[:5]}")
+    check(not (pre_eviction_names & final_ready),
+          f"pre-eviction handoff links survived retention eviction: "
+          f"{sorted(pre_eviction_names & final_ready)[:5]}")
     retention_monitor = monitor2.assert_clean()
+    check(retention_monitor["spool_segments_removed"] > 0,
+          "handoff monitor did not observe a spool segment removal during retention eviction")
     env.results.add(
         "spool_retention_eviction_handoff",
         "pass",
-        "retention_ms=1s evicted aged segments; handoff never exposed .part and the 10ms "
-        "monitor never saw a handoff link outlive its spool segment",
+        "retention_ms=3s: pre-eviction handoff links verified while running, then aged "
+        "spool segments were removed and ready links cleaned; the 10ms monitor observed "
+        "spool removal and orphan cleanup; used_bytes matched on-disk bytes",
         {
             "segments_completed": retention.get("segments_completed"),
             "retention_segments": retention["evicted"]["retention_segments"],
             "retention_bytes": retention["evicted"]["retention_bytes"],
+            "pre_eviction_links": retention_pre_links,
+            "pre_eviction_segments": sorted(pre_eviction_names),
+            "final_cleanup_links": retention_final_links,
+            "accounting": retention_accounting,
             **retention_monitor,
         },
     )
@@ -2226,6 +2409,11 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if env is not None:
             env.stop_all()
+            try:
+                assert_no_suricata_violations(env, "final", strict=True)
+                log("[PASS] suricata_handoff_violations: no .part or unreadable segment recorded")
+            except Failure as exc:
+                results.add("suricata_handoff_violations", "fail", str(exc))
         cleanup.run()
 
     duration = time.monotonic() - started
