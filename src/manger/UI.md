@@ -107,5 +107,7 @@ MANGER_UI_DIR=/opt/probe-ui/ui
 ## CI
 
 `.github/workflows/ui.yml`（path filter `ui/**`）：repo hygiene → `npm ci` →
-lint → typecheck → vitest → build → 上传 `ui-dist`。与 `ci.yml`、`manger.yml`
-相互独立。
+lint → typecheck → vitest（jsdom 组件）→ Playwright e2e（五闭环，MSW）→ build →
+上传 `ui-dist` 与 `playwright-report`。另有 `openapi-contract` job：临时启动 BFF，
+`npm run sync:openapi` 重新生成 `src/api/schema.d.ts` 后 `git diff --exit-code`。
+与 `ci.yml`、`manger.yml`、`helper.yml` 相互独立。

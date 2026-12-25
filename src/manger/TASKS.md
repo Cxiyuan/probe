@@ -144,8 +144,10 @@
       `index.html` 只告警降级，`--check` 回显 `ui_dir` 且不建目录。
       187 个测试、总覆盖率 90.26%（门禁 65%），ruff/mypy/compileall/`--check` 冒烟全过
       （run 51725046025，PR #81）。
-- [ ] T-67 OpenAPI 类型生成与漂移检查。
-- [ ] T-68 Playwright 五闭环 e2e 与截图产物。
+- [x] T-67 OpenAPI 类型生成与漂移检查：`ui/scripts/sync-openapi.mjs` + `openapi-contract`
+      job（临时起 BFF 重新生成 `src/api/schema.d.ts`，`git diff --exit-code`），PR #82。
+- [x] T-68 Playwright 五闭环 e2e 与截图产物：6 条用例（chromium，MSW）+ 截图/report
+      artifact；同 PR #82 增加 9 条 jsdom 组件测试。
 
 纪律例外（owner 批准）：前端线本地允许 `npm install` 与 `npm run dev`
 （可用 Orca 内置浏览器截图）；lint/typecheck/test/build 仍在 CI 执行。
