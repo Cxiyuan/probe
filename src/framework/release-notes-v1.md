@@ -57,7 +57,8 @@
     **不缓存、不回放**；fresh A 自动恢复（spool 重启 + capture 重建），恢复失败按 5 s
     重试并在 health 可见。unknown/unavailable/stale 不动作；`control_business=false`
     时只观测。启动即 fresh C 时以 stopped 启动（不建 capture，API 正常）。
-  - `modules.capture.state` 改为真实线程状态；`modules.flow.state` 跟随业务状态机；
+  - `modules.capture.state`/`modules.flow.state` 保持 legacy 语义（进程存活期间固定
+    `running`，旧客户端断言不破）；新增 `runtime_state` 反映真实线程/业务状态。
     `modules.zeek.state` 仍表示 dispatch veth 链路状态（不代表 Zeek 进程存活）。
   - 新增 `modules.suricata`（只报告 probe 可观测事实：`enabled`、`state`、`handoff`、
     `container=not_observed`、`detail`）与 `spool.handoff`/`modules.spool.handoff`

@@ -1090,8 +1090,10 @@ jobs:
             .business.last_error == null and
             (.business.since_ms | type) == "number" and
             .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "running" and
             (.modules.capture.captured.packets | type) == "number" and
             .modules.flow.state == "running" and
+            .modules.flow.runtime_state == "running" and
             (.modules.flow.active_flows | type) == "number" and
             (.modules.spool.state | type) == "string" and
             .modules.spool.handoff.enabled == false and
@@ -1182,12 +1184,19 @@ jobs:
           mono_ms() {
             python3 -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1000))'
           }
+          install_connector_state() {
+            # 原子写：先写同目录临时文件再 rename，避免 probe 读到半截 JSON。
+            sudo mkdir -p /run/probe/egress
+            local tmp
+            tmp="$(sudo mktemp /run/probe/egress/.connector-state.XXXXXX)"
+            sudo tee "${tmp}" >/dev/null
+            sudo mv -f "${tmp}" /run/probe/egress/connector-state.json
+          }
           write_connector_state() {
             local state="$1" updated_ms="$2" reason="$3"
-            sudo mkdir -p /run/probe/egress
             printf '{"state":"%s","epoch":7,"pid":12345,"boot_id":"%s","updated_monotonic_ms":%s,"reason":"%s"}\n' \
               "${state}" "${boot_id}" "${updated_ms}" "${reason}" |
-              sudo tee /run/probe/egress/connector-state.json >/dev/null
+              install_connector_state
           }
           write_connector_state A "$(mono_ms)" "ci_a"
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
@@ -1200,7 +1209,10 @@ jobs:
             .modules.kafka.state == "available" and
             .modules.kafka.business == "running" and
             .business.state == "running" and
-            .modules.capture.state == "running"
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "running" and
+            .modules.flow.state == "running" and
+            .modules.flow.runtime_state == "running"
           ' <<<"${health}" >/dev/null
 
           # stale C / 缺失状态文件不得误停业务（no false stop）。
@@ -1211,8 +1223,11 @@ jobs:
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
           jq -e '
             .modules.connector.state == "unknown" and
+            .modules.connector.stale == true and
+            (.modules.connector.detail | contains("stale")) and
             .business.state == "running" and
-            .modules.capture.state == "running"
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "running"
           ' <<<"${health}" >/dev/null
           sudo rm -f /run/probe/egress/connector-state.json
           sleep 0.7
@@ -1220,8 +1235,56 @@ jobs:
           jq -e '
             .modules.connector.state == "unavailable" and
             .business.state == "running" and
-            .modules.capture.state == "running"
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "running" and
+            .modules.flow.state == "running" and
+            .modules.flow.runtime_state == "running"
           ' <<<"${health}" >/dev/null
+
+          # P2-5：业务运行中写入非法 JSON / raw NUL / 深嵌套 / 超长，均不得误停业务。
+          # 每个非法态至少经过一个 500 ms 监控轮询后再断言（connector=unknown 只观测）。
+          printf 'not-json\n' | install_connector_state
+          sleep 0.7
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "unknown" and
+            (.modules.connector.detail | length) > 0 and
+            .business.state == "running" and
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "running"
+          ' <<<"${health}" >/dev/null
+          printf '{"state":"A","epoch":7,"pid":12345,"boot_id":"%s","updated_monotonic_ms":%s,"reason":"nul"}\0garbage\n' \
+            "${boot_id}" "$(mono_ms)" | install_connector_state
+          sleep 0.7
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "unknown" and
+            (.modules.connector.detail | contains("NUL")) and
+            .business.state == "running" and
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "running"
+          ' <<<"${health}" >/dev/null
+          python3 -c 'print("[" * 40 + "]" * 40)' | install_connector_state
+          sleep 0.7
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "unknown" and
+            (.modules.connector.detail | contains("nesting")) and
+            .business.state == "running" and
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "running"
+          ' <<<"${health}" >/dev/null
+          python3 -c 'print("x" * 8193)' | install_connector_state
+          sleep 0.7
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "unknown" and
+            (.modules.connector.detail | contains("8192")) and
+            .business.state == "running" and
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "running"
+          ' <<<"${health}" >/dev/null
+          sudo rm -f /run/probe/egress/connector-state.json
 
           write_connector_state C "$(mono_ms)" "ci_c"
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
@@ -1239,7 +1302,7 @@ jobs:
             if jq -e '
               .business.state == "stopped" and
               .business.reason == "kafka_unavailable" and
-              .modules.capture.state == "stopped"
+              .modules.capture.runtime_state == "stopped"
             ' <<<"${stopped_health}" >/dev/null 2>&1; then
               break
             fi
@@ -1250,8 +1313,10 @@ jobs:
             .business.reason == "kafka_unavailable" and
             .business.control_enabled == true and
             .business.last_error == null and
-            .modules.capture.state == "stopped" and
-            .modules.flow.state == "stopped" and
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "stopped" and
+            .modules.flow.state == "running" and
+            .modules.flow.runtime_state == "stopped" and
             .modules.spool.state == "stopped"
           ' <<<"${stopped_health}" >/dev/null
           stopped_packets="$(jq -r '.modules.capture.captured.packets' <<<"${stopped_health}")"
@@ -1277,57 +1342,75 @@ jobs:
             .modules.connector.last_state == "A" and
             .modules.kafka.state == "unknown" and
             .business.state == "stopped" and
-            .modules.capture.state == "stopped"
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "stopped" and
+            .modules.flow.state == "running" and
+            .modules.flow.runtime_state == "stopped"
           ' <<<"${health}" >/dev/null
-          printf 'not-json\n' | sudo tee /run/probe/egress/connector-state.json >/dev/null
+          printf 'not-json\n' | install_connector_state
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
           jq -e '
             .modules.connector.state == "unknown" and
             .modules.connector.stale == true and
             (.modules.connector.detail | length) > 0 and
-            .modules.kafka.state == "unknown"
+            .modules.kafka.state == "unknown" and
+            .business.state == "stopped" and
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "stopped"
           ' <<<"${health}" >/dev/null
           # NUL 后缀：vendored nlohmann 把 raw NUL 视为 end_of_input，合法 JSON 后接
-          # NUL + 垃圾必须降级，不能当作 fresh A。
+          # NUL + 垃圾必须降级，不能当作 fresh A，也不得恢复业务。
           printf '{"state":"A","epoch":7,"pid":12345,"boot_id":"%s","updated_monotonic_ms":%s,"reason":"nul"}\0garbage\n' \
             "${boot_id}" "$(mono_ms)" |
-            sudo tee /run/probe/egress/connector-state.json >/dev/null
+            install_connector_state
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
           jq -e '
             .modules.connector.state == "unknown" and
             .modules.connector.stale == true and
             (.modules.connector.detail | contains("NUL")) and
-            .modules.kafka.state == "unknown"
+            .modules.kafka.state == "unknown" and
+            .business.state == "stopped" and
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "stopped"
           ' <<<"${health}" >/dev/null
           # raw 非法 UTF-8（0xFF/0xFE）在 JSON 字符串内：lexer 在 parse 阶段拒绝
           # 整份文档，必须降级 unknown 且 reason=null（不得把非法字节带进响应）。
           printf '{"state":"A","epoch":7,"pid":12345,"boot_id":"%s","updated_monotonic_ms":%s,"reason":"bad\xff\xfe"}\n' \
             "${boot_id}" "$(mono_ms)" |
-            sudo tee /run/probe/egress/connector-state.json >/dev/null
+            install_connector_state
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
           jq -e '
             .modules.connector.state == "unknown" and
             .modules.connector.stale == true and
             .modules.connector.reason == null and
             (.modules.connector.detail | contains("JSON")) and
-            .modules.kafka.state == "unknown"
+            .modules.kafka.state == "unknown" and
+            .business.state == "stopped" and
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "stopped"
           ' <<<"${health}" >/dev/null
           # 深嵌套（>32 层）与 8193 字节上限：解析前护栏直接降级。
           python3 -c 'print("[" * 40 + "]" * 40)' |
-            sudo tee /run/probe/egress/connector-state.json >/dev/null
+            install_connector_state
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
           jq -e '
             .modules.connector.state == "unknown" and
             (.modules.connector.detail | contains("nesting")) and
-            .modules.kafka.state == "unknown"
+            .modules.kafka.state == "unknown" and
+            .business.state == "stopped" and
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "stopped"
           ' <<<"${health}" >/dev/null
           python3 -c 'print("x" * 8193)' |
-            sudo tee /run/probe/egress/connector-state.json >/dev/null
+            install_connector_state
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
           jq -e '
             .modules.connector.state == "unknown" and
             (.modules.connector.detail | contains("8192")) and
-            .modules.kafka.state == "unknown"
+            .modules.kafka.state == "unknown" and
+            .business.state == "stopped" and
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "stopped"
           ' <<<"${health}" >/dev/null
           sudo rm -f /run/probe/egress/connector-state.json
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
@@ -1336,7 +1419,10 @@ jobs:
             .modules.connector.stale == true and
             .modules.kafka.state == "unknown" and
             .business.state == "stopped" and
-            .modules.capture.state == "stopped"
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "stopped" and
+            .modules.flow.state == "running" and
+            .modules.flow.runtime_state == "stopped"
           ' <<<"${health}" >/dev/null
           stats="$(curl -fsS http://127.0.0.1:18787/api/v1/stats)"
           jq -e '
@@ -1352,7 +1438,7 @@ jobs:
             resumed_health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
             if jq -e '
               .business.state == "running" and
-              .modules.capture.state == "running"
+              .modules.capture.runtime_state == "running"
             ' <<<"${resumed_health}" >/dev/null 2>&1; then
               break
             fi
@@ -1363,7 +1449,9 @@ jobs:
             .business.reason == null and
             .business.last_error == null and
             .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "running" and
             .modules.flow.state == "running" and
+            .modules.flow.runtime_state == "running" and
             .modules.spool.state == "normal"
           ' <<<"${resumed_health}" >/dev/null
           # 恢复后必须真实收包：loopback 上的 API 请求会产生可捕获帧。
@@ -1388,8 +1476,15 @@ jobs:
           grep -q 'business: stopped -> starting' "${RUNNER_TEMP}/probe-root.log"
           grep -q 'business: recovered after' "${RUNNER_TEMP}/probe-root.log"
 
-          sudo kill -TERM "${app_pid}" 2>/dev/null || true
-          wait "${app_pid}" 2>/dev/null || true
+          # 只向 probe 进程发 SIGTERM（不向 sudo/timeout 包装进程发），正常关闭应
+          # 返回 0；必须断言退出码，不能再用 `|| true` 吞掉。
+          sudo pkill -TERM -f '^\./build/probe --api 127\.0\.0\.1:18787$'
+          set +e
+          wait "${app_pid}"
+          app_rc=$?
+          set -e
+          echo "probe shutdown exit=${app_rc}"
+          test "${app_rc}" -eq 0
           sudo pkill -TERM -x probe 2>/dev/null || true
           sleep 0.5
           sudo rm -rf /xbits
@@ -1413,7 +1508,7 @@ jobs:
             startup_health="$(curl -fsS http://127.0.0.1:18793/api/v1/health 2>/dev/null || true)"
             if [ -n "${startup_health}" ] && jq -e '
               .business.state == "stopped" and
-              .modules.capture.state == "stopped"
+              .modules.capture.runtime_state == "stopped"
             ' <<<"${startup_health}" >/dev/null 2>&1; then
               break
             fi
@@ -1423,7 +1518,10 @@ jobs:
             .business.state == "stopped" and
             .business.reason == "kafka_unavailable" and
             .business.last_error == null and
-            .modules.capture.state == "stopped" and
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "stopped" and
+            .modules.flow.state == "running" and
+            .modules.flow.runtime_state == "stopped" and
             .modules.spool.state == "stopped" and
             .modules.spool.handoff.enabled == true and
             .modules.spool.handoff.linked_segments == 0 and
@@ -1451,7 +1549,7 @@ jobs:
             resumed_health="$(curl -fsS http://127.0.0.1:18793/api/v1/health 2>/dev/null || true)"
             if [ -n "${resumed_health}" ] && jq -e '
               .business.state == "running" and
-              .modules.capture.state == "running" and
+              .modules.capture.runtime_state == "running" and
               .modules.spool.state == "normal" and
               .modules.suricata.state == "active"
             ' <<<"${resumed_health}" >/dev/null 2>&1; then
@@ -1485,6 +1583,9 @@ jobs:
           health="$(curl -fsS http://127.0.0.1:18793/api/v1/health)"
           jq -e '
             .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "running" and
+            .modules.flow.state == "running" and
+            .modules.flow.runtime_state == "running" and
             .modules.suricata.state == "active" and
             .modules.suricata.handoff.enabled == true and
             (.modules.suricata.handoff.linked_segments >= 1) and
@@ -1501,7 +1602,7 @@ jobs:
             stopped_health="$(curl -fsS http://127.0.0.1:18793/api/v1/health)"
             if jq -e '
               .business.state == "stopped" and
-              .modules.capture.state == "stopped" and
+              .modules.capture.runtime_state == "stopped" and
               .modules.suricata.state == "stopped"
             ' <<<"${stopped_health}" >/dev/null 2>&1; then
               break
@@ -1511,12 +1612,21 @@ jobs:
           jq -e '
             .business.state == "stopped" and
             .business.reason == "kafka_unavailable" and
-            .modules.capture.state == "stopped" and
+            .modules.capture.state == "running" and
+            .modules.capture.runtime_state == "stopped" and
+            .modules.flow.state == "running" and
+            .modules.flow.runtime_state == "stopped" and
             .modules.spool.state == "stopped" and
             .modules.suricata.state == "stopped"
           ' <<<"${stopped_health}" >/dev/null
-          sudo kill -TERM "${business_pid}" 2>/dev/null || true
-          wait "${business_pid}" 2>/dev/null || true
+          # SIGTERM 必须真正送达 probe（不吞退出码）：正常关闭返回 0。
+          sudo pkill -TERM -f '^\./build/probe$'
+          set +e
+          wait "${business_pid}"
+          business_rc=$?
+          set -e
+          echo "probe shutdown exit=${business_rc}"
+          test "${business_rc}" -eq 0
           sudo pkill -TERM -x probe 2>/dev/null || true
           sleep 0.5
           grep -q 'received SIGTERM, shutting down' \

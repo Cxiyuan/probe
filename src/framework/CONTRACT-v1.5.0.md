@@ -88,7 +88,8 @@ spool、API/health/admin 正常）；其余情况正常启动。每次状态变�
 
 | 字段 | 说明 |
 | --- | --- |
-| `state` | capture 线程真实状态：`starting` / `running` / `stopping` / `stopped`（由业务状态机在动作前后发布，不伪造） |
+| `state` | **legacy 兼容字段，固定 `running`**：该字段在 v1.5.0 之前已存在；端点只在进程存活时提供，故进程存活期间不随业务状态机变化。旧客户端只断言 `state=="running"` 时，在 Kafka C（业务 stopped）下仍成立 |
+| `runtime_state` | capture 运行时真实状态：`starting` / `running` / `stopping` / `stopped`（由业务状态机在动作前后发布，不伪造；与顶层 `business.state` 同名对应：business starting/running/stopping/stopped ↔ capture runtime_state starting/running/stopping/stopped） |
 | `interface` | 运行期抓包接口名（来自 `capture.interface`） |
 | `captured` / `matched` / `filtered_out` / `accepted` / `queue_drops` / `all_down_drops` | 与 `/api/v1/stats` 同名的 `{packets,bytes}` 计数 |
 
@@ -96,7 +97,8 @@ spool、API/health/admin 正常）；其余情况正常启动。每次状态变�
 
 | 字段 | 说明 |
 | --- | --- |
-| `state` | 跟随业务状态机（`running|stopping|stopped|starting`）：flow 只在 capture 交付帧时工作，业务停止后没有输入 |
+| `state` | **legacy 兼容字段，固定 `running`**（同 §3.1；不要用它判断业务是否停止） |
+| `runtime_state` | 跟随业务状态机（`running` / `stopping` / `stopped` / `starting`）：flow 只在 capture 交付帧时工作，业务停止后没有输入 |
 | `active_flows` / `deny_cache_entries` | 流表 / deny cache gauge |
 | `buffered_fragments` / `buffered_fragment_bytes` | 分片缓存 gauge |
 | `new_flows` / `hits` / `denied` / `deny_cache_hits` / `deny_cache_evictions` / `timeouts` / `evictions` / `capacity_drops` / `internal_errors` / `no_snapshot` / `dispatch_errors` / `malformed_frames` | 与 stats 同名计数 |
@@ -187,10 +189,10 @@ FEAT-02/03 的保留/预算/审计语义。
 | 字段 | 值 |
 | --- | --- |
 | `state` | connector `A` → `available`；`C` → `unavailable`；其它 → `unknown` |
-| `business` | `A` → `running`；`C` → `stopped`；其它 → `unknown` |
+| `business` | connector 侧的**期望**业务态：`A` → `running`；`C` → `stopped`；其它 → `unknown`。它是状态文件的派生值，不是 probe 实际业务态；`control_business=false` 时可能与顶层 `business.state` 不同 |
 | `derived` | 固定 `true` |
 | `source` | 固定 `connector_control_state` |
-| `detail` | 固定说明“非真实 Kafka broker 探活” |
+| `detail` | 固定说明：connector 期望业务态，非真实 Kafka broker 探活；`control_business=false` 时可能与顶层业务态不同 |
 
 **不得**把该字段当作真实 Kafka 探活结果。v1 的 Kafka 可用性判定只有一条来源：
 connector 控制状态文件（由 connector 自己的阈值/去抖决定 A/C）。真实 metadata/admin
@@ -205,6 +207,23 @@ FEAT-06b 已交付 D8.3 的 C 态动作（动作由 probe 业务控制器执行�
 - fresh A → 自动恢复（spool 重启、capture 重建）；恢复失败可在 health 观察到并按
   5 s 间隔重试。
 - unknown/unavailable/stale 不动作；没有 connector 部署时不得误停业务。
+
+已知限制（FEAT-06b 交付范围，v1 不修复；均已在此列明而不是隐藏）：
+
+- **`modules.kafka.business` 是 connector 期望态，不是实际业务态**：字段名保持
+  v1.5.0 既有形状以维持纯加法；`control_business=false` 时它可能报 `stopped` 而顶层
+  `business.state` 仍为 `running`。需要实际态时只读顶层 `business`。
+- **去抖/驻留由 connector 负责**：probe 在下一次 500 ms 轮询应用 fresh A/C，不做
+  二次阈值或 dwell（D8.3）；连接器抖动可能带来最多一个轮询周期的状态切换。
+- **停止动作失败仍进入 `stopped`**：停 capture/关 spool 失败时以可用性优先，状态机
+  仍落 `stopped` 并写入 `business.last_error`；不自动重试停止。下一次 fresh A 会先
+  清理残留 capture 再完整重建并 `open()`。
+- **spool finalize 错误不阻断 stopped**：`ISpool::stop()` 为 `void`，finalize 失败只能
+  通过 `modules.spool.write_errors`/`last_error` 类 gauge 与审计日志观察，不改变业务
+  状态机结果（已注册的完整段可被恢复扫描重新登记）。
+- **监控线程创建失败仅记日志**：极端资源耗尽时业务控制器无法启动，进程仍提供
+  API/health/admin（人工操作可用），但不会自动停/恢复；该情况通过启动错误日志诊断，
+  health 中的 `business` 保持启动时的状态。
 
 ### 3.7 `modules.suricata`（只报告 probe 可观测事实）
 
@@ -280,14 +299,19 @@ FEAT-06b 已交付 D8.3 的 C 态动作（动作由 probe 业务控制器执行�
   200 且字段可解析（`tests/unit/api/api_test.cpp`）。
 - 业务状态机：启动即 fresh C、fresh A、unknown/stale 不动作、stopped 仅 fresh A
   恢复、control 关闭不动作、capture open 失败重试与失败清理、stop 失败仍 stopped、
-  每次状态发布到 stats（`tests/unit/business/business_test.cpp`）。
-- 健康加法：`business`、`modules.capture.state`、`modules.suricata` 全状态矩阵、
+  重试用单调时钟、`since_ms`/恢复耗时按动作完成时刻、每次状态发布到 stats
+  （`tests/unit/business/business_test.cpp`）。
+- 健康加法：`business`、`modules.capture.runtime_state`/`modules.flow.runtime_state`
+  全状态矩阵、legacy `modules.capture.state`/`modules.flow.state` 在 stopped/starting/
+  stopping 下仍固定 `running`（旧客户端兼容）、`modules.suricata` 全状态矩阵、
   `spool.handoff`/`modules.spool.handoff` 同形状（`tests/unit/api/api_test.cpp`）。
-- spool：handoff 链接/失败重试/淘汰后的 gauge 与重启对账不重复计数
-  （`tests/unit/spool/spool_test.cpp`）。
+- spool：handoff 链接/失败重试/淘汰后的 gauge 与重启对账不重复计数；worker 异常
+  退出后的 stop→start 生命周期与残留队列 drain；淘汰先段后链接（段删除失败不提前
+  释放/丢链接，链接删除失败按 orphan 重试记账）（`tests/unit/spool/spool_test.cpp`）。
 - CI：`build-test`（单元/集成）、`runtime-verification`（真实 root 启动；默认配置
-  A/C 停止/恢复、停止后计数冻结、stale/非法/缺失不误恢复、fresh A 恢复收包；
-  短段配置下 fresh-C 启动停业务、fresh A 后 spool 出段且 handoff 链接、Suricata
-  health=active、再次 fresh C 停止、stopped 状态 SIGTERM 正常退出）、
+  A/C 停止/恢复、运行中非法/ NUL/深嵌套/8 KiB 状态不误停、停止后计数冻结、
+  stale/非法/缺失不误恢复、fresh A 恢复收包；短段配置下 fresh-C 启动停业务、
+  fresh A 后 spool 出段且 handoff 链接、Suricata health=active、再次 fresh C 停止、
+  stopped 状态 SIGTERM 正常退出且断言退出码）、
   `contract-tests`、`connector-e2e`、`connector-image`、suricata-*、clang-tidy、
   sanitizer 等既有 job 不回归。

@@ -213,6 +213,8 @@ Json kafka_to_json(const ConnectorObservation& observation) {
     out["source"] = "connector_control_state";
     out["detail"] =
         "derived from connector control state (A=available/C=unavailable); "
+        "kafka.business is connector's expected business state and may differ from "
+        "top-level business when connector_state.control_business=false; "
         "not a live Kafka broker probe";
     return out;
 }
@@ -762,7 +764,11 @@ private:
         audit_connector_observation(connector);
 
         Json capture;
-        capture["state"] = capture_runtime_state_name(snapshot.business.capture_state);
+        // 兼容性（contract-v1.5.0 纯加法）：`state` 保持 base 语义——进程存活期间
+        // 固定 `running`（端点只在进程存活时提供）；真实业务/线程状态放进新增的
+        // `runtime_state`，旧客户端按 state=="running" 的断言在 Kafka C 态仍成立。
+        capture["state"] = "running";
+        capture["runtime_state"] = capture_runtime_state_name(snapshot.business.capture_state);
         capture["interface"] = config_.capture_interface;
         capture["captured"] = counter_to_json(snapshot.captured);
         capture["matched"] = counter_to_json(snapshot.matched);
@@ -772,8 +778,10 @@ private:
         capture["all_down_drops"] = counter_to_json(snapshot.all_down_drops);
 
         Json flow = flow_to_json(snapshot.flow);
-        // flow 只在 capture 交付帧时工作；业务 stop 后没有输入，状态跟随业务状态机。
-        flow["state"] = business_state_name(snapshot.business.state);
+        // 同上：legacy `state` 固定 running；`runtime_state` 跟随业务状态机
+        // （flow 只在 capture 交付帧时工作，业务停止后没有输入）。
+        flow["state"] = "running";
+        flow["runtime_state"] = business_state_name(snapshot.business.state);
 
         Json zeek;
         zeek["state"] = engine_state_name(zeek_status.state);

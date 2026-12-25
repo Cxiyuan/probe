@@ -501,9 +501,13 @@ void test_health_modules_and_connector_state(Fixture& fixture) {
     CHECK_EQ(body["contract"].get<std::string>(), std::string(probe::kContractVersion));
     CHECK_TRUE(body.contains("modules"));
     CHECK_EQ(body["modules"]["capture"]["state"].get<std::string>(), std::string("running"));
+    CHECK_EQ(body["modules"]["capture"]["runtime_state"].get<std::string>(),
+             std::string("running"));
     CHECK_EQ(body["modules"]["capture"]["interface"].get<std::string>(), std::string("any"));
     CHECK_EQ(body["modules"]["capture"]["captured"]["packets"].get<int>(), 7);
     CHECK_EQ(body["modules"]["flow"]["state"].get<std::string>(), std::string("running"));
+    CHECK_EQ(body["modules"]["flow"]["runtime_state"].get<std::string>(),
+             std::string("running"));
     CHECK_EQ(body["business"]["state"].get<std::string>(), std::string("running"));
     CHECK_EQ(body["business"]["since_ms"].get<std::int64_t>(),
              static_cast<std::int64_t>(1700000000123));
@@ -589,6 +593,9 @@ void test_health_modules_and_connector_state(Fixture& fixture) {
     CHECK_TRUE(body["modules"]["connector"]["age_ms"].get<std::int64_t>() >= 0);
     CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("available"));
     CHECK_EQ(body["modules"]["kafka"]["business"].get<std::string>(), std::string("running"));
+    // P3：detail 明确 business 是 connector 的期望态，避免与顶层实际业务态混淆。
+    CHECK_TRUE(body["modules"]["kafka"]["detail"].get<std::string>().find(
+                   "expected business state") != std::string::npos);
 
     // 合法 C：kafka=unavailable/stopped（控制状态派生，不是 broker 探活）。
     write_text_file(fixture.connector_state_path,
@@ -862,6 +869,56 @@ void test_suricata_health_states() {
     snapshot.spool.state = probe::SpoolState::kUnavailable;
     suricata = suricata_state(snapshot);
     CHECK_EQ(suricata["state"].get<std::string>(), std::string("degraded"));
+}
+
+// P1-1 兼容性：legacy `modules.capture.state` / `modules.flow.state` 在进程存活
+// 期间固定 `running`（contract-v1.5.0 base 语义）；真实线程/业务状态只放在新增的
+// `runtime_state`。只读旧字段并断言 state=="running" 的客户端在 Kafka C 态仍成立。
+void test_legacy_state_fields_stay_running_when_business_stopped() {
+    Fixture fixture;
+    if (!fixture.start_api()) {
+        return;
+    }
+    probe::StatsSnapshot snapshot;
+    snapshot.spool.enabled = true;
+    snapshot.business.state = probe::BusinessState::kStopped;
+    snapshot.business.capture_state = probe::CaptureRuntimeState::kStopped;
+    snapshot.business.reason = "kafka_unavailable";
+    snapshot.business.control_enabled = true;
+    fixture.stats.snapshot_data = snapshot;
+
+    Response health = request(fixture, "GET", "/api/v1/health");
+    CHECK_EQ(health.status, 200);
+    Json body = parse_body(health);
+    CHECK_EQ(body["modules"]["capture"]["state"].get<std::string>(), std::string("running"));
+    CHECK_EQ(body["modules"]["capture"]["runtime_state"].get<std::string>(),
+             std::string("stopped"));
+    CHECK_EQ(body["modules"]["flow"]["state"].get<std::string>(), std::string("running"));
+    CHECK_EQ(body["modules"]["flow"]["runtime_state"].get<std::string>(),
+             std::string("stopped"));
+    CHECK_EQ(body["business"]["state"].get<std::string>(), std::string("stopped"));
+
+    // starting / stopping 也只改变 runtime_state。
+    snapshot.business.state = probe::BusinessState::kStarting;
+    snapshot.business.capture_state = probe::CaptureRuntimeState::kStarting;
+    fixture.stats.snapshot_data = snapshot;
+    body = parse_body(request(fixture, "GET", "/api/v1/health"));
+    CHECK_EQ(body["modules"]["capture"]["state"].get<std::string>(), std::string("running"));
+    CHECK_EQ(body["modules"]["capture"]["runtime_state"].get<std::string>(),
+             std::string("starting"));
+    CHECK_EQ(body["modules"]["flow"]["state"].get<std::string>(), std::string("running"));
+    CHECK_EQ(body["modules"]["flow"]["runtime_state"].get<std::string>(),
+             std::string("starting"));
+
+    snapshot.business.state = probe::BusinessState::kStopping;
+    snapshot.business.capture_state = probe::CaptureRuntimeState::kStopping;
+    fixture.stats.snapshot_data = snapshot;
+    body = parse_body(request(fixture, "GET", "/api/v1/health"));
+    CHECK_EQ(body["modules"]["capture"]["state"].get<std::string>(), std::string("running"));
+    CHECK_EQ(body["modules"]["capture"]["runtime_state"].get<std::string>(),
+             std::string("stopping"));
+    CHECK_EQ(body["modules"]["flow"]["runtime_state"].get<std::string>(),
+             std::string("stopping"));
 }
 
 void test_connector_state_disabled() {
@@ -1398,6 +1455,7 @@ int main() {
     }
     test_payload_too_large();
     test_suricata_health_states();
+    test_legacy_state_fields_stay_running_when_business_stopped();
     {
         Fixture fixture;
         if (fixture.start_api()) {
