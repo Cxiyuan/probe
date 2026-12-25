@@ -3,17 +3,26 @@
 // 路由自己分派：每个 HTTP 方法注册一条 ".*" 兜底路由，再在 route() 里按路径判定，
 // 这样"未知路由 404 / 已知路由方法不支持 405 + Allow"由我们给出确定性行为。
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "httplib.h"
 #include "nlohmann/json.hpp"
@@ -136,6 +145,460 @@ Json spool_to_json(const SpoolGauges& spool) {
     out["queue_bytes"] = spool.queue_bytes;
     out["free_bytes"] = spool.free_bytes;
     out["min_free_bytes"] = spool.min_free_bytes;
+    return out;
+}
+
+// ---- connector 控制状态观测（FEAT-06a / contract-v1.5.0） ----
+//
+// connector 每 1s 原子写一行 JSON（state/epoch/pid/boot_id/updated_monotonic_ms/
+// reason）。health/stats 只读该文件，并在缺失/非法/过期时降级为
+// unavailable/unknown；任何读取错误都不得让 API 失败。Kafka 状态只从 connector
+// 控制状态派生，不代表真实 broker 探活（06b 才做故障停业务动作）。
+constexpr std::size_t kMaxConnectorStateBytes = 8192;
+constexpr std::size_t kMaxConnectorStateNesting = 32;
+constexpr std::size_t kMaxReasonBytes = 200;
+constexpr std::size_t kMaxDetailBytes = 512;
+constexpr std::int64_t kConnectorAuditIntervalMs = 30000;
+
+std::string trim_whitespace(const std::string& text) {
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return {};
+    }
+    const auto last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+std::string read_boot_id_file() {
+    std::ifstream input("/proc/sys/kernel/random/boot_id");
+    if (!input) {
+        return {};
+    }
+    std::string line;
+    std::getline(input, line);
+    return trim_whitespace(line);
+}
+
+std::int64_t clock_ms(clockid_t clock_id) {
+    struct timespec now {};
+    if (::clock_gettime(clock_id, &now) != 0) {
+        return 0;
+    }
+    return static_cast<std::int64_t>(now.tv_sec) * 1000 +
+           static_cast<std::int64_t>(now.tv_nsec) / 1000000;
+}
+
+// 状态文本进 JSON 前统一脱敏：控制字符变空格、非法 UTF-8 变 '?'、按字节限长，
+// 且只在完整 UTF-8 码点边界截断（避免 nlohmann::json::dump 因半截码点抛异常）。
+std::string sanitize_utf8(const std::string& text, std::size_t max_bytes) {
+    std::string out;
+    out.reserve(std::min(text.size(), max_bytes));
+    std::size_t index = 0;
+    while (index < text.size() && out.size() < max_bytes) {
+        const unsigned char byte = static_cast<unsigned char>(text[index]);
+        if (byte < 0x20 || byte == 0x7f) {
+            if (out.empty() || out.back() != ' ') {
+                out.push_back(' ');
+            }
+            ++index;
+            continue;
+        }
+        std::size_t length = 1;
+        if (byte < 0x80) {
+            length = 1;
+        } else if ((byte & 0xe0) == 0xc0) {
+            length = 2;
+        } else if ((byte & 0xf0) == 0xe0) {
+            length = 3;
+        } else if ((byte & 0xf8) == 0xf0) {
+            length = 4;
+        } else {
+            out.push_back('?');
+            ++index;
+            continue;
+        }
+        if (index + length > text.size()) {
+            out.push_back('?');
+            break;
+        }
+        bool valid = true;
+        for (std::size_t offset = 1; offset < length; ++offset) {
+            if ((static_cast<unsigned char>(text[index + offset]) & 0xc0) != 0x80) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) {
+            out.push_back('?');
+            ++index;
+            continue;
+        }
+        if (out.size() + length > max_bytes) {
+            break;
+        }
+        out.append(text, index, length);
+        index += length;
+    }
+    return out;
+}
+
+enum class FileReadStatus {
+    kOk,
+    kMissing,
+    kReadError,
+    kNotRegular,
+    kTooLarge,
+};
+
+// 有界读取：只接受普通文件，大小上限 8 KiB，O_NONBLOCK 避免路径被换成 FIFO 时
+// 阻塞 API 线程。文件在 fstat 后仍可能增长，read 循环继续按上限截断。
+FileReadStatus read_bounded_regular_file(const std::string& path, std::string& content,
+                                         std::string& error) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        const int saved = errno;
+        if (saved == ENOENT) {
+            return FileReadStatus::kMissing;
+        }
+        error = std::string("open: ") + std::strerror(saved);
+        return FileReadStatus::kReadError;
+    }
+    struct stat info {};
+    if (::fstat(fd, &info) != 0) {
+        const int saved = errno;
+        (void)::close(fd);
+        error = std::string("fstat: ") + std::strerror(saved);
+        return FileReadStatus::kReadError;
+    }
+    if (!S_ISREG(info.st_mode)) {
+        (void)::close(fd);
+        return FileReadStatus::kNotRegular;
+    }
+    if (info.st_size < 0 ||
+        static_cast<std::uint64_t>(info.st_size) > kMaxConnectorStateBytes) {
+        (void)::close(fd);
+        return FileReadStatus::kTooLarge;
+    }
+    std::string data;
+    data.reserve(static_cast<std::size_t>(info.st_size));
+    char buffer[4096];
+    while (true) {
+        const ssize_t read_bytes = ::read(fd, buffer, sizeof(buffer));
+        if (read_bytes > 0) {
+            data.append(buffer, static_cast<std::size_t>(read_bytes));
+            if (data.size() > kMaxConnectorStateBytes) {
+                (void)::close(fd);
+                return FileReadStatus::kTooLarge;
+            }
+            continue;
+        }
+        if (read_bytes == 0) {
+            break;
+        }
+        const int saved = errno;
+        if (saved == EINTR) {
+            continue;
+        }
+        (void)::close(fd);
+        error = std::string("read: ") + std::strerror(saved);
+        return FileReadStatus::kReadError;
+    }
+    if (::close(fd) != 0) {
+        error = std::string("close: ") + std::strerror(errno);
+        return FileReadStatus::kReadError;
+    }
+    content = std::move(data);
+    return FileReadStatus::kOk;
+}
+
+// 解析前的低成本护栏：nlohmann 没有嵌套深度上限，8 KiB 的深嵌套数组可能耗尽栈。
+bool json_nesting_within_limit(const std::string& text, std::size_t limit) {
+    std::size_t depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (const char character : text) {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (character == '\\') {
+                escaped = true;
+            } else if (character == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (character == '"') {
+            in_string = true;
+        } else if (character == '{' || character == '[') {
+            if (depth >= limit) {
+                return false;
+            }
+            ++depth;
+        } else if (character == '}' || character == ']') {
+            if (depth > 0) {
+                --depth;
+            }
+        }
+    }
+    return true;
+}
+
+bool json_u64_field(const Json& object, const char* key, std::uint64_t& out) {
+    if (!object.contains(key)) {
+        return false;
+    }
+    const Json& value = object.at(key);
+    if (value.is_number_unsigned()) {
+        out = value.get<std::uint64_t>();
+        return true;
+    }
+    if (value.is_number_integer()) {
+        const std::int64_t signed_value = value.get<std::int64_t>();
+        if (signed_value < 0) {
+            return false;
+        }
+        out = static_cast<std::uint64_t>(signed_value);
+        return true;
+    }
+    return false;
+}
+
+bool json_string_field(const Json& object, const char* key, std::string& out) {
+    if (!object.contains(key)) {
+        return false;
+    }
+    const Json& value = object.at(key);
+    if (!value.is_string()) {
+        return false;
+    }
+    out = value.get<std::string>();
+    return true;
+}
+
+struct ConnectorObservation {
+    bool enabled = false;
+    std::string state = "unknown";  // A / C / unknown / unavailable
+    bool stale = true;
+    bool has_epoch = false;
+    std::uint64_t epoch = 0;
+    bool has_pid = false;
+    std::int64_t pid = 0;
+    bool has_updated_at = false;
+    std::int64_t updated_at_ms = 0;
+    bool has_age = false;
+    std::int64_t age_ms = 0;
+    bool has_reason = false;
+    std::string reason;
+    std::string last_state;  // 文件里报告过的 A/C（即使已 stale/不可信）
+    std::string detail;
+    LogLevel audit_level = LogLevel::kDebug;
+    std::string audit;
+};
+
+ConnectorObservation observe_connector_state(const ConnectorStateConfig& config) {
+    ConnectorObservation observation;
+    observation.enabled = config.enabled;
+    if (!config.enabled) {
+        observation.detail =
+            "connector state observation is disabled (connector_state.enabled=false)";
+        return observation;
+    }
+
+    auto degrade = [&observation](std::string next_state, std::string detail, bool warn) {
+        observation.state = std::move(next_state);
+        observation.detail = std::move(detail);
+        if (warn) {
+            observation.audit_level = LogLevel::kWarn;
+            observation.audit = observation.detail;
+        }
+        return observation;
+    };
+
+    std::string text;
+    std::string read_error;
+    const FileReadStatus read_status =
+        read_bounded_regular_file(config.state_file, text, read_error);
+    switch (read_status) {
+        case FileReadStatus::kMissing:
+            return degrade("unavailable",
+                           "connector state file not found: " + config.state_file, false);
+        case FileReadStatus::kReadError:
+            return degrade("unavailable",
+                           "cannot read connector state file: " + read_error, true);
+        case FileReadStatus::kNotRegular:
+            return degrade("unavailable",
+                           "connector state path is not a regular file: " + config.state_file,
+                           true);
+        case FileReadStatus::kTooLarge:
+            return degrade("unknown",
+                           "connector state file exceeds 8192 bytes: " + config.state_file, true);
+        case FileReadStatus::kOk:
+            break;
+    }
+
+    if (!json_nesting_within_limit(text, kMaxConnectorStateNesting)) {
+        return degrade("unknown", "connector state file nesting exceeds 32 levels", true);
+    }
+    Json document;
+    try {
+        document = Json::parse(text, nullptr, false);
+    } catch (const std::exception&) {
+        return degrade("unknown", "connector state file could not be parsed", true);
+    }
+    if (document.is_discarded() || !document.is_object()) {
+        return degrade("unknown", "connector state file is not a valid JSON object", true);
+    }
+
+    std::string reported_state;
+    std::string boot_id;
+    std::string reason;
+    std::uint64_t epoch = 0;
+    std::uint64_t pid = 0;
+    std::uint64_t updated_monotonic_ms = 0;
+    if (!json_string_field(document, "state", reported_state) ||
+        (reported_state != "A" && reported_state != "C")) {
+        return degrade("unknown", "connector state file has an invalid state (expected A or C)",
+                       true);
+    }
+    if (!json_u64_field(document, "epoch", epoch)) {
+        return degrade("unknown", "connector state file has a missing or invalid epoch", true);
+    }
+    if (!json_u64_field(document, "pid", pid) || pid == 0 ||
+        pid > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return degrade("unknown", "connector state file has a missing or invalid pid", true);
+    }
+    if (!json_string_field(document, "boot_id", boot_id) || boot_id.empty()) {
+        return degrade("unknown", "connector state file has a missing or invalid boot_id", true);
+    }
+    if (!json_u64_field(document, "updated_monotonic_ms", updated_monotonic_ms) ||
+        updated_monotonic_ms == 0) {
+        return degrade("unknown",
+                       "connector state file has a missing or invalid updated_monotonic_ms",
+                       true);
+    }
+    if (!json_string_field(document, "reason", reason)) {
+        return degrade("unknown", "connector state file has a missing or invalid reason", true);
+    }
+
+    observation.last_state = reported_state;
+    observation.has_epoch = true;
+    observation.epoch = epoch;
+    observation.has_pid = true;
+    observation.pid = static_cast<std::int64_t>(pid);
+    observation.has_reason = true;
+    observation.reason = sanitize_utf8(reason, kMaxReasonBytes);
+
+    const std::string local_boot = read_boot_id_file();
+    if (local_boot.empty()) {
+        return degrade("unknown",
+                       "cannot read local boot id; connector state freshness is unverifiable",
+                       true);
+    }
+    if (boot_id != local_boot) {
+        return degrade("unknown",
+                       "connector state boot_id does not match the running kernel; "
+                       "stale state ignored",
+                       true);
+    }
+    if (updated_monotonic_ms >
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return degrade("unknown",
+                       "connector state updated_monotonic_ms is out of range", true);
+    }
+    const std::int64_t now_monotonic = clock_ms(CLOCK_MONOTONIC);
+    const std::int64_t now_real = clock_ms(CLOCK_REALTIME);
+    if (now_monotonic <= 0 || now_real <= 0) {
+        return degrade("unknown",
+                       "monotonic clock is unavailable; connector state freshness is "
+                       "unverifiable",
+                       true);
+    }
+    const std::int64_t updated_monotonic =
+        static_cast<std::int64_t>(updated_monotonic_ms);
+    if (updated_monotonic > now_monotonic) {
+        return degrade("unknown",
+                       "connector state updated_monotonic_ms is in the future; state ignored",
+                       true);
+    }
+    const std::int64_t age_ms = now_monotonic - updated_monotonic;
+    observation.has_age = true;
+    observation.age_ms = age_ms;
+    observation.has_updated_at = true;
+    observation.updated_at_ms = now_real - age_ms;
+    if (age_ms > static_cast<std::int64_t>(config.stale_ms)) {
+        return degrade("unknown",
+                       "connector state is stale: age_ms=" + std::to_string(age_ms) +
+                           ", stale_ms=" + std::to_string(config.stale_ms),
+                       true);
+    }
+    observation.state = reported_state;
+    observation.stale = false;
+    observation.detail = "connector state file is fresh";
+    return observation;
+}
+
+Json connector_to_json(const ConnectorObservation& observation) {
+    Json out;
+    out["enabled"] = observation.enabled;
+    out["state"] = observation.state;
+    out["stale"] = observation.stale;
+    out["last_state"] =
+        observation.last_state.empty() ? Json(nullptr) : Json(observation.last_state);
+    out["epoch"] = observation.has_epoch ? Json(observation.epoch) : Json(nullptr);
+    out["pid"] = observation.has_pid ? Json(observation.pid) : Json(nullptr);
+    out["updated_at_ms"] =
+        observation.has_updated_at ? Json(observation.updated_at_ms) : Json(nullptr);
+    out["age_ms"] = observation.has_age ? Json(observation.age_ms) : Json(nullptr);
+    out["reason"] = observation.has_reason ? Json(observation.reason) : Json(nullptr);
+    out["detail"] = sanitize_utf8(observation.detail, kMaxDetailBytes);
+    return out;
+}
+
+// Kafka 状态是“控制状态派生”，不是 broker 探活：A=可用/业务运行，C=不可达/
+// 业务停止；无法判断（缺失/非法/过期/禁用）一律 unknown，不得猜。
+Json kafka_to_json(const ConnectorObservation& observation) {
+    Json out;
+    if (observation.state == "A") {
+        out["state"] = "available";
+        out["business"] = "running";
+    } else if (observation.state == "C") {
+        out["state"] = "unavailable";
+        out["business"] = "stopped";
+    } else {
+        out["state"] = "unknown";
+        out["business"] = "unknown";
+    }
+    out["derived"] = true;
+    out["source"] = "connector_control_state";
+    out["detail"] =
+        "derived from connector control state (A=available/C=unavailable); "
+        "not a live Kafka broker probe";
+    return out;
+}
+
+Json flow_to_json(const FlowCounters& flow) {
+    Json out;
+    out["new_flows"] = flow.new_flows;
+    out["hits"] = flow.hits;
+    out["denied"] = flow.denied;
+    out["deny_cache_hits"] = flow.deny_cache_hits;
+    out["deny_cache_evictions"] = flow.deny_cache_evictions;
+    out["timeouts"] = flow.timeouts;
+    out["evictions"] = flow.evictions;
+    out["capacity_drops"] = flow.capacity_drops;
+    out["internal_errors"] = flow.internal_errors;
+    out["no_snapshot"] = flow.no_snapshot;
+    out["dispatch_errors"] = flow.dispatch_errors;
+    out["malformed_frames"] = flow.malformed_frames;
+    out["fragments"] = Json{{"buffered", flow.fragments_buffered},
+                            {"released", flow.fragments_released},
+                            {"dropped", flow.fragments_dropped},
+                            {"overflows", flow.fragment_overflows},
+                            {"timeouts", flow.fragment_timeouts}};
+    out["active_flows"] = flow.active_flows;
+    out["deny_cache_entries"] = flow.deny_cache_entries;
+    out["buffered_fragments"] = flow.buffered_fragments;
+    out["buffered_fragment_bytes"] = flow.buffered_fragment_bytes;
     return out;
 }
 
@@ -552,7 +1015,68 @@ private:
         body["spool"] = Json{
             {"state", spool_state_name(snapshot.spool.state)},
             {"degraded", snapshot.spool.enabled && spool_state_degraded(snapshot.spool.state)}};
+        // v1.5.0 加法：各模块状态/计数；suricata 由 FEAT-03/06b 接入，06a 不伪造。
+        body["modules"] = modules_to_json(snapshot);
         write_json(response, 200, body);
+    }
+
+    void audit_connector_observation(const ConnectorObservation& observation) {
+        if (observation.audit.empty()) {
+            return;
+        }
+        const std::int64_t now = clock_ms(CLOCK_MONOTONIC);
+        std::int64_t previous = last_connector_audit_ms_.load(std::memory_order_relaxed);
+        if (previous != 0 && now >= previous && now - previous < kConnectorAuditIntervalMs) {
+            return;
+        }
+        if (!last_connector_audit_ms_.compare_exchange_strong(previous, now)) {
+            return;
+        }
+        logger_.log(observation.audit_level,
+                    "api: " + sanitize_utf8(observation.audit, kMaxDetailBytes));
+    }
+
+    Json modules_to_json(const StatsSnapshot& snapshot) {
+        const EngineStatus zeek_status = dispatch_.status(Engine::kZeek);
+        const EngineCounters& zeek_counters = snapshot.engines[engine_index(Engine::kZeek)];
+        const ConnectorObservation connector =
+            observe_connector_state(config_.connector_state);
+        audit_connector_observation(connector);
+
+        Json capture;
+        capture["state"] = "running";
+        capture["interface"] = config_.capture_interface;
+        capture["captured"] = counter_to_json(snapshot.captured);
+        capture["matched"] = counter_to_json(snapshot.matched);
+        capture["filtered_out"] = counter_to_json(snapshot.filtered_out);
+        capture["accepted"] = counter_to_json(snapshot.accepted);
+        capture["queue_drops"] = counter_to_json(snapshot.queue_drops);
+        capture["all_down_drops"] = counter_to_json(snapshot.all_down_drops);
+
+        Json flow = flow_to_json(snapshot.flow);
+        flow["state"] = "running";
+
+        Json zeek;
+        zeek["state"] = engine_state_name(zeek_status.state);
+        zeek["local_veth"] = zeek_status.local_veth;
+        zeek["peer_veth"] = zeek_status.peer_veth;
+        zeek["available"] = zeek_status.available();
+        zeek["detail"] = zeek_status.detail;
+        zeek["checked_at_ms"] = zeek_status.checked_at_ms;
+        zeek["sent"] = counter_to_json(zeek_counters.sent);
+        zeek["send_errors"] = counter_to_json(zeek_counters.send_errors);
+        zeek["unavailable_drops"] = counter_to_json(zeek_counters.unavailable_drops);
+        zeek["mtu_errors"] = counter_to_json(zeek_counters.mtu_errors);
+
+        Json modules;
+        modules["capture"] = std::move(capture);
+        modules["flow"] = std::move(flow);
+        // 模块 spool 是完整快照（与 /api/v1/stats 的 spool 字段一致）。
+        modules["spool"] = spool_to_json(snapshot.spool);
+        modules["zeek"] = std::move(zeek);
+        modules["connector"] = connector_to_json(connector);
+        modules["kafka"] = kafka_to_json(connector);
+        return modules;
     }
 
     // 单字段规范化：其它元素填 any，只取该字段的规范值用于比较。
@@ -851,31 +1375,15 @@ private:
             engines.push_back(item);
         }
         body["engines"] = engines;
-        const FlowCounters& flow = snapshot.flow;
-        Json flow_body;
-        flow_body["new_flows"] = flow.new_flows;
-        flow_body["hits"] = flow.hits;
-        flow_body["denied"] = flow.denied;
-        flow_body["deny_cache_hits"] = flow.deny_cache_hits;
-        flow_body["deny_cache_evictions"] = flow.deny_cache_evictions;
-        flow_body["timeouts"] = flow.timeouts;
-        flow_body["evictions"] = flow.evictions;
-        flow_body["capacity_drops"] = flow.capacity_drops;
-        flow_body["internal_errors"] = flow.internal_errors;
-        flow_body["no_snapshot"] = flow.no_snapshot;
-        flow_body["dispatch_errors"] = flow.dispatch_errors;
-        flow_body["malformed_frames"] = flow.malformed_frames;
-        flow_body["fragments"] = Json{{"buffered", flow.fragments_buffered},
-                                      {"released", flow.fragments_released},
-                                      {"dropped", flow.fragments_dropped},
-                                      {"overflows", flow.fragment_overflows},
-                                      {"timeouts", flow.fragment_timeouts}};
-        flow_body["active_flows"] = flow.active_flows;
-        flow_body["deny_cache_entries"] = flow.deny_cache_entries;
-        flow_body["buffered_fragments"] = flow.buffered_fragments;
-        flow_body["buffered_fragment_bytes"] = flow.buffered_fragment_bytes;
-        body["flow"] = flow_body;
+        body["flow"] = flow_to_json(snapshot.flow);
         body["spool"] = spool_to_json(snapshot.spool);
+        // v1.5.0 加法：connector/kafka 控制态摘要（与 health modules 同源）。
+        // 不把 connector 内部计数器伪造成 probe 计数；这里只有 state/staleness。
+        const ConnectorObservation connector =
+            observe_connector_state(config_.connector_state);
+        audit_connector_observation(connector);
+        body["connector"] = connector_to_json(connector);
+        body["kafka"] = kafka_to_json(connector);
         write_json(response, 200, body);
     }
 
@@ -884,6 +1392,7 @@ private:
     IRuleAdmin& rule_admin_;
     IDispatch& dispatch_;
     IStats& stats_;
+    std::atomic<std::int64_t> last_connector_audit_ms_{0};
 
     std::mutex lifecycle_mutex_;
     std::unique_ptr<httplib::Server> server_;

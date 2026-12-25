@@ -234,8 +234,8 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
         return false;
     }
     if (!only_keys(root,
-                   {"capture", "filter", "flow", "store", "dispatch", "spool", "api", "platform",
-                    "log"},
+                   {"capture", "filter", "flow", "store", "dispatch", "spool",
+                    "connector_state", "api", "platform", "log"},
                    "config", error)) {
         return false;
     }
@@ -496,6 +496,33 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
         config.spool.recovery_interval_ms = static_cast<std::uint32_t>(recovery_interval);
     }
 
+    if (root.contains("connector_state")) {
+        const auto& section = root.at("connector_state");
+        if (!section.is_object()) {
+            error = "config.connector_state must be an object";
+            return false;
+        }
+        if (!only_keys(section, {"enabled", "state_file", "stale_ms"}, "config.connector_state",
+                       error)) {
+            return false;
+        }
+        auto& connector_state = config.api.connector_state;
+        if (!get_bool(section, "enabled", connector_state.enabled, "config.connector_state",
+                      error)) {
+            return false;
+        }
+        if (!get_string(section, "state_file", connector_state.state_file,
+                        "config.connector_state", error)) {
+            return false;
+        }
+        std::uint64_t stale_ms = connector_state.stale_ms;
+        if (!get_uint(section, "stale_ms", kMinConnectorStateStaleMs,
+                      kMaxConnectorStateStaleMs, stale_ms, "config.connector_state", error)) {
+            return false;
+        }
+        connector_state.stale_ms = static_cast<std::uint32_t>(stale_ms);
+    }
+
     if (root.contains("api")) {
         const auto& section = root.at("api");
         if (!section.is_object()) {
@@ -731,6 +758,36 @@ bool validate_config(const AppConfig& config, std::string& error) {
                     ": netns_pidfile must be an absolute path without control characters";
             return false;
         }
+    }
+    const auto& connector_state = config.api.connector_state;
+    if (connector_state.enabled && connector_state.state_file.empty()) {
+        error = "connector_state.state_file must not be empty when enabled";
+        return false;
+    }
+    if (!connector_state.state_file.empty()) {
+        if (connector_state.state_file.size() > 4096) {
+            error = "connector_state.state_file is too long (max 4096 bytes)";
+            return false;
+        }
+        if (connector_state.state_file.front() != '/') {
+            error = "connector_state.state_file must be an absolute path";
+            return false;
+        }
+        if (has_control_character(connector_state.state_file)) {
+            error = "connector_state.state_file must not contain control characters";
+            return false;
+        }
+        if (connector_state.state_file.back() == '/') {
+            error = "connector_state.state_file must name a file, not a directory";
+            return false;
+        }
+    }
+    if (connector_state.stale_ms < kMinConnectorStateStaleMs ||
+        connector_state.stale_ms > kMaxConnectorStateStaleMs) {
+        error = "connector_state.stale_ms is out of range [" +
+                std::to_string(kMinConnectorStateStaleMs) + ", " +
+                std::to_string(kMaxConnectorStateStaleMs) + "]";
+        return false;
     }
     if (config.api.host != "127.0.0.1") {
         error = "api.host must be 127.0.0.1: v1 API only listens on loopback";
@@ -1066,6 +1123,9 @@ bool config_to_json(const AppConfig& config, std::string& out, std::string& erro
         root["spool"]["queue_capacity"] = config.spool.queue_capacity;
         root["spool"]["queue_bytes"] = config.spool.queue_bytes;
         root["spool"]["recovery_interval_ms"] = config.spool.recovery_interval_ms;
+        root["connector_state"]["enabled"] = config.api.connector_state.enabled;
+        root["connector_state"]["state_file"] = config.api.connector_state.state_file;
+        root["connector_state"]["stale_ms"] = config.api.connector_state.stale_ms;
         for (std::size_t i = 0; i < kEngineCount; ++i) {
             const auto engine = static_cast<Engine>(i);
             const auto& endpoint = config.dispatch.endpoints[i];

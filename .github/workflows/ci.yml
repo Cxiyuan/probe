@@ -180,7 +180,7 @@ jobs:
           grep -Fq 'default: /xbits/data/filters.db' <<<"${help}"
           grep -Fq -- '--check-config' <<<"${help}"
           version="$(./build/probe --version)"
-          grep -Fq 'contract-v1.4.0' <<<"${version}"
+          grep -Fq 'contract-v1.5.0' <<<"${version}"
       - name: Verify --check-config has no side effects and no root requirement
         run: |
           set -euo pipefail
@@ -689,6 +689,7 @@ jobs:
           cleanup() {
             sudo pkill -TERM -x probe 2>/dev/null || true
             sudo pkill -KILL -x probe 2>/dev/null || true
+            sudo rm -f /run/probe/egress/connector-state.json 2>/dev/null || true
             sudo umount /xbits/etc 2>/dev/null || true
             sudo umount /xbits/data 2>/dev/null || true
             sudo rm -rf /xbits
@@ -790,9 +791,10 @@ jobs:
 
           echo "== root startup generates config equal to built-in defaults =="
           sudo rm -rf /xbits
+          sudo rm -f /run/probe/egress/connector-state.json 2>/dev/null || true
           # 日志重定向由 runner 创建，root 进程写入；无需让 sudo 影响重定向。
           # shellcheck disable=SC2024
-          sudo timeout --signal=TERM 20s ./build/probe --api 127.0.0.1:18787 \
+          sudo timeout --signal=TERM 40s ./build/probe --api 127.0.0.1:18787 \
             >"${RUNNER_TEMP}/probe-root.log" 2>&1 &
           app_pid=$!
           health_ok=false
@@ -811,12 +813,29 @@ jobs:
             cat "${RUNNER_TEMP}/probe-root.log" >&2 || true
             exit 1
           fi
-          curl -fsS http://127.0.0.1:18787/api/v1/health
-          echo
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          printf '%s\n' "${health}"
           engines="$(curl -fsS http://127.0.0.1:18787/api/v1/engines)"
           stats="$(curl -fsS http://127.0.0.1:18787/api/v1/stats)"
           jq -e '.engines | length == 1 and .[0].engine == "zeek"' <<<"${engines}" >/dev/null
           jq -e '.engines | length == 1 and .[0].engine == "zeek"' <<<"${stats}" >/dev/null
+          # contract-v1.5.0 加法：health.modules 覆盖各模块；此时没有 connector
+          # 状态文件，connector 必须降级为 unavailable 而不是让健康端点失败。
+          jq -e '
+            .contract == "contract-v1.5.0" and
+            .modules.capture.state == "running" and
+            (.modules.capture.captured.packets | type) == "number" and
+            .modules.flow.state == "running" and
+            (.modules.flow.active_flows | type) == "number" and
+            (.modules.spool.state | type) == "string" and
+            (.modules.zeek.state | type) == "string" and
+            .modules.connector.state == "unavailable" and
+            .modules.connector.stale == true and
+            .modules.kafka.state == "unknown" and
+            (.modules | has("suricata") | not)
+          ' <<<"${health}" >/dev/null
+          jq -e '.connector.state == "unavailable" and .kafka.state == "unknown"' \
+            <<<"${stats}" >/dev/null
           test "$(stat -c '%a' /xbits/etc)" = "755"
           test "$(stat -c '%a' /xbits/data)" = "755"
           test -f /xbits/etc/probe.json
@@ -828,7 +847,7 @@ jobs:
             sleep 0.25
           done
           grep -q 'capture started on interface=any' "${RUNNER_TEMP}/probe-root.log"
-          grep -q 'probe starting (contract=contract-v1.4.0)' "${RUNNER_TEMP}/probe-root.log"
+          grep -q 'probe starting (contract=contract-v1.5.0)' "${RUNNER_TEMP}/probe-root.log"
           # 全量对象相等：缺失字段、额外字段、任一默认值错误都会失败。
           expected_defaults='{
             "api": {"host": "127.0.0.1", "max_body_bytes": 1048576, "port": 8787},
@@ -858,6 +877,11 @@ jobs:
             },
             "log": {"level": "info"},
             "platform": {"sysfs_root": "/sys"},
+            "connector_state": {
+              "enabled": true,
+              "state_file": "/run/probe/egress/connector-state.json",
+              "stale_ms": 5000
+            },
             "spool": {
               "enabled": true,
               "path": "/xbits/data/spool",
@@ -874,6 +898,67 @@ jobs:
           }'
           jq -e --argjson expected "${expected_defaults}" '. == $expected' \
             /xbits/etc/probe.json >/dev/null
+
+          # connector 控制状态派生：A/C/过期/非法/缺失都必须让健康端点保持 200。
+          boot_id="$(cat /proc/sys/kernel/random/boot_id)"
+          mono_ms() {
+            python3 -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTONIC) * 1000))'
+          }
+          write_connector_state() {
+            local state="$1" updated_ms="$2" reason="$3"
+            sudo mkdir -p /run/probe/egress
+            printf '{"state":"%s","epoch":7,"pid":12345,"boot_id":"%s","updated_monotonic_ms":%s,"reason":"%s"}\n' \
+              "${state}" "${boot_id}" "${updated_ms}" "${reason}" |
+              sudo tee /run/probe/egress/connector-state.json >/dev/null
+          }
+          write_connector_state A "$(mono_ms)" "ci_a"
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "A" and
+            .modules.connector.stale == false and
+            .modules.connector.epoch == 7 and
+            (.modules.connector.updated_at_ms | type) == "number" and
+            .modules.connector.reason == "ci_a" and
+            .modules.kafka.state == "available" and
+            .modules.kafka.business == "running"
+          ' <<<"${health}" >/dev/null
+          write_connector_state C "$(mono_ms)" "ci_c"
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "C" and
+            .modules.kafka.state == "unavailable" and
+            .modules.kafka.business == "stopped"
+          ' <<<"${health}" >/dev/null
+          stale_updated_ms="$(mono_ms)"
+          stale_updated_ms=$(( stale_updated_ms > 60000 ? stale_updated_ms - 60000 : 1 ))
+          write_connector_state A "${stale_updated_ms}" "ci_stale"
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "unknown" and
+            .modules.connector.stale == true and
+            .modules.connector.last_state == "A" and
+            .modules.kafka.state == "unknown"
+          ' <<<"${health}" >/dev/null
+          printf 'not-json\n' | sudo tee /run/probe/egress/connector-state.json >/dev/null
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "unknown" and
+            .modules.connector.stale == true and
+            (.modules.connector.detail | length) > 0 and
+            .modules.kafka.state == "unknown"
+          ' <<<"${health}" >/dev/null
+          sudo rm -f /run/probe/egress/connector-state.json
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "unavailable" and
+            .modules.connector.stale == true and
+            .modules.kafka.state == "unknown"
+          ' <<<"${health}" >/dev/null
+          stats="$(curl -fsS http://127.0.0.1:18787/api/v1/stats)"
+          jq -e '.connector.state == "unavailable" and .kafka.state == "unknown"' \
+            <<<"${stats}" >/dev/null
+          curl -fsS -o /dev/null http://127.0.0.1:18787/api/v1/health
+
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
           sudo pkill -TERM -x probe 2>/dev/null || true

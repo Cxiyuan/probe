@@ -537,6 +537,9 @@ void test_default_paths_and_root() {
     CHECK(defaults.spool.queue_capacity == 8192);
     CHECK(defaults.spool.queue_bytes == 8388608);
     CHECK(defaults.spool.recovery_interval_ms == 1000);
+    CHECK(defaults.api.connector_state.enabled);
+    CHECK(defaults.api.connector_state.state_file == "/run/probe/egress/connector-state.json");
+    CHECK(defaults.api.connector_state.stale_ms == 5000);
 
     std::string output;
     std::string error;
@@ -552,6 +555,10 @@ void test_default_paths_and_root() {
     CHECK(parsed.at("spool").at("max_bytes") == 120000000000ULL);
     CHECK(parsed.at("spool").at("segment_bytes") == 1073741824ULL);
     CHECK(parsed.at("spool").at("retention_ms") == 900000);
+    CHECK(parsed.at("connector_state").at("enabled") == true);
+    CHECK(parsed.at("connector_state").at("state_file") ==
+          "/run/probe/egress/connector-state.json");
+    CHECK(parsed.at("connector_state").at("stale_ms") == 5000);
     // 默认 JSON 不能多出 token 字段：runtime-verification 做全量默认配置相等断言。
     CHECK(!parsed.at("api").contains("token"));
 }
@@ -1160,6 +1167,119 @@ void test_spool_config() {
     std::filesystem::remove_all(data_dir, ec);
 }
 
+void test_connector_state_config() {
+    std::error_code ec;
+    const auto data_dir = std::filesystem::current_path() / "probe-framework-connector-state-data";
+    std::filesystem::remove_all(data_dir, ec);
+
+    const auto load = [&](const std::string& name, const std::string& json_text,
+                          probe::AppConfig& loaded, std::string& load_error) {
+        const auto path = write_temp_config(name, json_text);
+        probe::CliOptions options;
+        options.config_path = path.string();
+        options.db_path = (data_dir / "filters.db").string();
+        load_error.clear();
+        const bool ok = probe::load_config(options, loaded, load_error);
+        std::filesystem::remove(path);
+        return ok;
+    };
+
+    probe::AppConfig config;
+    std::string error;
+
+    // --check-config 无副作用：不会创建/读取 state_file，也不会创建 store 目录。
+    const auto check_path = write_temp_config(
+        "probe-connector-state-check.json",
+        R"json({"capture":{"interface":"any"},"connector_state":{"state_file":"/nonexistent/probe-state.json"}})json");
+    error.clear();
+    CHECK(probe::check_config_file(check_path.string(), error));
+    CHECK(error.empty());
+    CHECK(!std::filesystem::exists("/nonexistent/probe-state.json"));
+    CHECK(!std::filesystem::exists(data_dir));
+    std::filesystem::remove(check_path);
+
+    // 旧配置（没有 connector_state 段）必须能启动并使用默认值。
+    CHECK(load("probe-connector-state-defaults.json",
+               R"json({"capture":{"interface":"any"}})json", config, error));
+    CHECK(config.api.connector_state.enabled);
+    CHECK(config.api.connector_state.state_file == "/run/probe/egress/connector-state.json");
+    CHECK(config.api.connector_state.stale_ms == 5000);
+
+    CHECK(load("probe-connector-state-ok.json",
+               R"json({"capture":{"interface":"any"},"connector_state":{"enabled":true,"state_file":"/tmp/probe-state.json","stale_ms":1500}})json",
+               config, error));
+    CHECK(config.api.connector_state.enabled);
+    CHECK(config.api.connector_state.state_file == "/tmp/probe-state.json");
+    CHECK(config.api.connector_state.stale_ms == 1500);
+
+    // 关闭观测时不要求 state_file（空字符串允许）。
+    CHECK(load("probe-connector-state-disabled.json",
+               R"json({"capture":{"interface":"any"},"connector_state":{"enabled":false,"state_file":""}})json",
+               config, error));
+    CHECK(!config.api.connector_state.enabled);
+    CHECK(config.api.connector_state.state_file.empty());
+
+    // 范围：stale_ms 必须在 [100, 3600000]。
+    CHECK(load("probe-connector-state-min.json",
+               R"json({"capture":{"interface":"any"},"connector_state":{"stale_ms":100}})json",
+               config, error));
+    CHECK(config.api.connector_state.stale_ms == 100);
+    CHECK(load("probe-connector-state-max.json",
+               R"json({"capture":{"interface":"any"},"connector_state":{"stale_ms":3600000}})json",
+               config, error));
+    CHECK(config.api.connector_state.stale_ms == 3600000);
+    CHECK(!load("probe-connector-state-too-small.json",
+                R"json({"capture":{"interface":"any"},"connector_state":{"stale_ms":99}})json",
+                config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-connector-state-too-large.json",
+                R"json({"capture":{"interface":"any"},"connector_state":{"stale_ms":3600001}})json",
+                config, error));
+    CHECK(!error.empty());
+
+    // 未知键必须被拒绝。
+    CHECK(!load("probe-connector-state-unknown-key.json",
+                R"json({"connector_state":{"state":"/tmp/state.json"}})json", config, error));
+    CHECK(!error.empty());
+
+    // state_file 必须是绝对路径、不能是控制字符/目录。
+    CHECK(!load("probe-connector-state-relative.json",
+                R"json({"connector_state":{"state_file":"relative/state.json"}})json", config,
+                error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-connector-state-directory.json",
+                R"json({"connector_state":{"state_file":"/tmp/state/"}})json", config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-connector-state-control.json",
+                R"json({"connector_state":{"state_file":"/tmp/state\n.json"}})json", config,
+                error));
+    CHECK(!error.empty());
+    // enabled=true 且 state_file 为空必须拒绝。
+    CHECK(!load("probe-connector-state-empty.json",
+                R"json({"connector_state":{"enabled":true,"state_file":""}})json", config,
+                error));
+    CHECK(!error.empty());
+
+    // 未知顶层键仍被拒绝（新段不能放松根对象校验）。
+    CHECK(!load("probe-connector-state-bad-root.json",
+                R"json({"connector":{"enabled":true}})json", config, error));
+    CHECK(!error.empty());
+
+    // 序列化包含新段（默认值与覆盖值都要出现）。
+    probe::AppConfig serialized;
+    serialized.api.connector_state.enabled = false;
+    serialized.api.connector_state.state_file = "/tmp/serialized-state.json";
+    serialized.api.connector_state.stale_ms = 2500;
+    std::string output;
+    CHECK(probe::config_to_json(serialized, output, error));
+    const auto parsed = nlohmann::json::parse(output);
+    CHECK(parsed.at("connector_state").at("enabled") == false);
+    CHECK(parsed.at("connector_state").at("state_file") == "/tmp/serialized-state.json");
+    CHECK(parsed.at("connector_state").at("stale_ms") == 2500);
+
+    std::filesystem::remove_all(data_dir, ec);
+}
+
 void test_engine_names() {
     CHECK(probe::kEngineCount == static_cast<std::size_t>(1));
     CHECK(std::string(probe::engine_name(probe::Engine::kZeek)) == "zeek");
@@ -1188,6 +1308,7 @@ int main() {
     test_api_token_env_override();
     test_engine_netns_config();
     test_spool_config();
+    test_connector_state_config();
     test_network_system_sysfs();
     test_veth_mtu_resolution();
     test_rule_service();
