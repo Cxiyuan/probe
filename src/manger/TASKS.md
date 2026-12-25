@@ -261,7 +261,8 @@
          只记写方法，GET/SSE 天然排除；路径不带 query，**不记**请求体/Cookie/CSRF/
          Authorization；`actor` 在处理器之前从会话取（logout 会删行），登录/bootstrap
          成功时按刚认证的管理员记；`result` = 2xx/3xx `ok`、401/403 `denied`、
-         其余 4xx `failed`、5xx `error`；未知路径回 `http.<method>`。
+         其余 4xx `failed`、5xx `error`；未知路径回 `http.<method>`
+         （W22 的 T-43.1 第 5 条已取消该兜底，改为只审计已登记的写路径）。
       3. 审计写失败只记 warning，原请求状态码/响应体不变（`append_audit` 抛错用例覆盖
          200/403/404 三条路径）。
       4. `GET /api/ui/v1/audit`（session 必需，GET 免 CSRF）：`limit` 1..500（默认 100）、
@@ -297,13 +298,39 @@
       S3 顺手补：带 query 的写请求 `path` 断言、Host/Origin/415 门的 `audit_events` 断言、
       v3 老库 → `initialize()` 升级用例。
       375 passed / 94.18% 覆盖率（基线 359 @ `fc9fb31`，本轮 +16：新增 9 个用例函数 + 7 个参数化 case），ruff/mypy/compileall/`--check` 全过，
-      run 51820281901（push）/ 51820316320（PR），head `6d12978`，PR #112（未合并）；
+      首轮 run 51820281901（push）/ 51820316320（PR），head `6d12978`，PR #112；
       ci 51820281911（push）/ 51820316360（PR）全绿。
-      已知红：`ui` 的 `openapi-contract`（51820281931/51820316309）——新增
-      `has_more`/`next_cursor` 让 `ui/src/api/schema.d.ts` 漂移，这是本轮把 `src/manger/**`
-      纳入 ui.yml 触发面后**第一次真的抓到契约漂移**；按「只改 src/manger/** 与 ui.yml」
-      的约束未在本分支重新生成，UI 侧 `npm run sync:openapi` 后即转绿
-      （`ui-ci`/`ui-real-bff` 已绿，运行时旧客户端不受影响：`events` 形状不变）。
+      本轮把 `src/manger/**` 纳入 ui.yml 触发面后**第一次真的抓到契约漂移**：新增
+      `has_more`/`next_cursor` 让 `ui/src/api/schema.d.ts` 漂移，`ui` 的 `openapi-contract`
+      在 `6d12978` 上红（51820281931/51820316309）；已在同 PR 内由 `61760ef`
+      （UI 侧 `npm run sync:openapi`）同步，`ui` 转绿（ui run 51823554 push /
+      51825228525 PR），`ui-ci`/`ui-real-bff` 全绿，运行时旧客户端不受影响
+      （`events` 形状不变）。PR #112 最终 head `2a025fa`（已合并进 main）：
+      manger 51827006989 / ui 51827006883 全绿。
+- [x] T-43.2（W24 BFF QA 第三轮，AC-93 收紧，PR #115）：只改 `src/manger/**`，
+      不改端点集合、不改响应字段：
+      1. `audit_action` 原按 `startswith` 前缀族放行：`PUT /rules/7/extra` 被记成
+         `rules.update`、任意 `POST /config/revisions/x` 被记成 `config.rollback`，
+         不存在的子路径也能灌 90 天审计表。改为：固定路径 `AUDIT_ACTIONS` 的
+         method+path 全等；动态族只认 `PUT|DELETE /api/ui/v1/rules/[^/]+` 与
+         `POST /api/ui/v1/config/revisions/[^/]+/rollback` 两条受限正则的 `fullmatch`
+         （`[^/]+` 只吃一段）；其它一律 `None`（不审计，也无 `http.<method>` 兜底）。
+      2. 负例：`PUT /rules/7/extra`、`POST /config/revisions/x`（缺 `/rollback`）、
+         `POST /config/revisions/x/rollback/extra`、`DELETE /rules`（405）、
+         `PUT /system/restart`（405）、未知 404 写路径均不落库；正例：
+         `PUT /rules/{id}`、`DELETE /rules/{id}`、`POST /config/revisions/<sha>/rollback`
+         （helper 缺失 503）正常留痕，`action/path/result` 逐条锁死。
+      3. 文档口径：T-43.1 的「`openapi-contract` 已知红 / head `6d12978`」改为最终事实
+         （`61760ef` 同步 UI schema 后 ui 转绿，PR #112 最终 head `2a025fa` 已合并）；
+         AC-92 的「`ui/` 与 `schema.d.ts` 不在本 PR 同步」改为「已由 `61760ef` 同步，
+         `openapi-contract` 绿」；AC-93 补精确/受限匹配口径与两个新用例名；
+         `FEATURES.md` 的「未命中回 `http.<method>`」与旧查询响应形状
+         （缺 `has_more`/`next_cursor`）一并改为现行口径。
+      389 passed / 94.18% 覆盖率（基线 375 @ `6d12978`，本轮 +14：新增 2 个用例函数 +
+      映射表 19→31 即 +12 个参数化 case），`test_audit.py` 25 个用例函数 / 64 case；
+      ruff/mypy（50 files）/compileall/`--check` 全过，run 51831825980（push）/
+      51831906642（PR），head `05b7ccc`，PR #115（未合并）；ui 51831825990（push）/
+      51831907216（PR）全绿（本轮不动 OpenAPI，`openapi-contract` 无漂移）。
 - [ ] T-44 多管理员与角色（单管理员够用时不做）。
 
 ## T.5 前端协作交付物

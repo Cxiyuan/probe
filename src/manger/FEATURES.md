@@ -103,7 +103,9 @@
 - `actor`：请求进入时已有会话 → 管理员用户名；否则 `anonymous`；登录/bootstrap 在本请求里
   才建立会话，成功时按刚认证成功的管理员记；logout 在删会话行之前取 actor。
 - `result`：2xx/3xx → `ok`；401/403 → `denied`；其余 4xx → `failed`；5xx → `error`。
-- 动作名（按 方法+路径 映射，未命中回 `http.<method>`）：
+- 动作名（按 方法+路径 映射）：固定路径要求 **方法 + 路径全等**；`/rules/{id}` 与
+  `/config/revisions/{rev}/rollback` 用 `[^/]+` 的受限正则 `fullmatch` 整段匹配
+  （只吃一段）。**其它一律不审计**，没有 `http.<method>` 兜底：
 
   | 方法 | 路径 | action |
   | --- | --- | --- |
@@ -122,14 +124,20 @@
   | POST | `/settings/password` | `settings.password` |
   | POST | `/engines/zeek/check` | `engines.check` |
 
+  未登记写路径**不落库**：`PUT /rules/7/extra`、`POST /config/revisions/x`（缺
+  `/rollback`）、`POST /config/revisions/x/rollback/extra`、方法不对的 `DELETE /rules`
+  等 404/405 都不写审计（否则本机进程可用 404/415 请求灌满 90 天表）。
+
 - **写失败不影响原请求**：actor 解析与落库都有兜底，`append_audit` 抛错只记 `warning`，
   响应状态码与响应体保持原样（不能因为审计把 200 变 500、把 403 吞掉）。
 - **保留期固定 90 天**（`store.AUDIT_RETENTION_S`，不做成配置项），由维护协程调用
   `purge_audit(now - 90d)`；`audit_events` 建 `ts_ms` 索引，查询按 `ts_ms` 倒序。
 - 查询端点 `GET /api/ui/v1/audit`：session 必需（GET 免 CSRF），参数 `limit`（1..500，
-  默认 100）、`since_ms`（≥0）、`action`（1..64 字符）、`result`（`ok|denied|failed|error`），
-  非法回既有错误码 `invalid_limit`/`invalid_since`/`invalid_argument`（不新增错误码）。
-  响应 `{count, events:[{id, ts_ms, actor, method, path, status, result, action, client_ip}]}`。
+  默认 100）、`since_ms`（0..2^63-1）、`action`（1..64 字符）、`result`（`ok|denied|failed|error`）、
+  翻页游标 `before_ts_ms`+`before_id`（成对，逆向），非法回既有错误码
+  `invalid_limit`/`invalid_since`/`invalid_argument`（不新增错误码）。
+  响应 `{count, events:[{id, ts_ms, actor, method, path, status, result, action, client_ip}],
+  has_more, next_cursor}`（`next_cursor` 为 `{ts_ms,id}` 或 `null`，`events` 形状不变）。
   `GET /settings` 的 `capabilities` 增加 `audit`（`available=true`，路径同上）。
 - helper 侧的审计仍走 journald（`src/helper`），本表只覆盖 BFF 自己的写操作。
 

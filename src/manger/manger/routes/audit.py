@@ -3,8 +3,10 @@
 口径（与中间件一致，见 ``manger/app.py``）：
 
 - 只记**写**操作（``POST``/``PUT``/``PATCH``/``DELETE``），GET 一律不记；
-- 只记**已登记**的写路径（``manger/app.py::AUDIT_ACTIONS`` 与前缀族）；未知路径
-  不落库，避免任意本机进程用 404/415 请求灌满 90 天表；
+- 只记**已登记**的写路径（``manger/app.py::AUDIT_ACTIONS`` 的固定路径全等，加
+  `PUT|DELETE /rules/<一段>` 与 `POST /config/revisions/<一段>/rollback` 两条受限正则）；
+  未登记路径（含多一段的子路径、方法不对的 404/405）不落库，避免任意本机进程用
+  404/415 请求灌满 90 天表；
 - 记录的是「谁（actor）在什么时候对哪个路径做了什么动作（action）、结果如何
   （status/result）」，**不**记请求体、Cookie、CSRF token、Authorization；
 - 不复制 probe 的规则真身：``path`` 是 BFF 路径，规则内容只在 probe 库里。
