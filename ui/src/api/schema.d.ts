@@ -471,7 +471,11 @@ export interface paths {
         };
         /**
          * Read Audit
-         * @description 按 ``ts_ms`` 倒序列出审计事件（session 必需，GET 免 CSRF）。
+         * @description 按 ``ts_ms DESC, id DESC`` 倒序列出审计事件（session 必需，GET 免 CSRF）。
+         *
+         *     翻页用 ``(ts_ms, id)`` 逆向游标：把上页的 ``next_cursor`` 原样回传给
+         *     ``before_ts_ms`` + ``before_id``（两者必须同时给），就能绕过 ``limit`` 上限看到
+         *     更早的事件；``has_more=false`` 时 ``next_cursor`` 为 ``null``。
          *
          *     同步处理器：store 是短连接 SQLite 读，交给 FastAPI 的线程池，不阻塞事件循环
          *     （同 ``journald`` 读取走 ``asyncio.to_thread`` 的理由）。
@@ -534,6 +538,16 @@ export interface components {
             draft_revision: string;
         };
         /**
+         * AuditCursor
+         * @description 翻页游标：与列表排序键 ``(ts_ms, id)`` 一一对应，作为下一页的上界（不含）。
+         */
+        AuditCursor: {
+            /** Ts Ms */
+            ts_ms: number;
+            /** Id */
+            id: number;
+        };
+        /**
          * AuditEvent
          * @description 一条审计事件。字段是白名单，没有 detail，也就没有夹带请求体的可能。
          */
@@ -557,12 +571,21 @@ export interface components {
             /** Client Ip */
             client_ip: string;
         };
-        /** AuditListResponse */
+        /**
+         * AuditListResponse
+         * @description 一页审计事件；``events`` 形状不变，``has_more``/``next_cursor`` 是追加字段。
+         */
         AuditListResponse: {
             /** Count */
             count: number;
             /** Events */
             events: components["schemas"]["AuditEvent"][];
+            /**
+             * Has More
+             * @default false
+             */
+            has_more: boolean;
+            next_cursor?: components["schemas"]["AuditCursor"] | null;
         };
         /**
          * BffInfo
@@ -2070,6 +2093,8 @@ export interface operations {
             query?: {
                 limit?: number;
                 since_ms?: number | null;
+                before_ts_ms?: number | null;
+                before_id?: number | null;
                 action?: string | null;
                 result?: string | null;
             };
