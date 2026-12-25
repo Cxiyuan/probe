@@ -1,7 +1,8 @@
 # probe-ui 前端（ui/）
 
 与 BFF（`src/manger`）配套的本机管理 UI。仓库根目录 `ui/` 存放 Vite SPA；
-BFF 只提供 `/api/ui/v1/**`，前端产物由 BFF 或本机静态服务托管（P1 接入）。
+BFF 提供 `/api/ui/v1/**`，并可在设置 `MANGER_UI_DIR` 后同端口托管 `ui/dist`
+（生产默认做法，见下文「生产托管」）。
 
 ## 技术栈
 
@@ -56,6 +57,34 @@ npx skills add shadcn/ui --skill shadcn -a pi -g --bypass-audit
 批准 `--overwrite`。
 
 可选 MCP（非必需）：`.pi/mcp.json` 配 `npx shadcn@latest mcp`，`cwd` 指到 `ui/`。
+
+## 生产托管（`MANGER_UI_DIR`）
+
+生产环境由同一个 `python -m manger` 进程同时提供 UI 与 API，不引入 Node、
+不需要第二个静态服务器：
+
+```bash
+# /etc/probe-ui/env
+MANGER_UI_DIR=/opt/probe-ui/ui
+```
+
+- `dist` 来源：CI（`.github/workflows/ui.yml`）构建后上传 `ui-dist` artifact，
+  发布时把产物解到 `/opt/probe-ui/ui`（目录里必须有 `index.html`）。
+- 留空 = 不托管任何静态资源，BFF 行为与之前完全一致（只有 API）。
+- 启动时只解析 `Path(...).expanduser().resolve()`；目录不存在或没有 `index.html`
+  **只写日志告警**并退化为纯 API 模式（`GET /` 是 JSON 404），不创建目录、不退出。
+- 只服务 `GET`/`HEAD`；`/api/**` 永远先命中 FastAPI 路由（未知 API 路径仍是 JSON 封套 404，
+  `/api/ui/v1/healthz`、`/api/ui/v1/openapi.json` 不被遮蔽），写方法保持原有 404/405。
+- History 路由（`/`、`/login`、`/rules`、`/logs`、`/settings`）命中不到文件时回退
+  `index.html`；`resolve()` 后必须仍在 `ui_dir` 内，`..`、绝对路径注入、越界符号链接
+  一律拒绝，目录不列清单。
+- 缓存：`index.html` 为 `no-cache`（保证发版即生效），`assets/*` 可长缓存。
+- 静态响应不带 Cookie，也不经过会话/CSRF 依赖。
+
+反向代理（可选）：Nginx 也可以自己托管 `dist` 并把 `/api/` 反代到 BFF；
+两者选一即可，同时开启时以 Nginx 优先（BFF 那份静态就不用了，把 `MANGER_UI_DIR` 留空）。
+
+`python -m manger --check` 会回显 `ui_dir`（只回显配置值，不要求目录存在、也不创建目录）。
 
 ## 五个闭环状态
 

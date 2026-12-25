@@ -144,6 +144,9 @@ class Settings:
     cookie_secure: bool = False
     admin_username: str = "admin"
     allowed_hosts: tuple[str, ...] = DEFAULT_ALLOWED_HOSTS
+    # 前端构建产物目录（ui/dist）。空 = 不托管静态资源，行为与只有 API 时完全一致。
+    # 只在 create_app 里解析成绝对路径；校验阶段不要求目录存在（--check 不碰磁盘）。
+    ui_dir: str = ""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -188,6 +191,7 @@ class Settings:
             cookie_secure=_env_bool(source, "MANGER_COOKIE_SECURE", defaults.cookie_secure),
             admin_username=_env_text(source, "MANGER_ADMIN_USERNAME", defaults.admin_username),
             allowed_hosts=_env_hosts(source, "MANGER_ALLOWED_HOSTS", defaults.allowed_hosts),
+            ui_dir=_env_text(source, "MANGER_UI_DIR", defaults.ui_dir),
         )
 
     def validate(self) -> None:
@@ -245,6 +249,8 @@ class Settings:
             raise ConfigError("MANGER_ADMIN_USERNAME must not be empty")
         if not self.allowed_hosts:
             raise ConfigError("MANGER_ALLOWED_HOSTS must not be empty")
+        # ui_dir 为空表示不托管 UI；非空时目录是否存在只告警不报错（部署顺序可能反过来），
+        # 所以这里不做存在性/可读性校验，避免 --check 在未部署 dist 的机器上失败。
 
     def with_overrides(self, *, host: str | None = None, port: int | None = None) -> Settings:
         """CLI 覆盖后仍走同一套校验。"""

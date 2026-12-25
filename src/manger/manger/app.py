@@ -30,6 +30,7 @@ from manger.routes.deps import AppState, state_of
 from manger.sampler import StatsSampler
 from manger.security import AttemptThrottle, hash_password, new_token
 from manger.settings import ConfigError, Settings, host_header_allowed, origin_allowed
+from manger.static_ui import install_ui_static
 from manger.store import StateStore
 
 BOOTSTRAP_ENV = "MANGER_ADMIN_PASSWORD"
@@ -250,6 +251,10 @@ def create_app(
     app.include_router(logs_routes.router)
     app.include_router(settings_routes.router)
     app.include_router(system_routes.router)
+
+    # 静态托管必须挂在最后：先匹配 API 路由，剩余路径才交给 SPA。
+    # MANGER_UI_DIR 为空时这里什么都不注册，现有行为完全不变。
+    install_ui_static(app, resolved.ui_dir)
 
     return app
 
