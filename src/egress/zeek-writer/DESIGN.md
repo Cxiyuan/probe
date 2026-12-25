@@ -351,29 +351,31 @@ body（1 MiB），低于它的值无法容纳任何满帧，配置解析直接�
    - 投递语义为 at-least-once：e2e 只断言投递、stream 内顺序与 payload 内容，
      **不**断言 `event_id` 唯一或去重（重复 envelope 属预期）。
 
-   CI 运行记录（PR #114，head `712097a`，全部 GitHub Actions）：
+   CI 运行记录（PR #114，代码 head `852b3db`，全部 GitHub Actions）：
 
    | 工作流 | 运行 | 触发 | job 结论 |
    | --- | --- | --- | --- |
-   | `zeek-writer` | [51826062792](https://github.com/Cxiyuan/probe/actions/runs/51826062792) | push | `writer-core` / `writer-e2e` 均 success |
-   | `zeek-writer` | [51826070149](https://github.com/Cxiyuan/probe/actions/runs/51826070149) | PR | `writer-core` / `writer-e2e` 均 success |
-   | `zeek-ndpi`（回归） | [51826062804](https://github.com/Cxiyuan/probe/actions/runs/51826062804) | push | `image-smoke` / `plugin-clang-tidy` / `plugin-sanitizer` 均 success |
-   | `zeek-ndpi`（回归） | [51826070068](https://github.com/Cxiyuan/probe/actions/runs/51826070068) | PR | 同上，均 success |
-   | `ci.yml`（directory-qa） | [51826062839](https://github.com/Cxiyuan/probe/actions/runs/51826062839) | push | `directory-qa` success（ruff/compileall 覆盖本脚本） |
+   | `zeek-writer` | [51838789725](https://github.com/Cxiyuan/probe/actions/runs/51838789725) | push | `writer-core` / `writer-e2e` 均 success |
+   | `zeek-writer` | [51838795701](https://github.com/Cxiyuan/probe/actions/runs/51838795701) | PR | `writer-core` / `writer-e2e` 均 success |
+   | `zeek-ndpi`（回归） | [51838789707](https://github.com/Cxiyuan/probe/actions/runs/51838789707) | push | `image-smoke` / `plugin-clang-tidy` / `plugin-sanitizer` 均 success |
+   | `zeek-ndpi`（回归） | [51838795717](https://github.com/Cxiyuan/probe/actions/runs/51838795717) | PR | 同上，均 success |
+   | `ci.yml` | [51838789687](https://github.com/Cxiyuan/probe/actions/runs/51838789687) | push | 全部 job success，含 `directory-qa`（ruff/compileall）与 `contract-tests` |
 
    - 镜像 `zeek-ndpi:ci` 构建耗时：writer-e2e 日志
-     `zeek image build duration: 46s`（runner 上 docker build，含 nDPI +
+     `zeek image build duration: 58s`（runner 上 docker build，含 nDPI +
      writer 两个插件 stage；首次运行含基础层缓存缺失时曾达 ~69s）。
    - 关键日志行（writer-e2e，push run）：
      - `zeek -N` 同时列出 `NDPI::Zeek - nDPI per-connection classification
        (dynamic, version 0.2.0)` 与 `PROBE::UDSWriter - SPK-01 Zeek log
        writer over a Unix domain socket (dynamic, version 0.1.0)`；
+     - `default entrypoint: writer attached on /run/probe paths,
+       /run/probe/egress created`（默认路径冒烟）；
      - `PROBE_UDS writer attached: stream=conn|http|dns|ssl|files`（五路）；
      - `pcap envelopes validated: 31 records, event types ['zeek.conn',
-       'zeek.dns', 'zeek.files', 'zeek.http', 'zeek.ssl']`；
+       'zeek.dns', 'zeek.files', 'zeek.http', 'zeek.ssl']`（条数为断言）；
      - `nDPI preserved port=40001 view=raw master=TLS app=Google
        category=Web confidence=DPI guessed=False`（40001–40004 共四行，
-       40002 Cloudflare / 40003 HTTP / 40004 DNS）；
+       40002 Cloudflare / 40003 HTTP / 40004 DNS；四路字段均为严格断言）；
      - `connector restart recovered: 20 records, seq max=20, seq contiguous`；
      - `state C: writer dropped and audited new records, sink unchanged (20)`；
      - `state A recovered: 30 records, seq gap retained (no disk cache),
@@ -381,10 +383,10 @@ body（1 MiB），低于它的值无法容纳任何满帧，配置解析直接�
      - `timer shutdown: final audit present, no notice in probe.zeek.v1`；
      - `writer e2e OK: real Zeek -> PROBE_UDS -> connector -> mock Kafka,
        nDPI preserved, reconnect recovered, C audited with no cache`。
-   - 说明：表中的 writer/e2e 证据固定在代码 head `712097a`；之后的提交只改
-     本节文字（`.md`）。`push` 事件受 paths 过滤不会重跑；`pull_request`
-     事件按 PR 整体 diff 判定，仍会重跑同一套用例，所覆盖的
-     `docker/zeek-ndpi/**` 内容与 `712097a` 完全一致。
+   - 说明：表中的 push/PR 运行对应当前 `docker/zeek-ndpi/**` 代码 head
+     `852b3db`。之后的提交只改文字（`.md`）：`push` 事件受 paths 过滤不会
+     重跑；`pull_request` 事件按 PR 整体 diff 判定，仍会重跑同一套用例，所
+     覆盖的 `docker/zeek-ndpi/**` 内容与 `852b3db` 完全一致。
 
 ### 11.7 剩余风险与未验证项
 
