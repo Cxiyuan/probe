@@ -13,7 +13,10 @@ from probe_helper.__main__ import describe, main
 from probe_helper.peer import PeerPolicy, resolve_gid, resolve_uid
 from probe_helper.settings import (
     CONFIG_DIR,
+    CONFIG_TARGET,
+    DRAFTS_DIR,
     PROBE_UNIT,
+    REVISIONS_DIR,
     SOCKET_PATH_DEFAULT,
     SYSTEMCTL_BIN,
     ConfigError,
@@ -27,6 +30,8 @@ MANAGED_ENV = (
     "HELPER_ALLOW_ROOT",
     "HELPER_PROBE_BIN",
     "HELPER_ALLOW_RESTART",
+    "HELPER_ALLOW_CONFIG_APPLY",
+    "HELPER_CONFIG_GROUP",
     "HELPER_MAX_FRAME_BYTES",
     "HELPER_REQUEST_TIMEOUT_S",
     "HELPER_SUBPROCESS_TIMEOUT_S",
@@ -44,6 +49,7 @@ def valid_env(
     monkeypatch.setenv("HELPER_SOCKET_PATH", socket_path)
     monkeypatch.setenv("HELPER_ALLOWED_UID", str(os.getuid()))
     monkeypatch.setenv("HELPER_ALLOWED_GID", str(os.getgid()))
+    monkeypatch.setenv("HELPER_CONFIG_GROUP", str(os.getgid()))
     monkeypatch.setenv("HELPER_PROBE_BIN", str(probe_stub))
     yield socket_path
 
@@ -55,7 +61,7 @@ def test_check_exits_zero_and_reports_summary(
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "ok"
     assert payload["service"] == "probe-helper"
-    assert payload["phase"] == "T-34"
+    assert payload["phase"] == "T-37"
     assert payload["socket"]["path"] == valid_env
     assert payload["socket"]["mode"] == "0660"
     assert payload["peer"]["allowed_uid"] == os.getuid()
@@ -63,8 +69,24 @@ def test_check_exits_zero_and_reports_summary(
     assert payload["peer"]["allow_root"] is True
     assert payload["probe"]["config_dir"] == CONFIG_DIR
     assert payload["probe"]["unit"] == PROBE_UNIT
-    assert payload["actions"] == ["config.validate", "config.apply", "system.restart_probe", "ping"]
-    assert payload["unsupported_actions"] == ["config.apply"]
+    assert payload["actions"] == [
+        "config.validate",
+        "config.validate_content",
+        "config.apply",
+        "config.revisions",
+        "config.rollback",
+        "system.restart_probe",
+        "ping",
+    ]
+    assert payload["unsupported_actions"] == []
+    assert payload["apply_enabled"] is True
+    assert payload["config"]["group"] == str(os.getgid())
+    assert payload["config"]["group_gid"] == os.getgid()
+    assert payload["config"]["target"] == CONFIG_TARGET == "/xbits/etc/probe.json"
+    assert payload["config"]["revisions_dir"] == REVISIONS_DIR
+    assert payload["config"]["revisions_dir"] == "/xbits/etc/.revisions"
+    assert payload["config"]["drafts_dir"] == DRAFTS_DIR
+    assert payload["config"]["keep_revisions"] == 20
     assert payload["restart_enabled"] is False
 
 
@@ -83,8 +105,10 @@ def test_check_does_not_create_the_socket(
         ("HELPER_PROBE_BIN", "/nonexistent/probe"),
         ("HELPER_ALLOWED_UID", "probe-helper-no-such-user"),
         ("HELPER_ALLOWED_GID", "probe-helper-no-such-group"),
+        ("HELPER_CONFIG_GROUP", "probe-helper-no-such-group"),
         ("HELPER_MAX_FRAME_BYTES", "10"),
         ("HELPER_ALLOW_RESTART", "maybe"),
+        ("HELPER_ALLOW_CONFIG_APPLY", "maybe"),
         ("HELPER_LOG_LEVEL", "TRACE"),
         ("HELPER_REQUEST_TIMEOUT_S", "0"),
     ],
@@ -130,6 +154,8 @@ def test_settings_defaults_are_conservative() -> None:
     assert settings.socket_path == SOCKET_PATH_DEFAULT
     assert settings.socket_mode == 0o660
     assert settings.allow_restart is False
+    assert settings.allow_config_apply is True
+    assert settings.config_group == "probe"
     assert settings.config_dir == CONFIG_DIR
     assert settings.max_frame_bytes == 64 * 1024
     assert settings.request_timeout_s == 5.0
@@ -143,6 +169,8 @@ def test_from_env_parses_overrides(monkeypatch: pytest.MonkeyPatch, probe_stub: 
     monkeypatch.setenv("HELPER_REQUEST_TIMEOUT_S", "1.5")
     monkeypatch.setenv("HELPER_SUBPROCESS_TIMEOUT_S", "20")
     monkeypatch.setenv("HELPER_ALLOW_ROOT", "0")
+    monkeypatch.setenv("HELPER_ALLOW_CONFIG_APPLY", "0")
+    monkeypatch.setenv("HELPER_CONFIG_GROUP", str(os.getgid()))
     monkeypatch.setenv("HELPER_LOG_LEVEL", "debug")
     monkeypatch.setenv("HELPER_PROBE_BIN", str(probe_stub))
     settings = Settings.from_env()
@@ -150,6 +178,8 @@ def test_from_env_parses_overrides(monkeypatch: pytest.MonkeyPatch, probe_stub: 
     assert settings.request_timeout_s == 1.5
     assert settings.subprocess_timeout_s == 20.0
     assert settings.allow_root is False
+    assert settings.allow_config_apply is False
+    assert settings.config_group == str(os.getgid())
     assert settings.log_level == "DEBUG"
 
 
@@ -157,6 +187,7 @@ def test_from_env_parses_overrides(monkeypatch: pytest.MonkeyPatch, probe_stub: 
     ("name", "value"),
     [
         ("HELPER_ALLOW_RESTART", "2"),
+        ("HELPER_ALLOW_CONFIG_APPLY", "2"),
         ("HELPER_MAX_FRAME_BYTES", "abc"),
         ("HELPER_MAX_FRAME_BYTES", "1048577"),
         ("HELPER_REQUEST_TIMEOUT_S", "nan"),
@@ -211,6 +242,7 @@ def test_validate_checks_systemctl_only_when_restart_is_enabled(
         socket_path=str(short_dir / "h.sock"),
         allowed_uid_spec=str(os.getuid()),
         allowed_gid_spec=str(os.getgid()),
+        config_group=str(os.getgid()),
         allow_restart=True,
     )
     if not os.access(SYSTEMCTL_BIN, os.X_OK):
@@ -236,14 +268,57 @@ def test_peer_policy_from_settings(short_dir: Path, probe_stub: Path) -> None:
     )
 
 
-def test_describe_marks_unsupported_actions(short_dir: Path, probe_stub: Path) -> None:
+def test_describe_reports_the_config_write_path(short_dir: Path, probe_stub: Path) -> None:
     settings = Settings(
         probe_bin=str(probe_stub),
         socket_path=str(short_dir / "h.sock"),
         allowed_uid_spec=str(os.getuid()),
         allowed_gid_spec=str(os.getgid()),
+        config_group=str(os.getgid()),
     )
     payload = describe(settings, settings.peer_policy())
-    assert payload["unsupported_actions"] == ["config.apply"]
+    assert payload["unsupported_actions"] == []
+    assert payload["apply_enabled"] is True
+    assert payload["config"]["target"] == CONFIG_TARGET
+    assert payload["config"]["revisions_dir"] == REVISIONS_DIR
+    assert payload["config"]["group_gid"] == os.getgid()
     assert payload["limits"]["max_frame_bytes"] == 64 * 1024
     assert "token" not in json.dumps(payload).lower()
+
+
+def test_describe_tolerates_an_unresolvable_group(short_dir: Path, probe_stub: Path) -> None:
+    # describe() 只用于展示：--check 已经在 validate() 阶段拒绝过组名错误，
+    # 但直接调用 describe 时不应该炸。
+    settings = Settings(
+        probe_bin=str(probe_stub),
+        socket_path=str(short_dir / "h.sock"),
+        allowed_uid_spec=str(os.getuid()),
+        allowed_gid_spec=str(os.getgid()),
+        config_group="probe-helper-no-such-group",
+    )
+    payload = describe(settings, settings.peer_policy())
+    assert payload["config"]["group_gid"] is None
+
+
+def test_validate_rejects_an_unresolvable_config_group(short_dir: Path, probe_stub: Path) -> None:
+    settings = Settings(
+        probe_bin=str(probe_stub),
+        socket_path=str(short_dir / "h.sock"),
+        allowed_uid_spec=str(os.getuid()),
+        allowed_gid_spec=str(os.getgid()),
+        config_group="probe-helper-no-such-group",
+    )
+    with pytest.raises(ConfigError) as excinfo:
+        settings.validate()
+    assert "HELPER_CONFIG_GROUP" in str(excinfo.value)
+
+
+@pytest.mark.skipif(
+    os.path.exists(DRAFTS_DIR), reason="runtime directory already exists on this host"
+)
+def test_check_does_not_create_runtime_dirs(
+    valid_env: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--check"]) == 0
+    capsys.readouterr()
+    assert not os.path.exists(DRAFTS_DIR)

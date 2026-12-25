@@ -108,17 +108,29 @@ jobs:
           gid="$(id -g)"
           export HELPER_ALLOWED_UID="${uid}"
           export HELPER_ALLOWED_GID="${gid}"
+          # 生产默认组是 probe；runner 上没有这个组，按部署方式显式覆盖
+          export HELPER_CONFIG_GROUP="${gid}"
           export HELPER_PROBE_BIN="${RUNNER_TEMP}/probe-stub"
           python -m probe_helper --check > "${RUNNER_TEMP}/helper-check.json"
-          jq -e --arg uid "$(id -u)" '.status == "ok"
+          jq -e --arg uid "$(id -u)" --arg gid "$(id -g)" '.status == "ok"
                  and .socket.mode == "0660"
                  and .peer.allowed_uid == ($uid | tonumber)
-                 and .actions == ["config.validate", "config.apply", "system.restart_probe", "ping"]
-                 and .unsupported_actions == ["config.apply"]
-                 and .restart_enabled == false' "${RUNNER_TEMP}/helper-check.json" >/dev/null
+                 and .actions == ["config.validate", "config.validate_content", "config.apply",
+                                  "config.revisions", "config.rollback", "system.restart_probe", "ping"]
+                 and .unsupported_actions == []
+                 and .apply_enabled == true
+                 and .restart_enabled == false
+                 and .config.group == $gid
+                 and .config.target == "/xbits/etc/probe.json"
+                 and .config.revisions_dir == "/xbits/etc/.revisions"
+                 and .config.drafts_dir == "/run/probe-helper/drafts"' "${RUNNER_TEMP}/helper-check.json" >/dev/null
           test ! -e "${HELPER_SOCKET_PATH}"
           if HELPER_SOCKET_PATH="relative.sock" python -m probe_helper --check; then
             echo "a relative socket path must be rejected" >&2
+            exit 1
+          fi
+          if HELPER_CONFIG_GROUP="probe-helper-no-such-group" python -m probe_helper --check; then
+            echo "an unknown HELPER_CONFIG_GROUP must be rejected" >&2
             exit 1
           fi
           echo "config smoke passed"
@@ -131,6 +143,7 @@ jobs:
           gid="$(id -g)"
           export HELPER_ALLOWED_UID="${uid}"
           export HELPER_ALLOWED_GID="${gid}"
+          export HELPER_CONFIG_GROUP="${gid}"
           export HELPER_PROBE_BIN="${RUNNER_TEMP}/probe-stub"
           python -m probe_helper &
           helper_pid=$!

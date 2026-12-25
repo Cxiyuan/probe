@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -23,8 +24,13 @@ from probe_helper.actions import (
     subprocess_env,
     tail_text,
 )
+from probe_helper.configstore import sha256_hex
 from probe_helper.settings import PROBE_UNIT, SYSTEMCTL_BIN
-from tests.conftest import FakeRunner
+from tests.conftest import FakeRunner, SequencedRunner
+
+# conftest 的 ``config_dir`` 夹具初始化内容（作为“上一个 revision”）。
+CONFIG_SEED = b'{"capture":{"interface":"any"}}\n'
+COPIED_CONFIG = b'{"capture":{"interface":"eth0"}}\n'
 
 
 def make_actions(
@@ -43,15 +49,46 @@ def make_actions(
     )
 
 
-def test_registry_is_exactly_the_v1_whitelist() -> None:
+def make_store_actions(
+    config_dir: Path,
+    runner: FakeRunner,
+    tmp_path: Path,
+    **overrides: Any,
+) -> Actions:
+    """带临时写路径的 Actions：正式目标指到 tmp 的 ``probe.json``。"""
+
+    options: dict[str, Any] = {
+        "probe_bin": "/opt/probe/bin/probe",
+        "config_dir": str(config_dir),
+        "config_target": str(config_dir / "probe.json"),
+        "revisions_dir": str(config_dir / ".revisions"),
+        "drafts_dir": str(tmp_path / "run" / "drafts"),
+        "lock_path": str(tmp_path / "run" / "apply.lock"),
+        "runner": runner,
+    }
+    options.update(overrides)
+    return Actions(**options)
+
+
+def test_registry_is_exactly_the_v2_whitelist() -> None:
     assert [spec.name for spec in SPECS] == [
         "config.validate",
+        "config.validate_content",
         "config.apply",
+        "config.revisions",
+        "config.rollback",
         "system.restart_probe",
         "ping",
     ]
     assert set(REGISTRY) == {spec.name for spec in SPECS}
-    assert [spec.name for spec in SPECS if not spec.implemented] == ["config.apply"]
+    assert all(spec.implemented for spec in SPECS)
+    # 可选参数必须属于闭集合；required 才是真正的必填项。
+    for spec in SPECS:
+        assert spec.optional <= spec.params
+    assert REGISTRY["config.apply"].required == frozenset({"content"})
+    assert REGISTRY["config.apply"].optional == frozenset({"expected_revision", "restart"})
+    assert REGISTRY["config.rollback"].required == frozenset({"revision"})
+    assert REGISTRY["config.revisions"].required == frozenset()
 
 
 @pytest.mark.parametrize(
@@ -74,13 +111,18 @@ def test_ping_has_no_subprocess(config_dir: Path, runner: FakeRunner) -> None:
     assert runner.calls == []
 
 
-def test_config_apply_is_unsupported(config_dir: Path, runner: FakeRunner) -> None:
-    actions = make_actions(config_dir, runner)
-    with pytest.raises(UnsupportedError) as excinfo:
-        actions.invoke("config.apply", {"path": str(config_dir / "probe.json")})
-    assert excinfo.value.code == "unsupported"
-    assert excinfo.value.status == 501
+def test_config_apply_is_disabled_by_the_switch(config_dir: Path, runner: FakeRunner, tmp_path: Path) -> None:
+    actions = make_store_actions(config_dir, runner, tmp_path, allow_config_apply=False)
+    for action, params in (
+        ("config.apply", {"content": "{}"}),
+        ("config.rollback", {"revision": "a" * 64}),
+    ):
+        with pytest.raises(UnsupportedError) as excinfo:
+            actions.invoke(action, params)
+        assert excinfo.value.code == "unsupported"
+        assert excinfo.value.status == 501
     assert runner.calls == []
+    assert (config_dir / "probe.json").read_bytes() == CONFIG_SEED
 
 
 def test_config_validate_uses_fixed_argv(config_dir: Path, runner: FakeRunner) -> None:
@@ -145,6 +187,18 @@ def test_missing_and_extra_params_are_rejected(config_dir: Path, runner: FakeRun
         actions.invoke("config.validate", {})
     with pytest.raises(InvalidParamsError):
         actions.invoke("config.validate", {"path": "x", "extra": "y"})
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("config.validate_content", {})
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("config.validate_content", {"content": "{}", "path": "/x.json"})
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("config.apply", {"content": "{}", "path": "/xbits/etc/probe.json"})
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("config.apply", {"content": "{}", "expected_revision": "a" * 64, "unit": "x"})
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("config.revisions", {"path": "/xbits/etc/probe.json"})
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("config.rollback", {"restart": True})
     with pytest.raises(InvalidParamsError):
         actions.invoke("ping", {"verbose": True})
     with pytest.raises(InvalidParamsError):
@@ -216,3 +270,122 @@ def test_run_command_does_not_use_a_shell() -> None:
 def test_run_command_rejects_nul_bytes() -> None:
     with pytest.raises(ValueError):
         run_command([sys.executable, "-c", "print(1)\x00"], timeout=5)
+
+
+# ---- config.validate_content / config.apply / revisions / rollback ----------
+
+
+def test_config_validate_content_returns_only_contract_fields(
+    config_dir: Path, runner: FakeRunner, tmp_path: Path
+) -> None:
+    actions = make_store_actions(config_dir, runner, tmp_path)
+    result = actions.invoke("config.validate_content", {"content": '{"a":1}\n'})
+    assert set(result) == {"valid", "exit_code", "stderr_tail"}
+    assert result["valid"] is True
+    assert runner.last_argv[1] == "--check-config"
+    # 正式文件不参与校验，也不会被改动
+    assert (config_dir / "probe.json").read_bytes() == CONFIG_SEED
+
+
+def test_config_apply_writes_only_the_fixed_target(
+    config_dir: Path, runner: FakeRunner, tmp_path: Path
+) -> None:
+    actions = make_store_actions(config_dir, runner, tmp_path)
+    result = actions.invoke("config.apply", {"content": COPIED_CONFIG.decode()})
+
+    assert result["path"] == str(config_dir / "probe.json")
+    assert result["revision"] == sha256_hex(COPIED_CONFIG)
+    assert result["previous_revision"] == sha256_hex(CONFIG_SEED)
+    assert result["restarted"] is False
+    assert (config_dir / "probe.json").read_bytes() == COPIED_CONFIG
+    assert runner.last_argv[1] == "--check-config"
+
+
+def test_config_apply_accepts_optional_params(
+    config_dir: Path, runner: FakeRunner, tmp_path: Path
+) -> None:
+    actions = make_store_actions(config_dir, runner, tmp_path)
+    result = actions.invoke(
+        "config.apply",
+        {"content": COPIED_CONFIG.decode(), "expected_revision": sha256_hex(CONFIG_SEED)},
+    )
+    assert result["previous_revision"] == sha256_hex(CONFIG_SEED)
+
+
+def test_config_apply_restart_requested_without_the_restart_switch(
+    config_dir: Path, runner: FakeRunner, tmp_path: Path
+) -> None:
+    actions = make_store_actions(config_dir, runner, tmp_path)
+    result = actions.invoke("config.apply", {"content": COPIED_CONFIG.decode(), "restart": True})
+    assert result["restarted"] is False
+    # 开关关闭时完全不会产生 systemctl 调用
+    assert [call.argv[0] for call in runner.calls] == ["/opt/probe/bin/probe"]
+
+
+def test_config_apply_restart_when_enabled(config_dir: Path, tmp_path: Path) -> None:
+    runner = FakeRunner()
+    actions = make_store_actions(config_dir, runner, tmp_path, allow_restart=True)
+    result = actions.invoke("config.apply", {"content": COPIED_CONFIG.decode(), "restart": True})
+    assert result["restarted"] is True
+    assert runner.last_argv == [SYSTEMCTL_BIN, "restart", PROBE_UNIT]
+
+
+def test_config_apply_restart_failure_reports_the_applied_revision(
+    config_dir: Path, tmp_path: Path
+) -> None:
+    runner = SequencedRunner([0, 5], stderr=b"Job failed")
+    actions = make_store_actions(config_dir, runner, tmp_path, allow_restart=True)
+    with pytest.raises(UpstreamFailedError) as excinfo:
+        actions.invoke("config.apply", {"content": COPIED_CONFIG.decode(), "restart": True})
+
+    assert excinfo.value.status == 502
+    assert "Job failed" in excinfo.value.message
+    assert sha256_hex(COPIED_CONFIG) in excinfo.value.message
+    # 配置已经落盘：错误信息必须说清楚，BFF 不能当成“没写”
+    assert (config_dir / "probe.json").read_bytes() == COPIED_CONFIG
+
+
+@pytest.mark.parametrize("restart", [1, 0, "true", None, [], {}])
+def test_restart_flag_must_be_a_boolean(
+    config_dir: Path, runner: FakeRunner, tmp_path: Path, restart: object
+) -> None:
+    actions = make_store_actions(config_dir, runner, tmp_path)
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("config.apply", {"content": "{}", "restart": restart})
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("config.rollback", {"revision": "a" * 64, "restart": restart})
+    assert runner.calls == []
+
+
+def test_config_revisions_needs_no_params(
+    config_dir: Path, runner: FakeRunner, tmp_path: Path
+) -> None:
+    actions = make_store_actions(config_dir, runner, tmp_path)
+    payload = actions.invoke("config.revisions", {})
+    assert payload == {"revisions": [], "active": sha256_hex(CONFIG_SEED)}
+    assert runner.calls == []
+
+
+def test_config_rollback_requires_a_revision(
+    config_dir: Path, runner: FakeRunner, tmp_path: Path
+) -> None:
+    actions = make_store_actions(config_dir, runner, tmp_path)
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("config.rollback", {})
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("config.rollback", {"revision": "a" * 63})
+    assert runner.calls == []
+    assert (config_dir / "probe.json").read_bytes() == CONFIG_SEED
+
+
+def test_config_rollback_reapplies_the_backup(
+    config_dir: Path, runner: FakeRunner, tmp_path: Path
+) -> None:
+    actions = make_store_actions(config_dir, runner, tmp_path)
+    applied = actions.invoke("config.apply", {"content": COPIED_CONFIG.decode()})
+    result = actions.invoke("config.rollback", {"revision": applied["previous_revision"]})
+
+    assert result["rolled_back_from"] == applied["previous_revision"]
+    assert result["revision"] == sha256_hex(CONFIG_SEED)
+    assert result["restarted"] is False
+    assert (config_dir / "probe.json").read_bytes() == CONFIG_SEED

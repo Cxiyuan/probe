@@ -67,6 +67,27 @@ class FakeRunner:
         return self.calls[-1].argv
 
 
+class SequencedRunner(FakeRunner):
+    """按调用顺序返回不同退出码：apply（校验成功 + systemctl 失败）这类两段式用例。"""
+
+    def __init__(self, returncodes: Sequence[int], *, stderr: bytes = b"") -> None:
+        super().__init__()
+        self._returncodes = list(returncodes)
+        self._sequenced_stderr = stderr
+
+    def __call__(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout: float,
+        env: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        index = len(self.calls)
+        self.returncode = self._returncodes[min(index, len(self._returncodes) - 1)]
+        self.stderr = self._sequenced_stderr
+        return super().__call__(argv, timeout=timeout, env=env)
+
+
 @pytest.fixture
 def short_dir() -> Iterator[Path]:
     """短路径目录：AF_UNIX `sun_path` 只有 107 字节，pytest 的 tmp_path 会超限。"""
