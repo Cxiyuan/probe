@@ -1,0 +1,21 @@
+{
+  "probe_id": "probe-01",
+  "source": "zeek",
+  "event_type": "zeek.conn",
+  "event_version": "1.0.0",
+  "event_id": "01J00000000000000000000006",
+  "observed_at": "2026-12-25T12:34:56.789Z",
+  "community_id": "1:fallback",
+  "zeek_uid": "C6",
+  "flow_id": null,
+  "payload": null,
+  "raw": {
+    "ts": 1798202096.789,
+    "uid": "C6",
+    "proto": "tcp",
+    "orig_bytes": 10,
+    "resp_bytes": 20,
+    "history": "S",
+    "community_id": "1:fallback"
+  }
+}

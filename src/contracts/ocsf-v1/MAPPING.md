@@ -1,0 +1,179 @@
+# probe OCSF v1 字段映射（FEAT-05 实现）
+
+> 本文件是 `DESIGN.md` §4 映射表的实现展开；`tools/probe_ocsf/mapper.py` 是它的可执行
+> 参考实现，`fixtures/events/*.json` 是 golden 输出。字段名以 OCSF 1.10.0 为准。
+> 本文件不改变 DESIGN 的 class/topic/envelope 决策。
+
+## 1. 通用规则
+
+| 来源 | 目标 | 说明 |
+| --- | --- | --- |
+| Zeek `ts`（秒，float） | envelope `observed_at`（RFC3339 UTC，固定毫秒）+ `payload.time` | `int(round(ts*1000))`；conn 另做 `start_time` |
+| Zeek `uid` | envelope `zeek_uid` | files 无 `uid` 时取 `conn_uids[0]` |
+| Zeek `community_id` | envelope `community_id` | 不写 `payload.connection_info`，不写 `metadata` |
+| Suricata `timestamp` | envelope `observed_at` + `payload.time` | 支持 `...+0000` / `...Z`，截到毫秒 |
+| Suricata `flow_id` | envelope `flow_id`（字符串） | 整数转字符串，不写 payload |
+| Zeek `flow_id` | envelope `flow_id=null` | Zeek 日志无原生 flow_id；参考 mapper 不伪造，writer/connector 如有来源可另行填充 |
+| writer 提供的 stream 名 | envelope `event_type` | `conn→zeek.conn` …；未登记 stream 不得动态拼 event_type |
+| `id.orig_h` / `id.orig_p` | `src_endpoint.ip` / `src_endpoint.port` | conn/dns/http/ssl |
+| `id.resp_h` / `id.resp_p` | `dst_endpoint.ip` / `dst_endpoint.port` | 端口缺失时省略；未知端口允许 null |
+| `proto` = tcp/udp | `connection_info.protocol_num` = 6/17 | conn/dns/http；其他协议 → `protocol_num=null` 且原值放 `probe.zeek.proto` |
+| 其他来源字段 | payload `unmapped` | 原始 dotted path 原样保留，逐字段审计 |
+| 映射表内但类型/范围不合法的值 | payload `unmapped` | 例：负数计数、非字符串 host、EVE `proto`；不得静默丢弃 |
+
+`payload.metadata` 固定：
+
+```json
+{"version": "1.10.0", "product": {"name": "probe", "vendor_name": "probe"}, "profiles": []}
+```
+
+**端点映射是契约下限的超集**：DESIGN 的 DNS/HTTP 表只列 IP；实现同时保留端口与可确定的
+`connection_info.protocol_num`（OCSF Network 子类的稳定位置）。这不影响 DESIGN 的必填下限。
+
+## 2. Zeek `conn.log` → Network Activity（4001 / 400100）
+
+| Zeek 字段 | 目标路径 | 说明 |
+| --- | --- | --- |
+| `id.orig_h` / `id.orig_p` | `src_endpoint.ip` / `.port` | 必填 ip |
+| `id.resp_h` / `id.resp_p` | `dst_endpoint.ip` / `.port` | 必填 ip |
+| `proto` | `connection_info.protocol_num` | tcp=6、udp=17；其他 → null + `probe.zeek.proto` |
+| `ts` | `observed_at`、`payload.time`、`start_time` | 三者同为 epoch ms |
+| `ts + duration` | `end_time` | 仅在 duration 存在时；`end_time >= start_time` |
+| `orig_bytes` + `resp_bytes` | `traffic.bytes` | 两者都是合法非负整数才求和，否则 null |
+| `orig_pkts` + `resp_pkts` | `traffic.packets` | 同上 |
+| `orig_bytes` / `resp_bytes` | `probe.zeek.orig_bytes` / `resp_bytes` | 方向拆分 |
+| `orig_pkts` / `resp_pkts` | `probe.zeek.orig_pkts` / `resp_pkts` | 方向拆分 |
+| `duration` | `probe.zeek.duration` | 秒 |
+| `uid` / `community_id` | envelope `zeek_uid` / `community_id` | |
+| 其余（`history`、`missed_bytes`、`service`、`conn_state` 等） | payload `unmapped.<原名>` | fixture 中为 `history`、`missed_bytes` |
+
+## 3. Zeek `http.log` → HTTP Activity（4002 / 400200）
+
+v1 仅明文 HTTP；HTTPS 不承诺 body/auth。
+
+| Zeek 字段 | 目标路径 | 说明 |
+| --- | --- | --- |
+| `method` | `http_request.http_method` | 必填 |
+| `host` + `uri` | `http_request.url.url_string` | 相对 uri 拼 `http://<host><uri>`；绝对 uri 原样 |
+| `host` | `http_request.url.hostname` | 有值时写 |
+| `user_agent` / `referrer` | `http_request.user_agent` / `.referrer` | `null`/`-` 省略 |
+| `headers`（若 writer 提供对象） | `http_request.http_headers`（数组） | **OCSF 字段名是 `http_headers`**，见 CONTRACT §9.1 |
+| `request_body_len` | `http_request.body_length` | OCSF 1.10.0 标准字段 |
+| `request_body`（若提供） | `probe.http.request_body` | OCSF 无稳定 body 字段 |
+| `status_code` | `http_response.code` | 仅 100–599 写 `http_response`；否则留在 unmapped |
+| `resp_body_len` / `response_body_len` | `http_response.length` | Zeek 实际字段为 `response_body_len`，两名都接受 |
+| `resp_mime_types[0]` | `probe.http.response_mime_type` | |
+| `response_body`（若提供） | `probe.http.response_body` | |
+| `proto` | `connection_info.protocol_num` | tcp=6 |
+| 其余（`trans_depth`、`status_msg`、`version` 等） | payload `unmapped.<原名>` | fixture 中为 `trans_depth`、`status_msg` |
+
+## 4. Zeek `dns.log` → DNS Activity（4003 / 400300）
+
+| Zeek 字段 | 目标路径 | 说明 |
+| --- | --- | --- |
+| `query` | `query.hostname` | 必填 |
+| `qtype_name` / `qtype` | `query.type`（字符串） | 优先 `qtype_name`；否则 IANA 表（1→A、28→AAAA…） |
+| `rcode_name` / `rcode` | `rcode`（字符串） | 优先 `rcode_name`；否则 NOERROR/FORMERR/… |
+| `answers[]` / `TTLs[]` | `answers[].rdata` / `.ttl` | 按下标对齐；空答案省略 `answers` |
+| `trans_id` | `transaction_id` | OCSF 1.10.0 标准字段 |
+| `id.orig_h` / `id.resp_h` | `src_endpoint.ip` / `dst_endpoint.ip` | 同时保留端口 |
+| `proto` | `connection_info.protocol_num` | udp=17 |
+| 其余（`qclass`、`qclass_name`、`rejected`、`rtt` 等） | payload `unmapped.<原名>` | fixture 中为 `qclass`、`qclass_name`、`rejected` |
+
+## 5. Zeek `ssl.log` → Network Activity + `tls`（4001 / 400100）
+
+| Zeek 字段 | 目标路径 | 说明 |
+| --- | --- | --- |
+| `server_name` | `tls.sni` | |
+| `version` | `tls.version` | OCSF TLS 对象的必填字段；缺失时整条记录 raw fallback |
+| `cipher` | `tls.cipher` | |
+| `subject` / `issuer` | `tls.certificate.subject` / `.issuer` | |
+| `ja3` / `ja3s` | `tls.ja3_hash` / `tls.ja3s_hash` | |
+| `validation_status` | `probe.tls.validation_status` | OCSF 无稳定字段 |
+| `id.orig_h` / `id.orig_p` | `src_endpoint.ip` / `.port` | |
+| `id.resp_h` / `id.resp_p` | `dst_endpoint.ip` / `.port` | |
+| 无 `proto` | `connection_info.protocol_num = 6` | TLS 固定 TCP |
+| 其余（`curve`、`resumed`、`established` 等） | payload `unmapped.<原名>` | fixture 中为 `curve`、`resumed`、`established` |
+
+## 6. Zeek `files.log` → Network Activity + `probe.file.*`（4001 / 400100）
+
+`files.log` 不是单流日志；代表性端点不是精确流身份。
+
+| Zeek 字段 | 目标路径 | 说明 |
+| --- | --- | --- |
+| `fuid` | `probe.file.fuid` | |
+| `filename` | `probe.file.name` | |
+| `mime_type` | `probe.file.mime_type` | |
+| `total_bytes` | `probe.file.size` | |
+| `md5` / `sha1` / `sha256` | `probe.file.hashes.*` | 仅存在的算法 |
+| `tx_hosts` / `rx_hosts` | `probe.file.tx_hosts` / `.rx_hosts`（完整数组） | 必填，不得只留代表值 |
+| `conn_uids` | `probe.file.conn_uids` | 原样保留 |
+| `tx_hosts[0]` / `rx_hosts[0]` | `src_endpoint.ip` / `dst_endpoint.ip` | 代表性兜底；至少一个端点；`initiator_id=0` |
+| `uid` | envelope `zeek_uid` | 缺失时取 `conn_uids[0]` |
+| `connection_info.protocol_num` | 可选 | 仅在能解析唯一连接协议时填；参考 mapper 不解析 conn_uids，故不填 |
+| 其余（`source`、`depth`、`analyzers`、`seen_bytes` 等） | payload `unmapped.<原名>` | fixture 中为 4 个字段 |
+
+## 7. Suricata EVE alert → Detection Finding（2004 / 200400）
+
+| EVE 字段 | 目标路径 | 说明 |
+| --- | --- | --- |
+| `timestamp` | envelope `observed_at` + `payload.time` | |
+| `flow_id` | envelope `flow_id`（字符串） | 原始 int 转字符串 |
+| `community_id` | envelope `community_id` | |
+| `src_ip` / `src_port` | `src_endpoint.ip` / `.port` | 可选；有 port 无 ip 视为映射失败 → raw fallback |
+| `dest_ip` / `dest_port` | `dst_endpoint.ip` / `.port` | 同上 |
+| `alert.signature` | `finding_info.title` | 必填 |
+| `alert.signature_id` | `probe.suricata.signature_id` | finding uid 使用 |
+| `alert.rev` | `probe.suricata.rev` | |
+| `alert.category` / `alert.action` | `probe.suricata.category` / `.action` | |
+| `alert.severity` | `severity_id`（1–5，未知 0） | 按 DESIGN 原值；语义方向见 CONTRACT §9.6 |
+| `alert.payload` | `probe.suricata.payload` | |
+| `event_type` | envelope `event_type`（`suricata.alert`） | EVE 的 `alert` 仅作分发 |
+| — | `finding_info.uid` = `suricata:<flow_id>:<signature_id>` | 与 DESIGN 示例一致 |
+| `proto` | payload `unmapped.proto` | Detection Finding 无稳定协议字段，原值保留 |
+| 其余（`alert.gid`、`in_iface` 等） | payload `unmapped.<原名>` | fixture 中为 `alert.gid` |
+
+## 8. Raw fallback
+
+已登记 stream 的记录映射失败时：
+
+```json
+{
+  "event_type": "zeek.conn",
+  "payload": null,
+  "raw": {"ts": 1798202096.789, "uid": "C6", "proto": "tcp", "...": "原样"}
+}
+```
+
+- `raw` 与 `payload` 二选一：`payload=null` 时 `raw` 必须是非空 JSON object；`payload` 非空时
+  `raw` 为 null，原始未映射字段放 `payload.unmapped`，不得重复堆同一字段。
+- 缺 `ts`/`timestamp` 的记录无法生成 `observed_at`，mapper 抛 `MappingError`，connector
+  审计并丢弃；不得伪造时间。
+- 未登记 stream 抛 `UnknownStreamError`；不得产出未登记 `event_type`。
+
+## 9. No-silent-drop 证据（fixture）
+
+`tests/test_no_silent_drop.py` 对每条 raw fixture 计算全部叶子路径，并断言：
+
+`原始叶子 = 已映射来源字段 ∪ payload.unmapped 键`（精确相等）。
+
+| stream | fixture 中显式进入 `unmapped` 的来源字段 |
+| --- | --- |
+| conn | `history`、`missed_bytes` |
+| dns | `qclass`、`qclass_name`、`rejected` |
+| http | `trans_depth`、`status_msg` |
+| ssl | `curve`、`resumed`、`established` |
+| files | `source`、`depth`、`analyzers`、`seen_bytes` |
+| alert | `proto`、`alert.gid` |
+
+## 10. 扩展命名空间登记
+
+| 命名空间 | 状态 | 内容 |
+| --- | --- | --- |
+| `probe.zeek` | active | `orig_bytes`/`resp_bytes`/`orig_pkts`/`resp_pkts`/`duration`；未知 proto 的 `proto` |
+| `probe.http` | active | `request_body`/`response_body`/`response_mime_type` |
+| `probe.tls` | active | `validation_status` |
+| `probe.file` | active | `fuid`/`name`/`mime_type`/`size`/`hashes`/`tx_hosts`/`rx_hosts`/`conn_uids` |
+| `probe.suricata` | active | `signature_id`/`rev`/`category`/`action`/`payload` |
+| `probe.oracle` | reserved | WP10 扩展位，v1 无 Oracle TNS 解析器，不声称支持 |
+| `probe.es` | reserved | WP11 扩展位，v1 无 Elasticsearch 解析器，不声称支持 |

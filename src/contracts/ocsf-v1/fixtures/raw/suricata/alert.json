@@ -1,0 +1,20 @@
+{
+  "timestamp": "2026-12-25T12:34:56.789000+0000",
+  "flow_id": 123456789,
+  "event_type": "alert",
+  "src_ip": "10.0.0.1",
+  "src_port": 51515,
+  "dest_ip": "10.0.0.2",
+  "dest_port": 80,
+  "proto": "TCP",
+  "community_id": "1:abcdef",
+  "alert": {
+    "action": "allowed",
+    "gid": 1,
+    "signature_id": 1,
+    "rev": 1,
+    "signature": "ET TEST signature",
+    "category": "Potentially Bad Traffic",
+    "severity": 3
+  }
+}

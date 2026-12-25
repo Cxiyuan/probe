@@ -1,0 +1,158 @@
+{
+  "about": "Negative validator cases are declared as mutations over fixtures/events/*.json so each broken field is explicit and there is no duplicated event body. 'remove' takes dotted paths; 'set' writes dotted paths. Each case must be rejected and must report at least the listed finding code.",
+  "cases": [
+    {
+      "name": "missing-payload-key",
+      "base": "conn",
+      "remove": ["payload"],
+      "expect": ["schema.required"]
+    },
+    {
+      "name": "missing-nullable-envelope-key",
+      "base": "conn",
+      "remove": ["community_id"],
+      "expect": ["schema.required"]
+    },
+    {
+      "name": "payload-and-raw-null",
+      "base": "conn",
+      "set": {"payload": null, "raw": null},
+      "expect": ["schema.type"]
+    },
+    {
+      "name": "raw-not-object",
+      "base": "conn",
+      "set": {"payload": null, "raw": []},
+      "expect": ["schema.type"]
+    },
+    {
+      "name": "wrong-type-uid",
+      "base": "conn",
+      "set": {"payload.type_uid": 400200},
+      "expect": ["schema.const"]
+    },
+    {
+      "name": "activity-id-nonzero",
+      "base": "conn",
+      "set": {"payload.activity_id": 1},
+      "expect": ["schema.const"]
+    },
+    {
+      "name": "network-severity-not-zero",
+      "base": "conn",
+      "set": {"payload.severity_id": 3},
+      "expect": ["schema.const"]
+    },
+    {
+      "name": "source-event-type-mismatch",
+      "base": "conn",
+      "set": {"source": "suricata"},
+      "expect": ["schema.const"]
+    },
+    {
+      "name": "bad-observed-at-precision",
+      "base": "conn",
+      "set": {"observed_at": "2026-12-25T12:34:56Z"},
+      "expect": ["schema.pattern"]
+    },
+    {
+      "name": "impossible-observed-at-date",
+      "base": "conn",
+      "set": {"observed_at": "2026-02-30T12:34:56.789Z"},
+      "expect": ["envelope.observed_at.invalid"]
+    },
+    {
+      "name": "bad-event-id",
+      "base": "conn",
+      "set": {"event_id": "not-a-ulid"},
+      "expect": ["schema.pattern"]
+    },
+    {
+      "name": "metadata-version-mismatch",
+      "base": "conn",
+      "set": {"payload.metadata.version": "1.9.0"},
+      "expect": ["schema.const"]
+    },
+    {
+      "name": "metadata-duplicates-envelope",
+      "base": "conn",
+      "set": {"payload.metadata.probe_id": "probe-01"},
+      "expect": ["metadata.reserved_field"]
+    },
+    {
+      "name": "connection-info-community-id",
+      "base": "conn",
+      "set": {"payload.connection_info.community_id": "1:abcdef"},
+      "expect": ["connection_info.community.duplicated"]
+    },
+    {
+      "name": "connection-info-community-uid",
+      "base": "conn",
+      "set": {"payload.connection_info.community_uid": "1:abcdef"},
+      "expect": ["connection_info.community.duplicated"]
+    },
+    {
+      "name": "payload-time-mismatch",
+      "base": "conn",
+      "set": {"payload.time": 1798202096788},
+      "expect": ["payload.time.mismatch"]
+    },
+    {
+      "name": "missing-endpoint-ip",
+      "base": "conn",
+      "set": {"payload.src_endpoint": {}},
+      "expect": ["schema.required"]
+    },
+    {
+      "name": "http-response-without-code",
+      "base": "http",
+      "set": {"payload.http_response": {"length": 42}},
+      "expect": ["schema.required"]
+    },
+    {
+      "name": "dns-without-rcode",
+      "base": "dns",
+      "remove": ["payload.rcode"],
+      "expect": ["schema.required"]
+    },
+    {
+      "name": "files-initiator-claimed",
+      "base": "files",
+      "set": {"payload.initiator_id": 1},
+      "expect": ["files.initiator_id.unknown_required"]
+    },
+    {
+      "name": "files-empty-host-sets",
+      "base": "files",
+      "set": {
+        "payload.probe.file.tx_hosts": [],
+        "payload.probe.file.rx_hosts": []
+      },
+      "expect": ["files.hosts.empty"]
+    },
+    {
+      "name": "files-representative-mismatch",
+      "base": "files",
+      "set": {"payload.src_endpoint.ip": "10.0.0.9"},
+      "expect": ["files.representative.mismatch"]
+    },
+    {
+      "name": "ssl-without-tls-version",
+      "base": "ssl",
+      "remove": ["payload.tls.version"],
+      "expect": ["schema.required"]
+    },
+    {
+      "name": "alert-without-title",
+      "base": "alert",
+      "remove": ["payload.finding_info.title"],
+      "expect": ["schema.required"]
+    },
+    {
+      "name": "topic-event-type-mismatch",
+      "base": "alert",
+      "topic": "probe.zeek.v1",
+      "expect": ["topic.event_type.mismatch"]
+    }
+  ]
+}

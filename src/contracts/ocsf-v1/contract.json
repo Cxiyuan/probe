@@ -1,0 +1,256 @@
+{
+  "contract_version": "1.0.0",
+  "event_version": "1.0.0",
+  "ocsf_version": "1.10.0",
+  "owner": "probe (provisional); platform confirmation pending",
+  "product": {
+    "name": "probe",
+    "vendor_name": "probe"
+  },
+  "topics": {
+    "probe.zeek.v1": {
+      "source": "zeek",
+      "event_types": ["zeek.conn", "zeek.dns", "zeek.http", "zeek.ssl", "zeek.files"]
+    },
+    "probe.suricata.alert.v1": {
+      "source": "suricata",
+      "event_types": ["suricata.alert"]
+    }
+  },
+  "event_types": {
+    "zeek.conn": {
+      "source": "zeek",
+      "stream": "conn",
+      "class_uid": 4001,
+      "class_name": "Network Activity",
+      "category_uid": 4,
+      "category_name": "Network Activity",
+      "type_uid": 400100,
+      "activity_id": 0,
+      "severity_id": 0
+    },
+    "zeek.dns": {
+      "source": "zeek",
+      "stream": "dns",
+      "class_uid": 4003,
+      "class_name": "DNS Activity",
+      "category_uid": 4,
+      "category_name": "Network Activity",
+      "type_uid": 400300,
+      "activity_id": 0,
+      "severity_id": 0
+    },
+    "zeek.http": {
+      "source": "zeek",
+      "stream": "http",
+      "class_uid": 4002,
+      "class_name": "HTTP Activity",
+      "category_uid": 4,
+      "category_name": "Network Activity",
+      "type_uid": 400200,
+      "activity_id": 0,
+      "severity_id": 0
+    },
+    "zeek.ssl": {
+      "source": "zeek",
+      "stream": "ssl",
+      "class_uid": 4001,
+      "class_name": "Network Activity",
+      "category_uid": 4,
+      "category_name": "Network Activity",
+      "type_uid": 400100,
+      "activity_id": 0,
+      "severity_id": 0
+    },
+    "zeek.files": {
+      "source": "zeek",
+      "stream": "files",
+      "class_uid": 4001,
+      "class_name": "Network Activity",
+      "category_uid": 4,
+      "category_name": "Network Activity",
+      "type_uid": 400100,
+      "activity_id": 0,
+      "severity_id": 0
+    },
+    "suricata.alert": {
+      "source": "suricata",
+      "stream": "alert",
+      "class_uid": 2004,
+      "class_name": "Detection Finding",
+      "category_uid": 2,
+      "category_name": "Findings",
+      "type_uid": 200400,
+      "activity_id": 0,
+      "severity_id": null
+    }
+  },
+  "envelope_required": [
+    "probe_id",
+    "source",
+    "event_type",
+    "event_version",
+    "event_id",
+    "observed_at",
+    "payload"
+  ],
+  "envelope_nullable_required": [
+    "community_id",
+    "zeek_uid",
+    "flow_id",
+    "raw"
+  ],
+  "partition_key": {
+    "priority": ["community_id", "probe_id+event_id", "empty"],
+    "probe_event_separator": ":"
+  },
+  "event_id": {
+    "scheme": "ulid",
+    "length": 26,
+    "dedupe_key": "probe_id:event_id"
+  },
+  "raw": {
+    "max_bytes": 65536,
+    "truncation_marker": "_probe_truncated"
+  },
+  "extension_namespaces": {
+    "probe.zeek": {
+      "status": "active",
+      "description": "Zeek fields without a stable OCSF position (duration, directional byte/packet splits)."
+    },
+    "probe.http": {
+      "status": "active",
+      "description": "HTTP bodies and MIME types that OCSF 1.10.0 has no stable position for."
+    },
+    "probe.tls": {
+      "status": "active",
+      "description": "TLS validation status (no stable OCSF 1.10.0 field)."
+    },
+    "probe.file": {
+      "status": "active",
+      "description": "Zeek files.log identity and the full tx_hosts/rx_hosts sets."
+    },
+    "probe.suricata": {
+      "status": "active",
+      "description": "Suricata sid/rev/category/action/payload."
+    },
+    "probe.oracle": {
+      "status": "reserved",
+      "description": "WP10 extension slot only; no Oracle TNS parser in v1 and no support claim."
+    },
+    "probe.es": {
+      "status": "reserved",
+      "description": "WP11 extension slot only; no Elasticsearch parser in v1 and no support claim."
+    }
+  },
+  "known_payload_attributes": {
+    "common": [
+      "activity_id",
+      "activity_name",
+      "category_name",
+      "category_uid",
+      "class_name",
+      "class_uid",
+      "count",
+      "duration",
+      "end_time",
+      "enrichments",
+      "message",
+      "metadata",
+      "observables",
+      "raw_data",
+      "raw_data_hash",
+      "raw_data_size",
+      "severity",
+      "severity_id",
+      "start_time",
+      "status",
+      "status_code",
+      "status_detail",
+      "status_id",
+      "time",
+      "timezone_offset",
+      "type_name",
+      "type_uid",
+      "unmapped"
+    ],
+    "network_base": [
+      "app_name",
+      "app_protocol_name",
+      "connection_info",
+      "cumulative_traffic",
+      "dst_endpoint",
+      "ja4_fingerprint_list",
+      "network_observation_point",
+      "observation_point",
+      "observation_point_id",
+      "packet_list",
+      "proxy",
+      "src_endpoint",
+      "tls",
+      "traffic"
+    ],
+    "network_activity": [
+      "initiator",
+      "initiator_id",
+      "is_src_dst_assignment_known",
+      "url"
+    ],
+    "http_activity": ["http_request", "http_response"],
+    "dns_activity": [
+      "answers",
+      "authority",
+      "flag_ids",
+      "flags",
+      "opcode",
+      "opcode_id",
+      "query",
+      "query_additional",
+      "query_time",
+      "rcode",
+      "rcode_id",
+      "response_additional",
+      "response_time",
+      "transaction_id"
+    ],
+    "detection_finding": [
+      "anomaly_analyses",
+      "comment",
+      "confidence",
+      "confidence_id",
+      "confidence_score",
+      "device",
+      "dst_endpoint",
+      "evidences",
+      "finding_info",
+      "impact",
+      "impact_id",
+      "impact_score",
+      "is_alert",
+      "likelihood",
+      "likelihood_id",
+      "likelihood_score",
+      "malware",
+      "malware_scan_info",
+      "notes",
+      "remediation",
+      "resources",
+      "risk_details",
+      "risk_level",
+      "risk_level_id",
+      "risk_score",
+      "src_endpoint",
+      "vendor_attributes",
+      "vulnerabilities"
+    ],
+    "probe": ["probe"]
+  },
+  "event_type_attribute_groups": {
+    "zeek.conn": ["common", "network_base", "network_activity"],
+    "zeek.dns": ["common", "network_base", "dns_activity"],
+    "zeek.http": ["common", "network_base", "http_activity"],
+    "zeek.ssl": ["common", "network_base", "network_activity"],
+    "zeek.files": ["common", "network_base", "network_activity"],
+    "suricata.alert": ["common", "detection_finding"]
+  }
+}

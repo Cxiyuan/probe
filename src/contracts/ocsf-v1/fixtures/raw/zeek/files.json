@@ -1,0 +1,19 @@
+{
+  "ts": 1798202096.789,
+  "fuid": "F1",
+  "uid": "C5",
+  "tx_hosts": ["10.0.0.1", "10.0.0.3"],
+  "rx_hosts": ["10.0.0.2"],
+  "conn_uids": ["C5"],
+  "source": "HTTP",
+  "depth": 0,
+  "analyzers": ["MD5", "SHA1"],
+  "mime_type": "application/octet-stream",
+  "filename": "a.bin",
+  "total_bytes": 42,
+  "seen_bytes": 42,
+  "md5": "d41d8cd98f00b204e9800998ecf8427e",
+  "sha1": "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "community_id": "1:abcdef"
+}

@@ -1,0 +1,62 @@
+{
+  "probe_id": "probe-01",
+  "source": "zeek",
+  "event_type": "zeek.ssl",
+  "event_version": "1.0.0",
+  "event_id": "01J00000000000000000000003",
+  "observed_at": "2026-12-25T12:34:56.789Z",
+  "community_id": "1:abcdef",
+  "zeek_uid": "C4",
+  "flow_id": null,
+  "payload": {
+    "class_uid": 4001,
+    "class_name": "Network Activity",
+    "category_uid": 4,
+    "category_name": "Network Activity",
+    "type_uid": 400100,
+    "activity_id": 0,
+    "severity_id": 0,
+    "time": 1798202096789,
+    "metadata": {
+      "version": "1.10.0",
+      "product": {
+        "name": "probe",
+        "vendor_name": "probe"
+      },
+      "profiles": []
+    },
+    "src_endpoint": {
+      "ip": "10.0.0.1",
+      "port": 51515
+    },
+    "dst_endpoint": {
+      "ip": "10.0.0.2",
+      "port": 443
+    },
+    "connection_info": {
+      "protocol_num": 6
+    },
+    "tls": {
+      "sni": "example.test",
+      "version": "TLSv1.3",
+      "cipher": "TLS_AES_128_GCM_SHA256",
+      "ja3_hash": "e7d705a3286e19ea42f587b344ee6865",
+      "ja3s_hash": "f4febc55ea12b31ae17cfb7e614afda8",
+      "certificate": {
+        "subject": "CN=example.test",
+        "issuer": "CN=Test CA"
+      }
+    },
+    "probe": {
+      "tls": {
+        "validation_status": "ok"
+      }
+    },
+    "unmapped": {
+      "curve": "x25519",
+      "resumed": false,
+      "established": true
+    }
+  },
+  "raw": null
+}
