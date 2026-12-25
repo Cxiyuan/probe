@@ -249,13 +249,21 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
    此时回 502 会让调用方删掉刚记录的旧内容备份；
 7. `.revisions/` 只保留最新 20 个（按备份文件 mtime 排序；只数 64 位小写 hex 目录名，
    其它条目一律忽略、不删）；**active revision 永不裁剪**，否则 apply A→B→A 后
-   唯一可回滚的 A 备份会被当成最旧条目删掉；
+   唯一可回滚的 A 备份会被当成最旧条目删掉。裁剪在第 6 步 replace **之后**跑，因此是
+   **best-effort**：`.revisions/` 被换成普通文件、不可读等维护性错误只记 warning，
+   不影响 apply 的返回值——被裁剪的只是历史备份，配置本身已经落盘（QA S1）。因此也
+   **不做** `.revisions/` 的事前预检：首写（`current=None`）本来就不写备份，让备份目录
+   的坏状态把它挡成 502 没有收益；
 8. `restart=true` 且 `HELPER_ALLOW_RESTART=1` → 执行 §4 的固定 restart；
    否则 `restarted=false`（请求了但开关关着**不是**错误，且不产生任何子进程）；
-9. 失败：tmp 删掉、本次新建的备份删掉、目标保持旧内容。唯一例外是第 8 步——
-   配置已经落盘之后 restart 失败，会回 `502 upstream_failed`，message 里带新 revision
-   和“已应用”的事实；BFF 不能把它当成“没写成功”。第 6 步 replace 之后的目录 fsync
-   失败也只告警，理由同上：磁盘上已经是新内容，不能把“成功”报成“失败”。
+9. 失败：tmp 删掉、本次新建的备份删掉、目标保持旧内容。这条只管 replace 之前
+   （校验、备份、写 tmp/replace 本身）。replace 是**提交点**，之后只剩 best-effort
+   维护，一律不得把“已落盘”报成 502：第 6 步的目录 fsync 失败只告警；第 7 步的裁剪
+   失败只告警（`UpstreamFailedError`/`OSError` 都被吞掉）；第 8 步 restart 是唯一例外
+   ——配置已经落盘而服务没起来，会回 `502 upstream_failed`，message 里带新 revision
+   和“已应用”的事实，BFF 不能把它当成“没写成功”。
+   同理**提交点之前**的失败必须诚实：有 current 时若 `.revisions` 已是普通文件，
+   备份写不了 → 直接 502 且目标不动（此时报错是真的没写，不是谎报）。
 
 `revision` = 内容的 `sha256` 小写 hex（不含时间戳），同内容同 revision，因此备份是
 **内容寻址**的，rollback 可以按内容定位。
@@ -428,7 +436,7 @@ guard 只扫它）；`errors.py` 让 `actions` 与 `configstore` 不互相 impor
 | `test_peer.py` | uid/gid/root 允许与拒绝、`struct ucred` 布局、名字解析失败 |
 | `test_paths.py` | 合法路径、`..`、符号链接越界、非 `.json`、目录外、目录本身、缺失文件 |
 | `test_actions.py` | 白名单拒绝未知动作、参数缺失/多余/可选键、未实现/未分派动作显式 501（绝不兜底 restart）、写开关（`HELPER_ALLOW_CONFIG_APPLY`）、content 上限随帧上限推导、`restart` 开关与失败语义、mock subprocess 断言 argv 与 env、退出码映射、超时映射、stderr 截断与密钥掩码 |
-| `test_config_store.py` | validate_content 成功/exit2/异常退出/超时/临时文件清理、content 边界（帧推导上限、UTF-8 字节计数）、apply（校验→备份→原子替换→`0640`/`0600`/`0700`、revision 语义）、expected_revision 冲突（含 `""` 首次/再次写）、非法内容不动目标、replace 失败清理、目录 fsync EIO 保留旧备份、配置目录缺失不自动创建、符号链接/目录/超大目标拒绝、chown 分支、保留 20 个且跳过 active、锁冲突 `apply_busy`（含 revisions）与锁释放、revisions 列表/排序/忽略非 revision 条目、rollback（新 revision + 格式/未知/符号链接）、422 stderr 密钥掩码 |
+| `test_config_store.py` | validate_content 成功/exit2/异常退出/超时/临时文件清理、content 边界（帧推导上限、UTF-8 字节计数）、apply（校验→备份→原子替换→`0640`/`0600`/`0700`、revision 语义）、expected_revision 冲突（含 `""` 首次/再次写）、非法内容不动目标、replace 失败清理、目录 fsync EIO 保留旧备份、replace 后 prune 失败只告警（`current=None` 首写与有 current 两种场景，`UpstreamFailedError`/`OSError` 都覆盖，QA S1）、配置目录缺失不自动创建、符号链接/目录/超大目标拒绝、chown 分支、保留 20 个且跳过 active、锁冲突 `apply_busy`（含 revisions）与锁释放、revisions 列表/排序/忽略非 revision 条目、rollback（新 revision + 格式/未知/符号链接）、422 stderr 密钥掩码 |
 | `test_server.py` | 真实临时 UNIX socket 端到端：ping、config.validate、config.validate_content、config.apply + `revision_conflict`、config.revisions、未知动作、坏帧、超大帧、peer 拒绝（注入 fake `SO_PEERCRED`）、socket 权限 0660、SIGTERM 式 shutdown |
 | `test_check.py` | `--check` 合法 → 0 + JSON 摘要（含 `config`/`apply_enabled`/帧推导的 `max_content_bytes`）；非法 probe/uid/gid/组名/socket/开关 → 2；不创建 socket 与 runtime 目录 |
 
@@ -441,11 +449,15 @@ guard 只扫它）；`errors.py` 让 `actions` 与 `configstore` 不互相 impor
 在验收机执行 `deploy/verify-helper.sh`）。
 本机若是非 Linux，`SO_PEERCRED` 用例自动 skip——helper 只部署 Linux，CI 才是判据。
 
-本期 helper workflow 实跑（PR #90，run 51755186348）：**234 个用例通过，覆盖率
-91.36%**（门槛 85%），ruff/mypy/compileall、`--check` 冒烟（含 `config` 字段、
+本期 helper workflow 实跑（PR #97，run 51776183638）：**238 个用例通过，覆盖率
+91.55%**（门槛 85%），ruff/mypy/compileall、`--check` 冒烟（含 `config` 字段、
 帧推导的 `max_content_bytes` 与非法 `HELPER_CONFIG_GROUP` 反向断言）、真实 socket
 ping 冒烟均通过；需要 root 的部分（真实 chown 到 `probe` 组、真实
 `systemctl restart probe.service`）留给 T-38 在验收机执行。
+
+QA S1 回归（PR #97）：新增 4 个用例——`current=None` 首写遇到不可用的 `.revisions`
+（普通文件）必须 apply 成功且目标即新内容；有 current 的同类场景必须 502 且目标不动；
+`_prune_revisions` 抛 `UpstreamFailedError`/`OSError` 的两种情形都只告警。
 
 T-38 交付（本 PR）：`deploy/verify-helper.sh` + `ACCEPTANCE.md`，CI 追加
 `Verify script syntax`（`bash -n`，runner 自带 `shellcheck` 时

@@ -509,6 +509,87 @@ def test_apply_refuses_when_revisions_dir_is_a_file(paths: StorePaths) -> None:
     assert paths.target.read_bytes() == OLD
 
 
+def test_apply_with_current_fails_honestly_when_revisions_is_a_file(
+    paths: StorePaths,
+) -> None:
+    """有 current：备份在 replace **之前**，失败必须中止且目标不动（不是谎报）。"""
+
+    paths.revisions.write_bytes(b"not a directory")
+    runner = FakeRunner()
+    with pytest.raises(UpstreamFailedError) as excinfo:
+        build_store(paths, runner).apply(NEW.decode())
+
+    assert excinfo.value.status == 502
+    assert "non directory" in excinfo.value.message
+    # 校验跑过一次，但落盘一步都没做：目标仍是旧内容
+    assert len(runner.calls) == 1
+    assert paths.target.read_bytes() == OLD
+    assert list_names(paths.config_dir) == [".revisions", "probe.json"]
+    assert paths.revisions.read_bytes() == b"not a directory"
+    assert list_names(paths.drafts) == []
+
+
+def test_apply_first_write_survives_an_unusable_revisions_dir(
+    paths: StorePaths, caplog: pytest.LogCaptureFixture
+) -> None:
+    """QA S1：``current=None`` 时 prune 在 replace 之后，失败不得报 502。
+
+    ``.revisions`` 是普通文件时没有任何备份可写，但裁剪会去 list 它；
+    如果让那个错误穿出去，BFF 会以为首写没成功，而目标已经是新内容。
+    """
+
+    paths.target.unlink()
+    paths.revisions.write_bytes(b"not a directory")
+
+    with caplog.at_level(logging.WARNING, logger="probe_helper"):
+        result = build_store(paths, FakeRunner()).apply(NEW.decode())
+
+    assert result["path"] == str(paths.target)
+    assert result["revision"] == sha256_hex(NEW)
+    assert result["previous_revision"] == ""
+    assert result["backup"] is None
+    assert result["restarted"] is False
+    assert paths.target.read_bytes() == NEW
+    assert stat.S_IMODE(paths.target.stat().st_mode) == 0o640
+    # 维护性失败只告警，且那个坏掉的 `.revisions` 文件没有被删/改
+    assert any("cannot prune revisions" in record.getMessage() for record in caplog.records)
+    assert list_names(paths.config_dir) == [".revisions", "probe.json"]
+    assert paths.revisions.read_bytes() == b"not a directory"
+    assert list_names(paths.drafts) == []
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        UpstreamFailedError("boom while pruning"),
+        OSError(errno.EACCES, "Permission denied"),
+    ],
+    ids=["upstream_failed", "os_error"],
+)
+def test_apply_swallows_any_prune_failure_after_replace(
+    paths: StorePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+) -> None:
+    """有 current 时 prune 抛错也只告警：备份与目标都已存在，必须回成功。"""
+
+    def broken_prune(_self: ConfigStore, _revision: str) -> None:
+        raise error
+
+    monkeypatch.setattr(ConfigStore, "_prune_revisions", broken_prune)
+    with caplog.at_level(logging.WARNING, logger="probe_helper"):
+        result = build_store(paths, FakeRunner()).apply(NEW.decode())
+
+    assert result["revision"] == sha256_hex(NEW)
+    assert result["previous_revision"] == sha256_hex(OLD)
+    assert paths.target.read_bytes() == NEW
+    backup = Path(str(result["backup"]))
+    assert backup.read_bytes() == OLD
+    assert list_names(paths.revisions) == [sha256_hex(OLD)]
+    assert any("cannot prune revisions" in record.getMessage() for record in caplog.records)
+
+
 def test_apply_chains_previous_revision_on_second_write(paths: StorePaths) -> None:
     store = build_store(paths, FakeRunner())
     first = store.apply(NEW.decode())
