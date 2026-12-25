@@ -449,11 +449,15 @@ guard 只扫它）；`errors.py` 让 `actions` 与 `configstore` 不互相 impor
 在验收机执行 `deploy/verify-helper.sh`）。
 本机若是非 Linux，`SO_PEERCRED` 用例自动 skip——helper 只部署 Linux，CI 才是判据。
 
-本期 helper workflow 实跑（PR #90，run 51755186348）：**234 个用例通过，覆盖率
-91.36%**（门槛 85%），ruff/mypy/compileall、`--check` 冒烟（含 `config` 字段、
+本期 helper workflow 实跑（PR #97，run 51776183638）：**238 个用例通过，覆盖率
+91.55%**（门槛 85%），ruff/mypy/compileall、`--check` 冒烟（含 `config` 字段、
 帧推导的 `max_content_bytes` 与非法 `HELPER_CONFIG_GROUP` 反向断言）、真实 socket
 ping 冒烟均通过；需要 root 的部分（真实 chown 到 `probe` 组、真实
 `systemctl restart probe.service`）留给 T-38 在验收机执行。
+
+QA S1 回归（PR #97）：新增 4 个用例——`current=None` 首写遇到不可用的 `.revisions`
+（普通文件）必须 apply 成功且目标即新内容；有 current 的同类场景必须 502 且目标不动；
+`_prune_revisions` 抛 `UpstreamFailedError`/`OSError` 的两种情形都只告警。
 
 T-38 交付（本 PR）：`deploy/verify-helper.sh` + `ACCEPTANCE.md`，CI 追加
 `Verify script syntax`（`bash -n`，runner 自带 `shellcheck` 时
