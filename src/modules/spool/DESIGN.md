@@ -150,9 +150,10 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
 
 - 单测（`tests/unit/spool/spool_test.cpp`）：按大小/时间轮转、保留窗口与预算淘汰、
   队列溢出（writer 暂停时 capture 侧仍快速返回）、注入可用空间的 `disk_low` 暂停与
-  恢复、写失败/fsync 失败降级与恢复、启动恢复（`.part` 清理、保留策略、不覆盖已有段、
-  未知文件保留）、目录不可用、disabled 语义与指标计数。测试用注入时钟/故障，不依赖
-  真实大磁盘。
+  恢复、短写重试、注入容量的 combined watermark 收紧与零预算（容量 ≤ OS 预留）、
+  写失败/fsync 失败降级与恢复、启动恢复（`.part` 清理、保留策略、不覆盖已有段、
+  未知文件保留）、目录不存在时按 0700 创建、目录不可用、disabled 语义与指标计数。
+  测试用注入时钟/容量/故障，不依赖真实大磁盘。
 - 配置测试：默认值、范围校验、`segment_bytes ≤ max_bytes`、未知键拒绝、
   `config_to_json` 全量默认 JSON 断言。
 - API 测试：`/api/v1/stats` 的 `spool` 字段与 `/api/v1/health` 的 spool 状态。

@@ -71,6 +71,8 @@ std::atomic<bool> g_short_injected{false};
 std::atomic<bool> g_writer_stall{false};
 std::atomic<bool> g_free_override_set{false};
 std::atomic<std::uint64_t> g_free_override{0};
+std::atomic<bool> g_capacity_override_set{false};
+std::atomic<std::uint64_t> g_capacity_override{0};
 
 // 注意：测试时钟是不可控函数指针，statvfs/write/fsync 等系统调用也可能抛
 // std::system_error（C++ 库封装），因此这些辅助函数不标 noexcept；调用它们的
@@ -613,8 +615,12 @@ private:
     }
 
     bool query_capacity_bytes(std::uint64_t& capacity) {
+        if (g_capacity_override_set.load(std::memory_order_acquire)) {
+            capacity = g_capacity_override.load(std::memory_order_relaxed);
+            return true;
+        }
         if (g_free_override_set.load(std::memory_order_acquire)) {
-            return false;  // 测试覆盖时容量未知，不做收紧
+            return false;  // 仅覆盖可用空间时容量未知，不做收紧
         }
         struct statvfs info {};
         if (::statvfs(config_.path.c_str(), &info) != 0) {
@@ -1334,6 +1340,15 @@ void set_free_bytes_override(std::uint64_t bytes) noexcept {
 
 void clear_free_bytes_override() noexcept {
     g_free_override_set.store(false, std::memory_order_relaxed);
+}
+
+void set_capacity_bytes_override(std::uint64_t bytes) noexcept {
+    g_capacity_override.store(bytes, std::memory_order_relaxed);
+    g_capacity_override_set.store(true, std::memory_order_release);
+}
+
+void clear_capacity_bytes_override() noexcept {
+    g_capacity_override_set.store(false, std::memory_order_relaxed);
 }
 
 std::string segment_file_name(std::int64_t start_ms, std::uint64_t seq, bool partial) {

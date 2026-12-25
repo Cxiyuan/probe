@@ -129,6 +129,7 @@ void reset_test_environment() {
     probe::spool_testing::set_write_fault(0);
     probe::spool_testing::set_writer_stall(false);
     probe::spool_testing::clear_free_bytes_override();
+    probe::spool_testing::clear_capacity_bytes_override();
     g_wall_us.store(1700000000000000, std::memory_order_relaxed);
     g_mono_ms.store(1000, std::memory_order_relaxed);
 }
@@ -773,6 +774,138 @@ void test_disk_low_pauses_without_backpressure() {
     remove_temp_dir(directory);
 }
 
+void test_short_write_retries() {
+    reset_test_environment();
+    probe::spool_testing::set_monotonic_clock(&fake_monotonic_clock);
+    probe::spool_testing::set_wall_clock(&fake_wall_clock);
+    const fs::path directory = make_temp_dir("short-write");
+    probe::SpoolConfig config = base_config(directory);
+
+    Fixture fixture;
+    if (!start_spool(fixture, config)) {
+        remove_temp_dir(directory);
+        return;
+    }
+
+    // 第一次 write 短写一半，按 POSIX 语义重试补齐；不应降级，只计 short_writes。
+    probe::spool_testing::set_write_fault(3);
+    std::vector<std::uint8_t> frame = make_frame(100, 10);
+    fixture.spool->submit(view_of(frame));
+    CHECK_TRUE(wait_for([&fixture]() {
+        const probe::SpoolGauges gauges = fixture.stats.spool();
+        return gauges.frames_written == 1 && gauges.short_writes >= 1 && gauges.write_errors == 0 &&
+               gauges.state == probe::SpoolState::kNormal;
+    }));
+    fixture.spool->stop();
+
+    const probe::SpoolGauges gauges = fixture.stats.spool();
+    CHECK_TRUE(gauges.short_writes >= 1);
+    CHECK_EQ(gauges.write_errors, static_cast<std::uint64_t>(0));
+    CHECK_EQ(gauges.degraded_drops, static_cast<std::uint64_t>(0));
+    const std::vector<fs::path> files = list_segments(directory, ".pcap");
+    CHECK_EQ(files.size(), static_cast<std::size_t>(1));
+    ParsedSegment parsed;
+    if (files.size() == 1) {
+        CHECK_TRUE(parse_pcap_file(files.front(), parsed));
+        CHECK_EQ(parsed.records, static_cast<std::size_t>(1));
+        CHECK_EQ(parsed.payload_bytes, static_cast<std::size_t>(100));
+    }
+    remove_temp_dir(directory);
+}
+
+void test_creates_missing_directory() {
+    reset_test_environment();
+    const fs::path parent = make_temp_dir("create");
+    const fs::path directory = parent / "nested" / "spool";
+    probe::SpoolConfig config = base_config(directory);
+    CHECK_FALSE(fs::exists(directory));
+
+    Fixture fixture;
+    if (!start_spool(fixture, config)) {
+        remove_temp_dir(parent);
+        return;
+    }
+    CHECK_TRUE(fs::is_directory(directory));
+    // 新建目录只允许属主访问（0700）。
+    const fs::perms permissions = fs::status(directory).permissions();
+    CHECK_TRUE((permissions & fs::perms::owner_all) == fs::perms::owner_all);
+    CHECK_TRUE((permissions & (fs::perms::group_all | fs::perms::others_all)) ==
+               fs::perms::none);
+
+    std::vector<std::uint8_t> frame = make_frame(80, 11);
+    fixture.spool->submit(view_of(frame));
+    CHECK_TRUE(wait_for([&fixture]() { return fixture.stats.spool().frames_written == 1; }));
+    fixture.spool->stop();
+    CHECK_EQ(list_segments(directory, ".pcap").size(), static_cast<std::size_t>(1));
+    remove_temp_dir(parent);
+}
+
+void test_capacity_watermark_clamp() {
+    reset_test_environment();
+    probe::spool_testing::set_capacity_bytes_override(10000);
+    probe::spool_testing::set_free_bytes_override(5000);
+    const fs::path directory = make_temp_dir("watermark");
+    probe::SpoolConfig config = base_config(directory);
+    config.min_free_bytes = 2000;
+    config.max_bytes = 1024 * 1024;
+    config.segment_bytes = 4096;
+
+    Fixture fixture;
+    if (!start_spool(fixture, config)) {
+        probe::spool_testing::clear_capacity_bytes_override();
+        probe::spool_testing::clear_free_bytes_override();
+        remove_temp_dir(directory);
+        return;
+    }
+    // combined watermark = 10000 - 2000；spool 生效上限被收紧到 8000。
+    const probe::SpoolGauges gauges = fixture.stats.spool();
+    CHECK_EQ(gauges.max_bytes, static_cast<std::uint64_t>(8000));
+    CHECK_EQ(gauges.watermark_bytes, static_cast<std::uint64_t>(8000));
+    CHECK_EQ(gauges.budget_warnings, static_cast<std::uint64_t>(1));
+    CHECK_EQ(gauges.state, probe::SpoolState::kNormal);
+    fixture.spool->stop();
+    probe::spool_testing::clear_capacity_bytes_override();
+    probe::spool_testing::clear_free_bytes_override();
+    remove_temp_dir(directory);
+}
+
+void test_capacity_not_above_reserve() {
+    reset_test_environment();
+    probe::spool_testing::set_capacity_bytes_override(1000);
+    probe::spool_testing::set_free_bytes_override(5000);
+    const fs::path directory = make_temp_dir("zero-budget");
+    probe::SpoolConfig config = base_config(directory);
+    config.min_free_bytes = 2000;
+    config.max_bytes = 1024 * 1024;
+    config.segment_bytes = 4096;
+
+    Fixture fixture;
+    if (!start_spool(fixture, config)) {
+        probe::spool_testing::clear_capacity_bytes_override();
+        probe::spool_testing::clear_free_bytes_override();
+        remove_temp_dir(directory);
+        return;
+    }
+    // 容量不大于 OS 预留：启动即 disk_low，不写盘。
+    std::vector<std::uint8_t> frame = make_frame(64, 12);
+    fixture.spool->submit(view_of(frame));
+    CHECK_TRUE(wait_for([&fixture]() {
+        const probe::SpoolGauges gauges = fixture.stats.spool();
+        return gauges.state == probe::SpoolState::kDiskLow && gauges.degraded_drops == 1;
+    }));
+    fixture.spool->stop();
+    probe::spool_testing::clear_capacity_bytes_override();
+    probe::spool_testing::clear_free_bytes_override();
+
+    const probe::SpoolGauges gauges = fixture.stats.spool();
+    CHECK_EQ(gauges.max_bytes, static_cast<std::uint64_t>(0));
+    CHECK_EQ(gauges.watermark_bytes, static_cast<std::uint64_t>(0));
+    CHECK_TRUE(gauges.disk_low_events >= 1);
+    CHECK_EQ(gauges.degraded_drops, static_cast<std::uint64_t>(1));
+    CHECK_EQ(list_segments(directory, ".pcap").size(), static_cast<std::size_t>(0));
+    remove_temp_dir(directory);
+}
+
 void test_disabled_spool() {
     reset_test_environment();
     const fs::path directory = make_temp_dir("disabled");
@@ -818,6 +951,10 @@ int main() {
     test_fsync_failure_discards_segment();
     test_startup_recovery();
     test_disk_low_pauses_without_backpressure();
+    test_short_write_retries();
+    test_creates_missing_directory();
+    test_capacity_watermark_clamp();
+    test_capacity_not_above_reserve();
     test_unavailable_directory();
     test_disabled_spool();
     test_invalid_config_rejected();

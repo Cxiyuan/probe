@@ -33,6 +33,11 @@ void set_writer_stall(bool stalled) noexcept;
 void set_free_bytes_override(std::uint64_t bytes) noexcept;
 void clear_free_bytes_override() noexcept;
 
+// 覆盖 statvfs 文件系统容量（字节），用于验证 combined watermark 收紧/零预算；
+// clear 恢复真实 statvfs。
+void set_capacity_bytes_override(std::uint64_t bytes) noexcept;
+void clear_capacity_bytes_override() noexcept;
+
 // 段文件名：spool-<start_ms>-<seq>.pcap[.part]。供测试构造残留段；
 // 生产路径使用同一函数生成，保证命名约定只有一处实现。
 std::string segment_file_name(std::int64_t start_ms, std::uint64_t seq, bool partial);
