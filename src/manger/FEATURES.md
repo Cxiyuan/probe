@@ -82,7 +82,9 @@
 | F-1J | probe Bearer token 统一注入 | BFF | 所有 probe 调用（`MANGER_PROBE_TOKEN`） | 已实现 |
 
 > 2026-12-25：probe PR #58 交付 F-20/F-23/F-26；BFF 已接入上述三项。
-> `probe --check-config` 与配置应用/回滚/重启仍待 root helper（T-34/T-36/T-37/T-38）。
+> `probe --check-config` 与配置应用/回滚/重启仍待 root helper：T-34 骨架已交付
+> （`src/helper/`，PR #83）——`config.validate`/`ping` 可用，`system.restart_probe` 默认关闭，
+> `config.apply` 返回 `unsupported`；BFF 侧接入见 T-36/T-37/T-38。
 
 ## P2（诊断与运维，前置依赖未完成前不做）
 

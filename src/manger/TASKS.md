@@ -83,7 +83,10 @@
 - [x] T-32 probe 新增 `POST /api/v1/engines/zeek/check`——探针开发会话，PR #58。
 - [x] T-33 probe 本地 API 加 Bearer token 鉴权——探针开发会话，PR #58；BFF 侧 `MANGER_PROBE_TOKEN`
       已对所有 probe 调用注入 `Authorization: Bearer`（`ProbeClient(token=...)`）。
-- [ ] T-34 root helper 骨架：`/run/probe-helper.sock`、`root:probe-ui 0660`、`SO_PEERCRED` 校验、固定动作白名单。
+- [x] T-34 root helper 骨架：`/run/probe-helper.sock`、`root:probe-ui 0660`、`SO_PEERCRED` 校验、固定动作白名单。
+      `src/helper/`（PR #83）。本期只有 `ping`、`config.validate`、`system.restart_probe`
+      （需 `HELPER_ALLOW_RESTART=1`，默认关闭）可用；`config.apply` 返回 `unsupported`（501），
+      原子替换/备份/revision 协议见 `src/helper/DESIGN.md` §7，BFF 侧接入在 T-36..T-38。
 - [x] T-35 BFF `GET /config`：只读透传 probe `config/effective`（写入/应用仍等 T-34）。
 - [ ] T-36 BFF `PUT /config/draft` + `POST /config/validate`（调 probe `--check-config`）。
 - [ ] T-37 BFF `POST /config/apply` + `GET /config/revisions` + `POST /config/revisions/{rev}/rollback`。

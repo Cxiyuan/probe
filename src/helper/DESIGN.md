@@ -322,6 +322,9 @@ src/helper/
 （真实 chown 到 `probe-ui`、真实 `systemctl restart` 由 T-38 在验收机执行）。
 本机若是非 Linux，`SO_PEERCRED` 用例自动 skip——helper 只部署 Linux，CI 才是判据。
 
+本期 helper workflow 实跑：127 个用例通过，覆盖率 92%（门槛 85%），
+`--check` 冒烟与真实 socket ping 冒烟均通过；需要 root 的部分留给 T-38 验收机。
+
 ## 13. 交接（T-35..T-38）
 
 - **T-35**：无 helper 依赖，已完成。
