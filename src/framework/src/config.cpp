@@ -434,8 +434,9 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
             return false;
         }
         if (!only_keys(section,
-                       {"enabled", "path", "max_bytes", "segment_bytes", "segment_interval_ms",
-                        "retention_ms", "min_free_bytes", "queue_capacity", "queue_bytes",
+                       {"enabled", "path", "handoff_enabled", "handoff_dir", "handoff_gid",
+                        "max_bytes", "segment_bytes", "segment_interval_ms", "retention_ms",
+                        "min_free_bytes", "queue_capacity", "queue_bytes",
                         "recovery_interval_ms"},
                        "config.spool", error)) {
             return false;
@@ -446,6 +447,20 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
         if (!get_string(section, "path", config.spool.path, "config.spool", error)) {
             return false;
         }
+        if (!get_bool(section, "handoff_enabled", config.spool.handoff_enabled, "config.spool",
+                      error)) {
+            return false;
+        }
+        if (!get_string(section, "handoff_dir", config.spool.handoff_dir, "config.spool",
+                        error)) {
+            return false;
+        }
+        std::uint64_t handoff_gid = config.spool.handoff_gid;
+        if (!get_uint(section, "handoff_gid", 0, 2147483647, handoff_gid, "config.spool",
+                      error)) {
+            return false;
+        }
+        config.spool.handoff_gid = static_cast<std::uint32_t>(handoff_gid);
         std::uint64_t max_bytes = config.spool.max_bytes;
         if (!get_uint(section, "max_bytes", 1048576, 1099511627776ULL, max_bytes, "config.spool",
                       error)) {
@@ -655,6 +670,29 @@ bool validate_config(const AppConfig& config, std::string& error) {
             error = "spool.path must not contain control characters";
             return false;
         }
+    }
+    if (config.spool.handoff_enabled) {
+        if (!config.spool.enabled) {
+            error = "spool.handoff_enabled requires spool.enabled (handoff mirrors spool segments)";
+            return false;
+        }
+        if (config.spool.handoff_dir.empty()) {
+            error = "spool.handoff_dir must not be empty when spool.handoff_enabled is true";
+            return false;
+        }
+        if (has_control_character(config.spool.handoff_dir)) {
+            error = "spool.handoff_dir must not contain control characters";
+            return false;
+        }
+        if (std::filesystem::path(config.spool.handoff_dir).lexically_normal() ==
+            std::filesystem::path(config.spool.path).lexically_normal()) {
+            error = "spool.handoff_dir must differ from spool.path";
+            return false;
+        }
+    }
+    if (config.spool.handoff_gid > 2147483647U) {
+        error = "spool.handoff_gid is out of range [0, 2147483647]";
+        return false;
     }
     if (config.spool.max_bytes < 1048576 || config.spool.max_bytes > 1099511627776ULL) {
         error = "spool.max_bytes is out of range [1048576, 1099511627776]";
@@ -1115,6 +1153,9 @@ bool config_to_json(const AppConfig& config, std::string& out, std::string& erro
         root["store"]["path"] = config.store.path;
         root["spool"]["enabled"] = config.spool.enabled;
         root["spool"]["path"] = config.spool.path;
+        root["spool"]["handoff_enabled"] = config.spool.handoff_enabled;
+        root["spool"]["handoff_dir"] = config.spool.handoff_dir;
+        root["spool"]["handoff_gid"] = config.spool.handoff_gid;
         root["spool"]["max_bytes"] = config.spool.max_bytes;
         root["spool"]["segment_bytes"] = config.spool.segment_bytes;
         root["spool"]["segment_interval_ms"] = config.spool.segment_interval_ms;

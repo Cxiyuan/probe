@@ -360,6 +360,190 @@ jobs:
           docker stop --time 10 probe-connector-ci >/dev/null
           echo "connector image started non-root and reported healthy"
 
+  suricata-image:
+    name: suricata-image (build + preflight + non-root/read-only/no-network)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Verify pinned inputs (no floating tags)
+        run: |
+          set -euo pipefail
+          set -a
+          # shellcheck disable=SC1091
+          source docker/suricata/versions.env
+          set +a
+          grep -Fq "${SURICATA_VERSION}" docker/suricata/Dockerfile
+          grep -Fq "${BASE_IMAGE_INDEX_DIGEST}" docker/suricata/Dockerfile
+          grep -Fq "${SURICATA_SOURCE_COMMIT}" docker/suricata/Dockerfile
+          grep -Fq "sid:${ET_OPEN_RULE_SIDS};" docker/suricata/rules/probe.rules
+          test "$(grep -c '^alert ' docker/suricata/rules/probe.rules)" = "1"
+          test "$(sha256sum docker/suricata/rules/probe.rules | awk '{print $1}')" = \
+            "${ET_OPEN_SUBSET_SHA256}"
+          if grep -rqE 'latest|:8\.0[^.8]' docker/suricata/Dockerfile; then
+            echo "floating image reference is forbidden" >&2
+            exit 1
+          fi
+      - name: Build image
+        run: |
+          set -euo pipefail
+          docker build -f docker/suricata/Dockerfile -t probe-suricata:ci .
+      - name: Verify version and non-root identity
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint suricata probe-suricata:ci -V | tee /dev/stderr | grep -Fq '8.0.8'
+          docker run --rm --entrypoint id probe-suricata:ci | grep -Fq 'uid=10001'
+          docker run --rm --entrypoint id probe-suricata:ci | grep -Fq 'gid=10001'
+      - name: Preflight (--check) under read-only/no-network/non-root
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP}/suricata-image"
+          rm -rf "${work}"
+          mkdir -p "${work}/pcap/quarantine" "${work}/run" "${work}/log"
+          sudo chown -R 10001:10001 "${work}/pcap" "${work}/run" "${work}/log"
+          set +e
+          output="$(docker run --rm \
+            --read-only --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user 10001:10001 --tmpfs /tmp \
+            -v "${work}/pcap:/xbits/data/spool-ready:rw" \
+            -v "${work}/run:/run/probe:rw" \
+            -v "${work}/log:/var/log/probe-suricata:rw" \
+            probe-suricata:ci --check 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "${output}"
+          test "${status}" -eq 0
+          grep -Fq 'preflight OK: 1 rule(s) loaded' <<<"${output}"
+      - name: Verify empty rules fail startup
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP}/suricata-image"
+          : >"${work}/empty.rules"
+          set +e
+          output="$(docker run --rm \
+            --read-only --network none --cap-drop ALL --user 10001:10001 \
+            -v "${work}/pcap:/xbits/data/spool-ready:rw" \
+            -v "${work}/run:/run/probe:rw" \
+            -v "${work}/log:/var/log/probe-suricata:rw" \
+            -v "${work}/empty.rules:/opt/probe-suricata/rules/probe.rules:ro" \
+            probe-suricata:ci --check 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "${output}"
+          test "${status}" -eq 2
+          grep -Fq 'refusing to start an empty detection engine' <<<"${output}"
+      - name: Verify invalid rules fail startup
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP}/suricata-image"
+          printf '%s\n' 'alert this_is_not_a_valid_suricata_rule' >"${work}/bad.rules"
+          set +e
+          output="$(docker run --rm \
+            --read-only --network none --cap-drop ALL --user 10001:10001 \
+            -v "${work}/pcap:/xbits/data/spool-ready:rw" \
+            -v "${work}/run:/run/probe:rw" \
+            -v "${work}/log:/var/log/probe-suricata:rw" \
+            -v "${work}/bad.rules:/opt/probe-suricata/rules/probe.rules:ro" \
+            probe-suricata:ci --check 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "${output}"
+          test "${status}" -eq 2
+          grep -Fq 'config/rule validation failed' <<<"${output}"
+      - name: Verify missing config fails startup
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP}/suricata-image"
+          set +e
+          output="$(docker run --rm \
+            --read-only --network none --cap-drop ALL --user 10001:10001 \
+            -e SURICATA_CONFIG=/opt/probe-suricata/missing.yaml \
+            -v "${work}/pcap:/xbits/data/spool-ready:rw" \
+            -v "${work}/run:/run/probe:rw" \
+            -v "${work}/log:/var/log/probe-suricata:rw" \
+            probe-suricata:ci --check 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "${output}"
+          test "${status}" -eq 2
+          grep -Fq 'config not readable' <<<"${output}"
+      - name: Start read-only/no-network container, SIGUSR2, SIGTERM
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP}/suricata-image"
+          name=probe-suricata-image-ci
+          cleanup() {
+            docker rm -f "${name}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker run -d --name "${name}" \
+            --read-only --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user 10001:10001 --memory 512m --cpus 1 --pids-limit 128 \
+            --tmpfs /tmp \
+            -v "${work}/pcap:/xbits/data/spool-ready:rw" \
+            -v "${work}/run:/run/probe:rw" \
+            -v "${work}/log:/var/log/probe-suricata:rw" \
+            probe-suricata:ci
+          for _ in $(seq 1 60); do
+            grep -Fq 'Processing pcaps directory' "${work}/log/suricata.log" 2>/dev/null && break
+            sleep 1
+          done
+          grep -Fq 'Processing pcaps directory' "${work}/log/suricata.log"
+          test "$(docker inspect -f '{{.State.Running}}' "${name}")" = "true"
+          # SIGUSR2 到 PID1，由 entrypoint 转发给 Suricata；规则重载必须完成。
+          docker kill -s USR2 "${name}"
+          for _ in $(seq 1 40); do
+            grep -Fq 'rule reload complete' "${work}/log/suricata.log" 2>/dev/null && break
+            sleep 0.5
+          done
+          grep -Fq 'rule reload complete' "${work}/log/suricata.log"
+          test "$(docker inspect -f '{{.State.Running}}' "${name}")" = "true"
+          # SIGTERM：entrypoint 转发后按 Suricata 正常退出码退出。
+          docker stop --time 15 "${name}" >/dev/null
+          code="$(docker inspect -f '{{.State.ExitCode}}' "${name}")"
+          echo "SIGTERM exit code: ${code}"
+          test "${code}" = "0"
+
+  suricata-e2e:
+    name: suricata-e2e (pcap -> real 8.0.8 container -> EVE UDS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Build image
+        run: |
+          set -euo pipefail
+          docker build -f docker/suricata/Dockerfile -t probe-suricata:ci .
+      - name: Run E1-E4 + quarantine + restart replay + SIGUSR2
+        run: |
+          set -euo pipefail
+          work="${GITHUB_WORKSPACE}/.ci-suricata-e2e"
+          sudo -E python3 docker/suricata/tests/e2e.py "${work}" probe-suricata:ci
+      - name: Show measurements
+        if: always()
+        run: |
+          work="${GITHUB_WORKSPACE}/.ci-suricata-e2e"
+          if [ -f "${work}/measurements.json" ]; then
+            cat "${work}/measurements.json"
+          fi
+      - name: Upload E2E artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: suricata-e2e-artifacts
+          path: |
+            .ci-suricata-e2e/measurements.json
+            .ci-suricata-e2e/out/
+          if-no-files-found: warn
+      - name: Cleanup
+        if: always()
+        run: |
+          set +e
+          docker rm -f probe-suricata-e2e probe-suricata-e2e-server >/dev/null 2>&1
+          sudo rm -rf "${GITHUB_WORKSPACE}/.ci-suricata-e2e"
+
   clang-tidy:
     name: clang-tidy
     runs-on: ubuntu-24.04
@@ -885,6 +1069,9 @@ jobs:
             "spool": {
               "enabled": true,
               "path": "/xbits/data/spool",
+              "handoff_enabled": false,
+              "handoff_dir": "/xbits/data/spool-ready",
+              "handoff_gid": 10001,
               "max_bytes": 120000000000,
               "segment_bytes": 1073741824,
               "segment_interval_ms": 60000,

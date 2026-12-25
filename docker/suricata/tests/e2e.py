@@ -1,0 +1,793 @@
+#!/usr/bin/env python3
+"""probe Suricata sidecar end-to-end test (FEAT-03 / issue #69).
+
+Runs on the GitHub Actions ubuntu-24.04 runner as root (sudo), uses only the
+Python standard library and the docker CLI. It builds nothing locally.
+
+Measured phases (results written to <work>/measurements.json):
+  E1  Suricata starts with no EVE reader; alert is dropped and logged.
+  E2  Reader killed mid-run; events during the outage are dropped, and the next
+      event reconnects.
+  E3  Paused reader with a small SO_RCVBUF: offline unix_stream writes block,
+      processing stops, and resumes without loss after draining.
+  E4  Reader restarted: reconnection and delivery of subsequent alerts.
+  Quarantine: corrupt completed pcap is moved out of ready/ and processing
+      continues; it is not replayed after a restart.
+  Restart replay: directory mode resets last_processed on restart, so every
+      valid file is replayed (at-least-once duplicates).
+  SIGUSR2: rule reload is forwarded to Suricata and completes.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pcaps  # noqa: E402
+
+RULE_SID = 2049400
+QUARANTINE_MAX = 256
+# Default runmode is autofp: alert writes block the detect threads once the socket
+# buffers fill, then the unbounded packet queues absorb what the 4096-packet pool
+# allows and the receive thread stalls. 1000 files (6 frames each) exceed the pool,
+# so "Processed file" plateaus below the total while the reader is paused.
+BULK_FILES = 1000
+CONTAINER_NAME = "probe-suricata-e2e"
+SERVER_NAME = "probe-suricata-e2e-server"
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def log(message: str) -> None:
+    print(f"[e2e] {message}", flush=True)
+
+
+def sh(args, check: bool = True, timeout: float = 120.0) -> subprocess.CompletedProcess:
+    result = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
+    if check and result.returncode != 0:
+        raise RuntimeError(
+            f"command failed ({result.returncode}): {' '.join(args)}\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+    return result
+
+
+def docker_logs(name: str) -> str:
+    result = sh(["docker", "logs", name], check=False)
+    return (result.stdout or "") + (result.stderr or "")
+
+
+def container_running(name: str) -> bool:
+    result = sh(["docker", "inspect", "-f", "{{.State.Running}}", name], check=False)
+    return result.returncode == 0 and result.stdout.strip() == "true"
+
+
+def container_exit_code(name: str) -> int | None:
+    result = sh(["docker", "inspect", "-f", "{{.State.ExitCode}}", name], check=False)
+    if result.returncode != 0:
+        return None
+    try:
+        return int(result.stdout.strip())
+    except ValueError:
+        return None
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def wait_until(predicate, timeout: float, description: str, interval: float = 0.2) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(interval)
+    raise TimeoutError(f"timeout after {timeout}s waiting for {description}")
+
+
+def wait_log(log_file: Path, needle: str, timeout: float, description: str) -> str:
+    def found() -> bool:
+        return needle in read_text(log_file)
+
+    wait_until(found, timeout, description)
+    return read_text(log_file)
+
+
+def processed_count(log_file: Path) -> int:
+    return read_text(log_file).count("Processed file ")
+
+
+def unique_temp_name(label: str) -> str:
+    return f"probe-suricata-{label}-{os.getpid()}"
+
+
+# ---------------------------------------------------------------------------
+# readiness / mtime contract (mirrors probe spool handoff)
+# ---------------------------------------------------------------------------
+
+_mtime_lock = threading.Lock()
+_last_mtime_ns = 0
+
+
+def next_mtime_ns() -> int:
+    """Close-time mtime, strictly increasing, backdated past pcap-file.delay."""
+    global _last_mtime_ns
+    with _mtime_lock:
+        candidate = time.time_ns() - 5_000_000_000
+        if candidate <= _last_mtime_ns:
+            candidate = _last_mtime_ns + 1000
+        _last_mtime_ns = candidate
+        return candidate
+
+
+_seq_lock = threading.Lock()
+_seq = 0
+
+
+def next_segment_name() -> str:
+    global _seq
+    with _seq_lock:
+        _seq += 1
+        return f"spool-{int(time.time() * 1000)}-{_seq}.pcap"
+
+
+def place_ready(
+    ready: Path, name: str, write, gid: int = 10001, mode: int = 0o640
+) -> Path:
+    path = ready / name
+    write(path)
+    os.chown(path, 0, gid)
+    os.chmod(path, mode)
+    mtime = next_mtime_ns()
+    os.utime(path, ns=(mtime, mtime))
+    return path
+
+
+def place_alert(ready: Path, client_port: int) -> Path:
+    name = next_segment_name()
+    return place_ready(
+        ready, name,
+        lambda path: pcaps.write_http_pcap(path, client_port, "/etc/passwd"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# EVE UDS server (connector stand-in)
+# ---------------------------------------------------------------------------
+
+class EveServer:
+    """AF_UNIX stream server that records NDJSON lines.
+
+    `pause()` stops reading while keeping the connection open, which creates
+    backpressure on Suricata's offline unix_stream writes.
+    """
+
+    def __init__(self, socket_path: Path, out_path: Path, rcvbuf: int = 0):
+        self.socket_path = socket_path
+        self.out_path = out_path
+        self.rcvbuf = rcvbuf
+        self._events: list[dict] = []
+        self._invalid: list[str] = []
+        self._lock = threading.Lock()
+        self._paused = threading.Event()
+        self._paused.set()
+        self._stop = threading.Event()
+        self._ready = threading.Event()
+        self._listener: socket.socket | None = None
+        self._conn: socket.socket | None = None
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def start(self, timeout: float = 5.0) -> None:
+        self._thread.start()
+        wait_until(self._ready.is_set, timeout, f"EVE server listening on {self.socket_path}")
+
+    def pause(self) -> None:
+        self._paused.clear()
+
+    def resume(self) -> None:
+        self._paused.set()
+
+    def events(self) -> list[dict]:
+        with self._lock:
+            return list(self._events)
+
+    def invalid_lines(self) -> list[str]:
+        with self._lock:
+            return list(self._invalid)
+
+    def wait_events(self, predicate, timeout: float, description: str) -> None:
+        wait_until(lambda: predicate(self.events()), timeout, description)
+
+    def stop(self) -> None:
+        self._stop.set()
+        for sock in (self._conn, self._listener):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        try:
+            self.socket_path.unlink()
+        except OSError:
+            pass
+        self._thread.join(timeout=5.0)
+
+    def _serve(self) -> None:
+        listener = None
+        conn = None
+        try:
+            try:
+                self.socket_path.unlink()
+            except FileNotFoundError:
+                pass
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            if self.rcvbuf:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self.rcvbuf)
+            listener.bind(str(self.socket_path))
+            os.chmod(self.socket_path, 0o666)
+            listener.listen(4)
+            listener.settimeout(0.2)
+            self._listener = listener
+            self._ready.set()
+            buffer = b""
+            while not self._stop.is_set():
+                if conn is None:
+                    try:
+                        conn, _ = listener.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    conn.setblocking(False)
+                    self._conn = conn
+                    buffer = b""
+                if not self._paused.is_set():
+                    time.sleep(0.05)
+                    continue
+                try:
+                    readable, _, _ = select.select([conn], [], [], 0.2)
+                except (OSError, ValueError):
+                    conn = self._drop(conn)
+                    continue
+                if not readable:
+                    continue
+                try:
+                    data = conn.recv(65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    conn = self._drop(conn)
+                    continue
+                if not data:
+                    conn = self._drop(conn)
+                    continue
+                buffer += data
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    if line.strip():
+                        self._record(line)
+        except Exception:  # pragma: no cover - surfaced through thread state
+            self._invalid.append(traceback.format_exc())
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            if listener is not None:
+                try:
+                    listener.close()
+                except OSError:
+                    pass
+            self._ready.set()
+
+    def _drop(self, conn):
+        try:
+            conn.close()
+        except OSError:
+            pass
+        self._conn = None
+        return None
+
+    def _record(self, line: bytes) -> None:
+        text = line.decode("utf-8", errors="replace")
+        try:
+            event = json.loads(text)
+        except json.JSONDecodeError:
+            with self._lock:
+                self._invalid.append(text)
+            return
+        with self._lock:
+            self._events.append(event)
+        with open(self.out_path, "ab") as output:
+            output.write(line + b"\n")
+
+
+# ---------------------------------------------------------------------------
+# test harness
+# ---------------------------------------------------------------------------
+
+class E2E:
+    def __init__(self, work: Path, image: str):
+        self.work = work
+        self.image = image
+        self.ready = work / "ready"
+        self.spool = work / "spool"
+        self.run_dir = work / "run"
+        self.log_dir = work / "log"
+        self.out_dir = work / "out"
+        self.socket_path = self.run_dir / "suricata-eve.sock"
+        self.suricata_log = self.log_dir / "suricata.log"
+        self.quarantine_log = self.log_dir / "quarantine.log"
+        self.results: dict = {
+            "image": image,
+            "phases": {},
+            "measured": {},
+            "artifacts": {},
+        }
+        self.server: EveServer | None = None
+        self.container_started = False
+        self.c1_name = ""
+        self.a1_name = ""
+        self._server_phase = 0
+
+    # -- setup ------------------------------------------------------------
+    def prepare(self) -> None:
+        for name in (CONTAINER_NAME, SERVER_NAME):
+            sh(["docker", "rm", "-f", name], check=False)
+        if self.work.exists():
+            shutil.rmtree(self.work)
+        for path in (self.ready, self.ready / "quarantine", self.spool,
+                     self.run_dir, self.log_dir, self.out_dir):
+            path.mkdir(parents=True, exist_ok=True)
+        os.chown(self.ready, 0, 10001)
+        os.chmod(self.ready, 0o2770)
+        os.chown(self.ready / "quarantine", 0, 10001)
+        os.chmod(self.ready / "quarantine", 0o2770)
+        os.chmod(self.spool, 0o700)
+        os.chown(self.run_dir, 10001, 10001)
+        os.chmod(self.run_dir, 0o770)
+        os.chown(self.log_dir, 10001, 10001)
+        os.chmod(self.log_dir, 0o750)
+        os.chmod(self.out_dir, 0o755)
+
+    def new_server(self, rcvbuf: int = 8192) -> EveServer:
+        if self.server is not None:
+            self.server.stop()
+        self._server_phase += 1
+        self.server = EveServer(
+            self.socket_path,
+            self.out_dir / f"eve-phase{self._server_phase}.ndjson",
+            rcvbuf=rcvbuf,
+        )
+        self.server.start()
+        return self.server
+
+    def stop_server(self) -> None:
+        if self.server is not None:
+            self.server.stop()
+            self.server = None
+
+    # -- container --------------------------------------------------------
+    def start_container(self) -> None:
+        sh([
+            "docker", "run", "-d", "--name", CONTAINER_NAME,
+            "--read-only",
+            "--network", "none",
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--user", "10001:10001",
+            "--memory", "768m",
+            "--cpus", "1.0",
+            "--pids-limit", "256",
+            # 每个 detect 线程一条 EVE 连接；默认 208 KiB 的 unix socket 发送缓冲
+            # 会让 1000 个 alert 在 4 核上刚好塞得下。压到 16 KiB 让 E3 的阻塞
+            # 在小样本下稳定可复现（net.core.* 属于 netns，--network none 仍可设置）。
+            "--sysctl", "net.core.wmem_default=16384",
+            "--tmpfs", "/tmp:rw,nosuid,noexec,size=16m",
+            "-v", f"{self.ready}:/xbits/data/spool-ready:rw",
+            "-v", f"{self.run_dir}:/run/probe:rw",
+            "-v", f"{self.log_dir}:/var/log/probe-suricata:rw",
+            "-e", "PCAP_DIR=/xbits/data/spool-ready",
+            "-e", "LOG_DIR=/var/log/probe-suricata",
+            "-e", "RUN_DIR=/run/probe",
+            self.image,
+        ])
+        self.container_started = True
+        wait_until(lambda: container_running(CONTAINER_NAME), 20,
+                   "container to stay running")
+        wait_log(self.suricata_log, "Processing pcaps directory", 30,
+                 "Suricata directory scan to start")
+
+    def stop_container(self) -> dict:
+        started = time.monotonic()
+        sh(["docker", "stop", "--time", "15", CONTAINER_NAME], check=False)
+        duration = time.monotonic() - started
+        code = container_exit_code(CONTAINER_NAME)
+        running = container_running(CONTAINER_NAME)
+        self.container_started = running
+        measurement = {"stop_seconds": round(duration, 3), "exit_code": code,
+                       "still_running": running}
+        log(f"container stop: {measurement}")
+        # 同名容器必须删除后才能再次 docker run（重启重放阶段）。
+        sh(["docker", "rm", "-f", CONTAINER_NAME], check=False)
+        return measurement
+
+    def assert_alive(self, context: str) -> None:
+        if not container_running(CONTAINER_NAME):
+            raise RuntimeError(
+                f"container died during {context}; exit_code="
+                f"{container_exit_code(CONTAINER_NAME)}\n"
+                f"docker logs:\n{docker_logs(CONTAINER_NAME)}"
+            )
+
+    # -- assertions -------------------------------------------------------
+    def assert_alert(self, event: dict, filename: str) -> None:
+        if event.get("event_type") != "alert":
+            raise AssertionError(f"unexpected event_type: {event}")
+        alert = event.get("alert", {})
+        if alert.get("signature_id") != RULE_SID:
+            raise AssertionError(f"unexpected signature_id: {alert}")
+        if "/etc/passwd" not in alert.get("signature", ""):
+            raise AssertionError(f"unexpected signature: {alert}")
+        community = event.get("community_id")
+        if not isinstance(community, str) or not community.startswith("1:"):
+            raise AssertionError(f"missing community_id: {event}")
+        pcap_name = event.get("pcap_filename", "")
+        if not pcap_name.endswith(filename):
+            raise AssertionError(
+                f"pcap_filename {pcap_name!r} does not end with {filename!r}")
+        if "flow_id" not in event:
+            raise AssertionError(f"missing flow_id: {event}")
+
+    def alerts_for(self, filename: str) -> list[dict]:
+        events = self.server.events() if self.server else []
+        return [event for event in events
+                if str(event.get("pcap_filename", "")).endswith(filename)]
+
+    def wait_alert(self, filename: str, timeout: float, description: str) -> dict:
+        if self.server is None:
+            raise RuntimeError("EVE server is not running")
+        self.server.wait_events(
+            lambda events: any(
+                str(event.get("pcap_filename", "")).endswith(filename)
+                for event in events
+            ),
+            timeout, description,
+        )
+        matches = self.alerts_for(filename)
+        self.assert_alert(matches[0], filename)
+        return matches[0]
+
+    def wait_processed(self, name: str, timeout: float = 30.0) -> None:
+        def processed() -> bool:
+            for line in read_text(self.suricata_log).splitlines():
+                if "Processed file " in line and name in line:
+                    return True
+            return False
+
+        wait_until(processed, timeout, f"Processed file log for {name}")
+
+    def assert_all_alert_only(self) -> None:
+        if self.server is None:
+            return
+        for event in self.server.events():
+            if event.get("event_type") != "alert":
+                raise AssertionError(f"non-alert EVE event emitted: {event}")
+            if ".part" in str(event.get("pcap_filename", "")):
+                raise AssertionError(f"partial pcap was processed: {event}")
+        if self.server.invalid_lines():
+            raise AssertionError(
+                f"invalid NDJSON lines: {self.server.invalid_lines()[:3]}")
+
+    # -- phases -----------------------------------------------------------
+    def phase_e1_no_reader(self) -> None:
+        log("phase E1: Suricata starts without an EVE reader")
+        # 完整可告警文件（其 .part 留在 spool 目录，永不可被读取）。
+        a1 = place_alert(self.ready, 40001)
+        self.a1_name = a1.name
+        part_name = "spool-0-900.pcap.part"
+        part = self.spool / part_name
+        pcaps.write_http_pcap(part, 40099, "/etc/passwd")
+        self.results["phases"]["E1"] = {"pcap": a1.name}
+        self.start_container()
+        self.assert_alive("E1 startup")
+        self.wait_processed(a1.name)
+        text = read_text(self.suricata_log)
+        if "Error connecting to socket" not in text:
+            raise AssertionError("expected unix_stream connect warning in suricata.log")
+        self.results["phases"]["E1"]["processed_without_reader"] = True
+        self.results["phases"]["E1"]["connect_warning"] = True
+        self.assert_alive("E1 processing")
+
+    def phase_e4_reconnect(self) -> None:
+        log("phase E4: reader starts after Suricata; next alert reconnects")
+        server = self.new_server()
+        # 失败 connect 有 500ms 最小重试间隔；等过窗口再放文件，避免把“重连被限流”
+        # 误判成“不重连”。
+        time.sleep(1.5)
+        a2 = place_alert(self.ready, 40002)
+        started = time.monotonic()
+        self.wait_alert(a2.name, 30, "a2 alert after reader start")
+        elapsed = time.monotonic() - started
+        self.assert_alive("E4 reconnect")
+        # a1 在无读者期间被丢弃：不得在重连后补发（无缓存）。
+        if self.alerts_for("spool-0-900.pcap.part"):
+            raise AssertionError(".part file was processed by Suricata")
+        self.results["phases"]["E4"] = {
+            "reconnect_seconds": round(elapsed, 3),
+            "dropped_while_no_reader_replayed": bool(
+                self.a1_name and self.alerts_for(self.a1_name)),
+        }
+        # 同一文件不得在当前运行内重复处理。
+        time.sleep(4.0)
+        if len(self.alerts_for(a2.name)) != 1:
+            raise AssertionError(
+                f"duplicate alerts for {a2.name}: {len(self.alerts_for(a2.name))}")
+        self.assert_all_alert_only()
+
+    def phase_e3_slow_reader(self) -> None:
+        log(f"phase E3: paused reader + SO_RCVBUF=8K, {BULK_FILES} alert files")
+        if self.server is None:
+            raise RuntimeError("EVE server missing")
+        baseline = processed_count(self.suricata_log)
+        self.server.pause()
+        names: list[str] = []
+        for index in range(BULK_FILES):
+            path = place_alert(self.ready, 41000 + index)
+            names.append(path.name)
+        name_set = set(names)
+        # “Processed file” 只表示该文件被读取入队，不等于 alert 已写出；autofp 下
+        # 输出阻塞要等 socket 缓冲、packet pool（4096）耗尽后才让读取线程停住，
+        # 因此观测“读取计数进入平台期且明显小于总数”。
+        last = -1
+        stable = 0
+        paused_processed = 0
+        deadline = time.monotonic() + 120.0
+        while time.monotonic() < deadline:
+            time.sleep(2.0)
+            current = processed_count(self.suricata_log) - baseline
+            if current >= BULK_FILES:
+                paused_processed = current
+                break
+            if current == last:
+                stable += 1
+                if stable >= 2:
+                    paused_processed = current
+                    break
+            else:
+                stable = 0
+                last = current
+        if paused_processed == 0:
+            paused_processed = processed_count(self.suricata_log) - baseline
+        blocked = paused_processed < BULK_FILES
+        log(f"phase E3: processed while reader paused (plateau): "
+            f"{paused_processed}/{BULK_FILES}")
+        if not blocked:
+            raise AssertionError(
+                "slow-reader test did not observe backpressure; "
+                f"processed {paused_processed}/{BULK_FILES} with reader paused")
+        self.server.resume()
+        started = time.monotonic()
+        self.server.wait_events(
+            lambda events: sum(
+                1 for event in events
+                if Path(str(event.get("pcap_filename", ""))).name in name_set
+            ) >= BULK_FILES,
+            300, "all bulk alerts after draining",
+        )
+        elapsed = time.monotonic() - started
+        wait_until(
+            lambda: processed_count(self.suricata_log) - baseline >= BULK_FILES,
+            120, "all bulk files processed after draining",
+        )
+        self.assert_alive("E3 slow reader")
+        self.assert_all_alert_only()
+        self.results["phases"]["E3"] = {
+            "files": BULK_FILES,
+            "processed_while_paused": paused_processed,
+            "blocked": blocked,
+            "drain_seconds": round(elapsed, 3),
+            "alerts_after_drain": len(self.server.events()),
+        }
+
+    def phase_e2_reader_killed(self) -> None:
+        log("phase E2: reader killed; events during outage are dropped")
+        self.stop_server()
+        c1 = place_alert(self.ready, 42001)
+        self.c1_name = c1.name
+        self.wait_processed(c1.name)
+        time.sleep(2.0)
+        self.assert_alive("E2 reader outage")
+        self.new_server()
+        c2 = place_alert(self.ready, 42002)
+        started = time.monotonic()
+        self.wait_alert(c2.name, 30, "c2 alert after reader restart")
+        elapsed = time.monotonic() - started
+        if self.alerts_for(c1.name):
+            raise AssertionError("alert from reader-outage file was unexpectedly delivered")
+        self.results["phases"]["E2"] = {
+            "reconnect_seconds": round(elapsed, 3),
+            "outage_file_dropped": True,
+        }
+        self.assert_all_alert_only()
+
+    def phase_quarantine(self) -> None:
+        log("phase quarantine: corrupt completed pcap is moved to quarantine/")
+        name = next_segment_name()
+        corrupt = self.ready / name
+        corrupt.write_bytes(b"this is not a pcap\n")
+        os.chown(corrupt, 0, 10001)
+        os.chmod(corrupt, 0o640)
+        mtime = next_mtime_ns()
+        os.utime(corrupt, ns=(mtime, mtime))
+        quarantine = self.ready / "quarantine" / name
+        wait_until(lambda: quarantine.exists(), 45,
+                   "corrupt pcap to appear in quarantine/")
+        wait_until(lambda: not corrupt.exists(), 10,
+                   "corrupt pcap to leave ready/")
+        wait_log(self.suricata_log, "Failed to init pcap file", 10,
+                 "Failed to init log line")
+        self.assert_alive("quarantine")
+        audit = read_text(self.quarantine_log)
+        if name not in audit:
+            raise AssertionError(f"quarantine audit missing {name}:\n{audit}")
+        d1 = place_alert(self.ready, 43001)
+        self.wait_alert(d1.name, 30, "d1 alert after quarantine")
+        self.results["phases"]["quarantine"] = {
+            "quarantined": name,
+            "audit_logged": True,
+            "processing_continued": True,
+        }
+        self.assert_all_alert_only()
+
+    def phase_restart_replay(self) -> None:
+        log("phase restart: stop/start container; measure replay duplicates")
+        expected = sorted(
+            path.name for path in self.ready.iterdir()
+            if path.is_file() and path.name.endswith(".pcap")
+        )
+        before: dict[str, int] = {}
+        for name in expected:
+            before[name] = len(self.alerts_for(name))
+        stop = self.stop_container()
+        if stop["exit_code"] not in (0, 143):
+            raise AssertionError(f"unexpected exit code on SIGTERM: {stop}")
+        self.start_container()
+        self.assert_alive("restart")
+        total_before = sum(before.values())
+        wait_until(
+            lambda: self.server is not None and
+            sum(1 for event in self.server.events()
+                if str(event.get("pcap_filename", "")).endswith(".pcap")) >=
+            total_before + len(expected),
+            180, "restart replay to deliver every ready pcap once",
+        )
+        time.sleep(5.0)
+        after = {name: len(self.alerts_for(name)) for name in expected}
+        for name in expected:
+            delta = after[name] - before[name]
+            if delta != 1:
+                raise AssertionError(
+                    f"restart replay delta for {name}: {delta} (expected 1)")
+        if self.alerts_for("spool-0-900.pcap.part"):
+            raise AssertionError(".part file processed after restart")
+        self.assert_all_alert_only()
+        self.results["phases"]["restart_replay"] = {
+            "ready_files": len(expected),
+            "replayed_alerts": sum(after.values()) - total_before,
+            "duplicates_per_file": 1,
+            "stop": stop,
+            "recovered_reader_outage_file": bool(
+                self.c1_name and after.get(self.c1_name, 0) == 1),
+        }
+
+    def phase_sigusr2(self) -> None:
+        log("phase SIGUSR2: rule reload via PID1")
+        before = read_text(self.suricata_log).count("rule reload complete")
+        sh(["docker", "kill", "-s", "USR2", CONTAINER_NAME])
+        wait_until(
+            lambda: read_text(self.suricata_log).count("rule reload complete") > before,
+            30, "rule reload to complete after SIGUSR2",
+        )
+        self.assert_alive("SIGUSR2")
+        f1 = place_alert(self.ready, 44001)
+        self.wait_alert(f1.name, 30, "f1 alert after rule reload")
+        self.results["phases"]["SIGUSR2"] = {"reload_complete": True}
+        self.assert_all_alert_only()
+
+    # -- artifacts --------------------------------------------------------
+    def collect_artifacts(self) -> None:
+        for source, name in (
+            (self.suricata_log, "suricata.log"),
+            (self.quarantine_log, "quarantine.log"),
+            (self.log_dir / "preflight.log", "preflight.log"),
+        ):
+            if source.exists():
+                shutil.copyfile(source, self.out_dir / name)
+        if self.container_started or container_exit_code(CONTAINER_NAME) is not None:
+            (self.out_dir / "docker-logs.txt").write_text(
+                docker_logs(CONTAINER_NAME), encoding="utf-8")
+
+    def write_results(self) -> None:
+        self.results["artifacts"] = {
+            path.name: str(path) for path in sorted(self.out_dir.iterdir())
+        }
+        (self.work / "measurements.json").write_text(
+            json.dumps(self.results, indent=2, sort_keys=True), encoding="utf-8")
+        log("measurements:\n" + json.dumps(self.results, indent=2, sort_keys=True))
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("run as root (sudo) so bind-mount ownership matches uid/gid 10001",
+              file=sys.stderr)
+        return 2
+    if len(sys.argv) != 3:
+        print(f"usage: {sys.argv[0]} <work-dir> <image>", file=sys.stderr)
+        return 2
+    work = Path(sys.argv[1]).resolve()
+    image = sys.argv[2]
+    e2e = E2E(work, image)
+    failed = False
+    try:
+        e2e.prepare()
+        e2e.phase_e1_no_reader()
+        e2e.phase_e4_reconnect()
+        e2e.phase_e3_slow_reader()
+        e2e.phase_e2_reader_killed()
+        e2e.phase_quarantine()
+        e2e.phase_restart_replay()
+        e2e.phase_sigusr2()
+    except Exception as exc:  # noqa: BLE001 - report and fail the job
+        failed = True
+        e2e.results["error"] = f"{type(exc).__name__}: {exc}"
+        print(traceback.format_exc(), file=sys.stderr)
+        try:
+            print("docker logs:\n" + docker_logs(CONTAINER_NAME), file=sys.stderr)
+        except Exception:
+            pass
+    finally:
+        try:
+            e2e.collect_artifacts()
+        except Exception:
+            traceback.print_exc()
+        try:
+            if e2e.container_started or container_running(CONTAINER_NAME):
+                e2e.stop_container()
+        except Exception:
+            traceback.print_exc()
+        try:
+            e2e.stop_server()
+        except Exception:
+            traceback.print_exc()
+        sh(["docker", "rm", "-f", CONTAINER_NAME], check=False)
+        try:
+            e2e.write_results()
+        except Exception:
+            traceback.print_exc()
+            failed = True
+    if failed:
+        print("suricata e2e FAILED", file=sys.stderr)
+        return 1
+    print("suricata e2e PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

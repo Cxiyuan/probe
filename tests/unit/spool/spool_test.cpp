@@ -79,6 +79,33 @@ public:
     void log(probe::LogLevel, const std::string&) override {}
 };
 
+// handoff 失败路径需要断言“有诊断日志”，且 Fixture 用例共用同一实现。
+class RecordingLogger final : public probe::ILogger {
+public:
+    void log(probe::LogLevel, const std::string& message) override {
+        try {
+            std::lock_guard<std::mutex> guard(mutex_);
+            messages_.push_back(message);
+        } catch (...) {
+            (void)0;
+        }
+    }
+
+    bool has(const std::string& needle) const {
+        std::lock_guard<std::mutex> guard(mutex_);
+        for (const std::string& message : messages_) {
+            if (message.find(needle) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<std::string> messages_;
+};
+
 class FakeStats final : public probe::IStats {
 public:
     void on_captured(std::size_t) noexcept override {}
@@ -352,8 +379,41 @@ std::vector<std::uint8_t> pcap_header_only() {
     return header;
 }
 
+// FEAT-03：handoff 目录与 spool 同盘；测试进程非 root，使用自身 gid 让 chown 成功。
+probe::SpoolConfig handoff_config(const fs::path& spool_dir, const fs::path& ready_dir) {
+    probe::SpoolConfig config = base_config(spool_dir);
+    config.handoff_enabled = true;
+    config.handoff_dir = ready_dir.string();
+    config.handoff_gid = static_cast<std::uint32_t>(::getegid());
+    return config;
+}
+
+bool read_mtime_ns(const fs::path& path, std::int64_t& out) {
+    struct stat info {};
+    if (::stat(path.c_str(), &info) != 0) {
+        return false;
+    }
+    out = static_cast<std::int64_t>(info.st_mtim.tv_sec) * 1000000000LL +
+          static_cast<std::int64_t>(info.st_mtim.tv_nsec);
+    return true;
+}
+
+// ready 目录顶层只应有完整 .pcap 链接（quarantine 子目录不计）。
+std::vector<fs::path> list_ready_top_level(const fs::path& directory) {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (const fs::directory_entry& entry : fs::directory_iterator(directory, ec)) {
+        std::error_code type_error;
+        if (entry.is_regular_file(type_error) && !type_error) {
+            out.push_back(entry.path());
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 struct Fixture {
-    NullLogger logger;
+    RecordingLogger logger;
     FakeStats stats;
     std::unique_ptr<probe::ISpool> spool;
 };
@@ -1459,6 +1519,361 @@ void test_disabled_spool() {
     remove_temp_dir(directory);
 }
 
+// ---------------------------------------------------------------------------
+// FEAT-03 handoff（spool → Suricata sidecar）
+// ---------------------------------------------------------------------------
+
+// 完成段在 ready 中可见（硬链接、0640/group、mtime 稳定）；.part 永不可见。
+void test_handoff_exposes_completed_segments() {
+    reset_test_environment();
+    probe::spool_testing::set_monotonic_clock(&fake_monotonic_clock);
+    probe::spool_testing::set_wall_clock(&fake_wall_clock);
+    const fs::path parent = make_temp_dir("handoff");
+    const fs::path spool_dir = parent / "spool";
+    const fs::path ready_dir = parent / "ready";
+    probe::SpoolConfig config = handoff_config(spool_dir, ready_dir);
+    config.segment_bytes = kMinSegmentBytes;
+    config.max_bytes = 1024 * 1024;
+
+    Fixture fixture;
+    if (!start_spool(fixture, config)) {
+        remove_temp_dir(parent);
+        return;
+    }
+
+    // 新建 ready 目录：group rwx + setgid + handoff_gid；quarantine 已预建。
+    CHECK_TRUE(fs::is_directory(ready_dir));
+    CHECK_TRUE(fs::is_directory(ready_dir / "quarantine"));
+    const fs::perms ready_permissions = fs::status(ready_dir).permissions();
+    CHECK_TRUE((ready_permissions & fs::perms::group_all) == fs::perms::group_all);
+    CHECK_TRUE((ready_permissions & fs::perms::set_gid) != fs::perms::none);
+    struct stat ready_stat {};
+    CHECK_EQ(::stat(ready_dir.c_str(), &ready_stat), 0);
+    CHECK_EQ(static_cast<std::uint32_t>(ready_stat.st_gid),
+             static_cast<std::uint32_t>(::getegid()));
+
+    // 活动段（.part）绝不可见：只写 1 帧，未达轮转阈值。
+    std::vector<std::uint8_t> frame = make_frame(40000, 30);
+    fixture.spool->submit(view_of(frame));
+    CHECK_TRUE(wait_for_active_bytes(fixture, expected_segment_bytes(1, 40000)));
+    CHECK_EQ(list_ready_top_level(ready_dir).size(), static_cast<std::size_t>(0));
+
+    // 第 2 帧触发大小轮转 → ready 出现完整段硬链接。
+    fixture.spool->submit(view_of(frame));
+    CHECK_TRUE(wait_for([&ready_dir]() {
+        return list_spool_segments(ready_dir).size() == 1;
+    }));
+    const std::vector<fs::path> spool_files = list_spool_segments(spool_dir);
+    CHECK_EQ(spool_files.size(), static_cast<std::size_t>(1));
+    std::int64_t first_mtime = 0;
+    if (spool_files.size() == 1) {
+        const fs::path link = ready_dir / spool_files.front().filename();
+        CHECK_TRUE(fs::exists(link));
+        std::error_code equivalent_error;
+        CHECK_TRUE(fs::equivalent(link, spool_files.front(), equivalent_error));
+        CHECK_FALSE(equivalent_error);
+        struct stat info {};
+        CHECK_EQ(::stat(link.c_str(), &info), 0);
+        CHECK_EQ(info.st_mode & 07777, 0640);
+        CHECK_EQ(static_cast<std::uint32_t>(info.st_gid), config.handoff_gid);
+        CHECK_TRUE(read_mtime_ns(link, first_mtime));
+        CHECK_TRUE(first_mtime > 0);
+
+        // 关闭后 mtime 稳定：后续段完成不得改动已链接段的 mtime。
+        fixture.spool->submit(view_of(frame));
+        fixture.spool->submit(view_of(frame));
+        CHECK_TRUE(wait_for([&ready_dir]() {
+            return list_spool_segments(ready_dir).size() == 2;
+        }));
+        std::int64_t again = 0;
+        CHECK_TRUE(read_mtime_ns(link, again));
+        CHECK_EQ(again, first_mtime);
+    }
+
+    fixture.spool->stop();
+    for (const fs::path& path : list_ready_top_level(ready_dir)) {
+        CHECK_TRUE(path.extension() == ".pcap");
+        CHECK_TRUE(path.filename().string().find(".part") == std::string::npos);
+    }
+    CHECK_EQ(list_segments(spool_dir, ".part").size(), static_cast<std::size_t>(0));
+    CHECK_EQ(list_spool_segments(ready_dir).size(), list_spool_segments(spool_dir).size());
+    remove_temp_dir(parent);
+}
+
+// 同一 wall clock 下完成的多个段必须获得严格递增的 mtime（Suricata 目录模式
+// 用 `mtime <= last_processed` 跳过旧文件，纳秒级唯一性由生产者保证）。
+void test_handoff_same_wall_clock_segments_get_monotonic_mtime() {
+    reset_test_environment();
+    probe::spool_testing::set_monotonic_clock(&fake_monotonic_clock);
+    probe::spool_testing::set_wall_clock(&fake_wall_clock);
+    const fs::path parent = make_temp_dir("handoff-mtime");
+    const fs::path spool_dir = parent / "spool";
+    const fs::path ready_dir = parent / "ready";
+    probe::SpoolConfig config = handoff_config(spool_dir, ready_dir);
+    config.segment_bytes = kMinSegmentBytes;
+    config.max_bytes = 1024 * 1024;
+
+    Fixture fixture;
+    if (!start_spool(fixture, config)) {
+        remove_temp_dir(parent);
+        return;
+    }
+    std::vector<std::uint8_t> frame = make_frame(40000, 31);
+    for (int index = 0; index < 4; ++index) {
+        fixture.spool->submit(view_of(frame));
+    }
+    CHECK_TRUE(wait_for([&ready_dir]() {
+        return list_spool_segments(ready_dir).size() == 2;
+    }));
+    fixture.spool->stop();
+
+    const std::vector<fs::path> links = list_spool_segments(ready_dir);
+    CHECK_EQ(links.size(), static_cast<std::size_t>(2));
+    if (links.size() == 2) {
+        std::int64_t first = 0;
+        std::int64_t second = 0;
+        CHECK_TRUE(read_mtime_ns(links[0], first));
+        CHECK_TRUE(read_mtime_ns(links[1], second));
+        CHECK_TRUE(second > first);
+    }
+    remove_temp_dir(parent);
+}
+
+// 保留窗口淘汰必须同时删除 ready 链接（否则硬链接继续占盘、预算失真）。
+void test_handoff_retention_removes_link_and_segment() {
+    reset_test_environment();
+    probe::spool_testing::set_monotonic_clock(&fake_monotonic_clock);
+    probe::spool_testing::set_wall_clock(&fake_wall_clock);
+    const fs::path parent = make_temp_dir("handoff-retention");
+    const fs::path spool_dir = parent / "spool";
+    const fs::path ready_dir = parent / "ready";
+    probe::SpoolConfig config = handoff_config(spool_dir, ready_dir);
+    config.segment_bytes = kMinSegmentBytes;
+    config.segment_interval_ms = 100;
+    config.retention_ms = 1000;
+    config.max_bytes = 1024 * 1024;
+
+    Fixture fixture;
+    if (!start_spool(fixture, config)) {
+        remove_temp_dir(parent);
+        return;
+    }
+    std::vector<std::uint8_t> frame = make_frame(40000, 32);
+    fixture.spool->submit(view_of(frame));
+    fixture.spool->submit(view_of(frame));
+    CHECK_TRUE(wait_for([&fixture, &ready_dir]() {
+        return fixture.stats.spool().segments_completed == 1 &&
+               list_spool_segments(ready_dir).size() == 1;
+    }));
+
+    g_wall_us.fetch_add(5000 * 1000, std::memory_order_relaxed);
+    g_mono_ms.fetch_add(5000, std::memory_order_relaxed);
+    CHECK_TRUE(wait_for([&fixture, &ready_dir, &spool_dir]() {
+        const probe::SpoolGauges gauges = fixture.stats.spool();
+        return gauges.segments_evicted_retention >= 1 && gauges.used_bytes == 0 &&
+               list_spool_segments(ready_dir).empty() &&
+               list_spool_segments(spool_dir).empty();
+    }));
+    fixture.spool->stop();
+    CHECK_EQ(list_ready_top_level(ready_dir).size(), static_cast<std::size_t>(0));
+    remove_temp_dir(parent);
+}
+
+// 启动对账：
+//  - spool 段存在且 ready 缺失 → 补链；
+//  - quarantine 中（含 .N 后缀）→ 永不补链；
+//  - ready 有链接但 spool 已无该段 → 删除残留链接；
+//  - 不认识的 ready 文件 → 保留。
+void test_handoff_startup_reconciliation() {
+    reset_test_environment();
+    probe::spool_testing::set_monotonic_clock(&fake_monotonic_clock);
+    probe::spool_testing::set_wall_clock(&fake_wall_clock);
+    const fs::path parent = make_temp_dir("handoff-reconcile");
+    const fs::path spool_dir = parent / "spool";
+    const fs::path ready_dir = parent / "ready";
+    const fs::path quarantine_dir = ready_dir / "quarantine";
+    fs::create_directories(spool_dir);
+    fs::create_directories(quarantine_dir);
+
+    const std::int64_t now_ms = g_wall_us.load(std::memory_order_relaxed) / 1000;
+    const std::string keep_name =
+        probe::spool_testing::segment_file_name(now_ms - 1000, 1, false);
+    const std::string quarantined_name =
+        probe::spool_testing::segment_file_name(now_ms - 1000, 2, false);
+    const std::string suffixed_name =
+        probe::spool_testing::segment_file_name(now_ms - 1000, 3, false);
+    const std::string stale_name =
+        probe::spool_testing::segment_file_name(now_ms - 1000, 4, false);
+
+    write_bytes(spool_dir / keep_name, pcap_header_only());
+    write_bytes(spool_dir / quarantined_name, pcap_header_only());
+    write_bytes(spool_dir / suffixed_name, pcap_header_only());
+    // quarantine 保留段名（第二次失败为 `<name>.1`）。
+    write_bytes(quarantine_dir / quarantined_name, std::vector<std::uint8_t>{0, 1, 2});
+    write_bytes(quarantine_dir / (suffixed_name + ".1"), std::vector<std::uint8_t>{3, 4, 5});
+    // 仅存在于 ready 的历史残留与未知文件。
+    write_bytes(ready_dir / stale_name, pcap_header_only());
+    write_bytes(ready_dir / "notes.txt", std::vector<std::uint8_t>{'k', 'e', 'e', 'p'});
+
+    probe::SpoolConfig config = handoff_config(spool_dir, ready_dir);
+    config.retention_ms = 3600000;
+    Fixture fixture;
+    if (!start_spool(fixture, config)) {
+        remove_temp_dir(parent);
+        return;
+    }
+
+    CHECK_TRUE(fs::exists(ready_dir / keep_name));
+    CHECK_TRUE(fs::equivalent(ready_dir / keep_name, spool_dir / keep_name));
+    CHECK_FALSE(fs::exists(ready_dir / quarantined_name));
+    CHECK_FALSE(fs::exists(ready_dir / suffixed_name));
+    CHECK_FALSE(fs::exists(ready_dir / stale_name));
+    CHECK_TRUE(fs::exists(ready_dir / "notes.txt"));
+    CHECK_TRUE(fs::exists(quarantine_dir / quarantined_name));
+    CHECK_TRUE(fs::exists(quarantine_dir / (suffixed_name + ".1")));
+    CHECK_EQ(fixture.stats.spool().segment_count, static_cast<std::uint64_t>(3));
+    CHECK_TRUE(fixture.logger.has("handoff reconcile"));
+    CHECK_TRUE(fixture.logger.has("stale_removed=1"));
+    CHECK_TRUE(fixture.logger.has("quarantined=2"));
+    fixture.spool->stop();
+    remove_temp_dir(parent);
+}
+
+// 链接失败不回滚段；权限恢复后周期扫描补链。root 不受目录写权限限制，跳过。
+void test_handoff_link_failure_retries() {
+    if (::geteuid() == 0) {
+        return;
+    }
+    reset_test_environment();
+    probe::spool_testing::set_monotonic_clock(&fake_monotonic_clock);
+    probe::spool_testing::set_wall_clock(&fake_wall_clock);
+    const fs::path parent = make_temp_dir("handoff-retry");
+    const fs::path spool_dir = parent / "spool";
+    const fs::path ready_dir = parent / "ready";
+    probe::SpoolConfig config = handoff_config(spool_dir, ready_dir);
+    config.segment_bytes = kMinSegmentBytes;
+    config.max_bytes = 1024 * 1024;
+
+    Fixture fixture;
+    if (!start_spool(fixture, config)) {
+        remove_temp_dir(parent);
+        return;
+    }
+    CHECK_EQ(::chmod(ready_dir.c_str(), 0555), 0);
+
+    std::vector<std::uint8_t> frame = make_frame(40000, 33);
+    fixture.spool->submit(view_of(frame));
+    fixture.spool->submit(view_of(frame));
+    CHECK_TRUE(wait_for([&fixture]() {
+        const probe::SpoolGauges gauges = fixture.stats.spool();
+        return gauges.segments_completed == 1 && gauges.frames_written == 2 &&
+               gauges.used_bytes == expected_segment_bytes(2, 40000);
+    }));
+    CHECK_EQ(list_spool_segments(ready_dir).size(), static_cast<std::size_t>(0));
+    CHECK_TRUE(fixture.logger.has("handoff link"));
+
+    CHECK_EQ(::chmod(ready_dir.c_str(), 02770), 0);
+    g_mono_ms.fetch_add(1100, std::memory_order_relaxed);
+    CHECK_TRUE(wait_for([&ready_dir]() {
+        return list_spool_segments(ready_dir).size() == 1;
+    }));
+    // 补链成功的段保持 complete/成功计数，不产生丢弃。
+    CHECK_EQ(fixture.stats.spool().degraded_drops, static_cast<std::uint64_t>(0));
+    fixture.spool->stop();
+    remove_temp_dir(parent);
+}
+
+// 默认关闭 handoff 时不得创建 ready 目录（FEAT-02 行为不变）。
+void test_handoff_disabled_keeps_ready_dir_absent() {
+    reset_test_environment();
+    probe::spool_testing::set_monotonic_clock(&fake_monotonic_clock);
+    probe::spool_testing::set_wall_clock(&fake_wall_clock);
+    const fs::path parent = make_temp_dir("handoff-disabled");
+    const fs::path spool_dir = parent / "spool";
+    const fs::path ready_dir = parent / "ready";
+    probe::SpoolConfig config = base_config(spool_dir);
+    config.segment_bytes = kMinSegmentBytes;
+    config.handoff_dir = ready_dir.string();
+
+    Fixture fixture;
+    if (!start_spool(fixture, config)) {
+        remove_temp_dir(parent);
+        return;
+    }
+    std::vector<std::uint8_t> frame = make_frame(40000, 34);
+    fixture.spool->submit(view_of(frame));
+    fixture.spool->submit(view_of(frame));
+    CHECK_TRUE(wait_for([&fixture]() {
+        return fixture.stats.spool().segments_completed == 1;
+    }));
+    fixture.spool->stop();
+    CHECK_FALSE(fs::exists(ready_dir));
+    remove_temp_dir(parent);
+}
+
+// handoff 目录不可用必须让 spool 进入 unavailable（可诊断），而不是静默继续。
+void test_handoff_directory_failures() {
+    reset_test_environment();
+    const fs::path parent = make_temp_dir("handoff-fail");
+    const fs::path spool_dir = parent / "spool";
+    const fs::path not_a_directory = parent / "ready-file";
+    write_bytes(not_a_directory, std::vector<std::uint8_t>{1});
+
+    probe::SpoolConfig config = handoff_config(spool_dir, not_a_directory);
+    NullLogger logger;
+    FakeStats stats;
+    std::string error;
+    std::unique_ptr<probe::ISpool> spool = probe::create_spool(config, logger, stats, error);
+    CHECK_TRUE(spool != nullptr);
+    if (spool) {
+        const probe::OpResult result = spool->start();
+        CHECK_FALSE(result.ok());
+        CHECK_EQ(spool->state(), probe::SpoolState::kUnavailable);
+        spool->stop();
+    }
+
+    // 同一目录 / 空目录 / 控制字符由配置校验拒绝（与 --check-config 一致）。
+    probe::SpoolConfig same = base_config(spool_dir);
+    same.handoff_enabled = true;
+    same.handoff_dir = spool_dir.string();
+    CHECK_TRUE(probe::create_spool(same, logger, stats, error) == nullptr);
+    probe::SpoolConfig empty = base_config(spool_dir);
+    empty.handoff_enabled = true;
+    empty.handoff_dir.clear();
+    CHECK_TRUE(probe::create_spool(empty, logger, stats, error) == nullptr);
+    probe::SpoolConfig control = base_config(spool_dir);
+    control.handoff_enabled = true;
+    control.handoff_dir = "/tmp/probe-\x01-ready";
+    CHECK_TRUE(probe::create_spool(control, logger, stats, error) == nullptr);
+
+    // 跨文件系统（硬链接不可用）在启动时明确失败；/dev/shm 不可用时跳过。
+    const fs::path other_parent =
+        fs::path("/dev/shm") / unique_temp_name("handoff-cross-device");
+    std::error_code ec;
+    fs::create_directories(other_parent, ec);
+    if (!ec && fs::is_directory(other_parent)) {
+        struct stat spool_stat {};
+        struct stat other_stat {};
+        if (::stat(parent.c_str(), &spool_stat) == 0 &&
+            ::stat(other_parent.c_str(), &other_stat) == 0 &&
+            spool_stat.st_dev != other_stat.st_dev) {
+            const fs::path cross_spool = parent / "cross-spool";
+            probe::SpoolConfig cross = handoff_config(cross_spool, other_parent / "ready");
+            std::unique_ptr<probe::ISpool> cross_spool_handle =
+                probe::create_spool(cross, logger, stats, error);
+            CHECK_TRUE(cross_spool_handle != nullptr);
+            if (cross_spool_handle) {
+                const probe::OpResult result = cross_spool_handle->start();
+                CHECK_FALSE(result.ok());
+                CHECK_EQ(cross_spool_handle->state(), probe::SpoolState::kUnavailable);
+                cross_spool_handle->stop();
+            }
+        }
+        remove_temp_dir(other_parent);
+    }
+    remove_temp_dir(parent);
+}
+
 // 直接调用 create_spool 的范围校验必须与框架配置层一致（--check-config）。
 void test_invalid_config_rejected() {
     auto rejected = [](const probe::SpoolConfig& config) {
@@ -1530,6 +1945,21 @@ void test_invalid_config_rejected() {
     config.enabled = false;
     config.max_bytes = 0;
     CHECK_TRUE(rejected(config));  // 与框架一致：范围校验不因 enabled=false 跳过
+    config = base();
+    config.handoff_enabled = true;
+    config.handoff_dir.clear();
+    CHECK_TRUE(rejected(config));
+    config = base();
+    config.handoff_enabled = true;
+    config.handoff_dir = config.path;
+    CHECK_TRUE(rejected(config));
+    config = base();
+    config.handoff_gid = 2147483648U;
+    CHECK_TRUE(rejected(config));
+    config = base();
+    config.handoff_enabled = true;
+    config.handoff_dir = "/tmp/probe-\x01-ready";
+    CHECK_TRUE(rejected(config));
 
     // 边界值必须接受。
     probe::SpoolConfig valid = base();
@@ -1541,6 +1971,7 @@ void test_invalid_config_rejected() {
     valid.queue_capacity = 1;
     valid.queue_bytes = 1024;
     valid.recovery_interval_ms = 50;
+    valid.handoff_gid = 2147483647U;
     NullLogger logger;
     FakeStats stats;
     std::string error;
@@ -1576,6 +2007,13 @@ int main() {
     test_capacity_not_above_reserve_clears_existing_segments();
     test_unavailable_directory();
     test_disabled_spool();
+    test_handoff_exposes_completed_segments();
+    test_handoff_same_wall_clock_segments_get_monotonic_mtime();
+    test_handoff_retention_removes_link_and_segment();
+    test_handoff_startup_reconciliation();
+    test_handoff_link_failure_retries();
+    test_handoff_disabled_keeps_ready_dir_absent();
+    test_handoff_directory_failures();
     test_invalid_config_rejected();
 
     if (g_failures != 0) {

@@ -27,6 +27,21 @@ struct SpoolConfig {
     // 文件 0600。目录已存在时不改权限。
     std::string path = "/xbits/data/spool";
 
+    // FEAT-03（issue #69）Suricata sidecar 交接。默认关闭，保持 FEAT-02 语义不变。
+    //
+    // 开启后，每个完整段（fsync + close + rename 之后）在 handoff_dir 中建立同名
+    // 硬链接，作为唯一的“可消费”目录；.part 永不进入 handoff_dir。链接前显式把
+    // mtime 设为关闭时间，并保证逐段严格单调（纳秒级 +1us 兜底），避免 Suricata
+    // 目录模式因 `mtime <= last_processed` 永久跳过同秒完成的段。文件权限改为
+    // 0640、group=handoff_gid，供非 root Suricata 容器（默认 uid/gid 10001）读取；
+    // 因是硬链接，spool 目录内同一 inode 的权限也随之改变（spool 目录仍 0700）。
+    // 保留窗口/预算淘汰仍由本模块负责：淘汰时先删 handoff 链接再删 spool 文件。
+    // 详细契约见 src/modules/spool/DESIGN.md 与 src/suricata-eve/DESIGN.md。
+    bool handoff_enabled = false;
+    std::string handoff_dir = "/xbits/data/spool-ready";
+    // 容器侧消费 group（默认与 probe-connector 镜像的 ops gid 一致）。
+    std::uint32_t handoff_gid = 10001;
+
     // spool 自身的数据预算（所有完整段 + 当前段字节数）；超出后删除最旧完整段。
     // 默认 120000000000 B ≈ 15 分钟 @1 Gbps 的容量评估上限（见 DESIGN.md §3），
     // 是配置默认而不是实测值。

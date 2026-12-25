@@ -529,6 +529,9 @@ void test_default_paths_and_root() {
     CHECK(defaults.flow.internal_error_policy == probe::FlowPolicy::kFailOpen);
     CHECK(defaults.spool.enabled);
     CHECK(defaults.spool.path == "/xbits/data/spool");
+    CHECK_FALSE(defaults.spool.handoff_enabled);
+    CHECK(defaults.spool.handoff_dir == "/xbits/data/spool-ready");
+    CHECK(defaults.spool.handoff_gid == 10001);
     CHECK(defaults.spool.max_bytes == 120000000000ULL);
     CHECK(defaults.spool.segment_bytes == 1073741824ULL);
     CHECK(defaults.spool.segment_interval_ms == 60000);
@@ -552,6 +555,9 @@ void test_default_paths_and_root() {
     CHECK(parsed.at("flow").at("internal_error_policy") == "fail_open");
     CHECK(parsed.at("spool").at("enabled") == true);
     CHECK(parsed.at("spool").at("path") == "/xbits/data/spool");
+    CHECK(parsed.at("spool").at("handoff_enabled") == false);
+    CHECK(parsed.at("spool").at("handoff_dir") == "/xbits/data/spool-ready");
+    CHECK(parsed.at("spool").at("handoff_gid") == 10001);
     CHECK(parsed.at("spool").at("max_bytes") == 120000000000ULL);
     CHECK(parsed.at("spool").at("segment_bytes") == 1073741824ULL);
     CHECK(parsed.at("spool").at("retention_ms") == 900000);
@@ -1121,10 +1127,13 @@ void test_spool_config() {
     probe::AppConfig config;
     std::string error;
     CHECK(load("probe-spool-ok.json",
-               R"json({"spool":{"enabled":true,"path":"/tmp/probe-spool","max_bytes":2097152,"segment_bytes":1048576,"segment_interval_ms":500,"retention_ms":60000,"min_free_bytes":0,"queue_capacity":16,"queue_bytes":4096,"recovery_interval_ms":100}})json",
+               R"json({"spool":{"enabled":true,"path":"/tmp/probe-spool","handoff_enabled":true,"handoff_dir":"/tmp/probe-spool-ready","handoff_gid":12345,"max_bytes":2097152,"segment_bytes":1048576,"segment_interval_ms":500,"retention_ms":60000,"min_free_bytes":0,"queue_capacity":16,"queue_bytes":4096,"recovery_interval_ms":100}})json",
                config, error));
     CHECK(config.spool.enabled);
     CHECK(config.spool.path == "/tmp/probe-spool");
+    CHECK(config.spool.handoff_enabled);
+    CHECK(config.spool.handoff_dir == "/tmp/probe-spool-ready");
+    CHECK(config.spool.handoff_gid == 12345);
     CHECK(config.spool.max_bytes == 2097152ULL);
     CHECK(config.spool.segment_bytes == 1048576ULL);
     CHECK(config.spool.segment_interval_ms == 500);
@@ -1162,6 +1171,24 @@ void test_spool_config() {
     // 未知键必须被拒绝，避免拼写错误静默失效。
     CHECK(!load("probe-spool-unknown-key.json",
                 R"json({"spool":{"max_byte":1048576}})json", config, error));
+    CHECK(!error.empty());
+
+    // FEAT-03 handoff 校验：启用时目录非空、不得与 spool.path 相同，gid 有范围。
+    CHECK(!load("probe-spool-handoff-empty.json",
+                R"json({"spool":{"handoff_enabled":true,"handoff_dir":""}})json", config,
+                error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-spool-handoff-same-dir.json",
+                R"json({"spool":{"path":"/tmp/probe-spool","handoff_enabled":true,"handoff_dir":"/tmp/probe-spool/../probe-spool"}})json",
+                config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-spool-handoff-gid.json",
+                R"json({"spool":{"handoff_gid":2147483648}})json", config, error));
+    CHECK(!error.empty());
+    // handoff 只是 spool 段的镜像：spool 关闭时不允许开启，避免配置静默失效。
+    CHECK(!load("probe-spool-handoff-without-spool.json",
+                R"json({"spool":{"enabled":false,"handoff_enabled":true,"handoff_dir":"/tmp/probe-spool-ready"}})json",
+                config, error));
     CHECK(!error.empty());
 
     std::filesystem::remove_all(data_dir, ec);
