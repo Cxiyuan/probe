@@ -1915,16 +1915,19 @@ def scenario_restart(env: Env) -> None:
 
 
 def scenario_eviction(env: Env) -> None:
-    scene_dir = env.run_dir / "eviction"
-    spool_dir = scene_dir / "spool"
-    handoff_dir = scene_dir / "handoff"
-    spool = env.spool_config(spool_dir, handoff=True, max_bytes=1 << 20,
-                             segment_bytes=65536, segment_interval_ms=100,
-                             retention_ms=1000, recovery_interval_ms=100,
-                             queue_capacity=8192, queue_bytes=8 << 20)
-    probe = env.start_probe("eviction", spool)
+    # Budget and retention need opposite configurations to be deterministic:
+    # a short retention window deletes segments before a 1MiB max_bytes budget
+    # can ever fill, so the two eviction reasons run as separate sub-scenes.
+    budget_dir = env.run_dir / "eviction_budget"
+    budget_spool = budget_dir / "spool"
+    budget_handoff = budget_dir / "handoff"
+    budget_config = env.spool_config(budget_spool, handoff=True, max_bytes=1 << 20,
+                                     segment_bytes=65536, segment_interval_ms=100,
+                                     retention_ms=600000, recovery_interval_ms=100,
+                                     queue_capacity=8192, queue_bytes=8 << 20)
+    probe = env.start_probe("eviction_budget", budget_config)
     env.add_rule(probe)
-    monitor = HandoffMonitor(spool_dir, handoff_dir)
+    monitor = HandoffMonitor(budget_spool, budget_handoff)
     monitor.start()
     base = probe.stats()
     frames = [build_udp_frame(CLIENT_IP, SERVER_IP, CLIENT_SPORT, SERVER_PORT, 9000 + index,
@@ -1934,51 +1937,98 @@ def scenario_eviction(env: Env) -> None:
     # frames in the kernel packet socket and turn the fan-out assertion flaky.
     env.send(frames, pacing_s=0.002)
 
-    def attempt() -> dict | None:
+    def budget_attempt() -> dict | None:
         stats = probe.stats()["spool"]
         if (stats.get("segments_completed", 0) >= 10
                 and stats.get("evicted", {}).get("budget_segments", 0) >= 1):
             return stats
         return None
 
-    stats = wait_for("spool segment rotation and budget eviction", attempt, timeout=30.0)
+    budget = wait_for("spool segment rotation and max_bytes eviction",
+                      budget_attempt, timeout=30.0)
     wait_frame_keys(env.zeek_frames, 9000, 10599, keys_for(9000, 1600),
-                    "Zeek to receive every eviction-phase frame")
+                    "Zeek to receive every budget-eviction frame")
+    wait_for(
+        "all 1600 budget-eviction frames captured",
+        lambda: stats_counter(probe.stats(), "captured") - stats_counter(base, "captured") >= 1600,
+        timeout=20.0,
+    )
     captured = stats_counter(probe.stats(), "captured") - stats_counter(base, "captured")
-    check(captured == 1600, f"eviction-phase captured={captured} != 1600")
-    check(stats["evicted"]["budget_segments"] >= 1,
+    check(captured == 1600, f"budget-eviction captured={captured} != 1600")
+    check(budget["evicted"]["budget_segments"] >= 1,
           "max_bytes eviction did not happen")
-    check(stats["evicted"].get("budget_bytes", 0) > 0, "budget eviction bytes were not counted")
-    check(not partial_segments(handoff_dir),
-          "handoff contains a partial segment during eviction")
-    assert_handoff_links(spool_dir, handoff_dir, settle_timeout=10.0)
+    check(budget["evicted"].get("budget_bytes", 0) > 0,
+          "budget eviction bytes were not counted")
+    check(not partial_segments(budget_handoff),
+          "handoff contains a partial segment during budget eviction")
+    assert_handoff_links(budget_spool, budget_handoff, settle_timeout=10.0)
+    env.stop_probe()
+    assert_handoff_links(budget_spool, budget_handoff, settle_timeout=10.0)
+    budget_monitor = monitor.assert_clean()
+    env.results.add(
+        "spool_rotation_budget_eviction",
+        "pass",
+        "small segment sizes rotated the spool; max_bytes eviction was counted; handoff "
+        "never exposed .part and the 10ms monitor never saw a handoff link outlive its spool "
+        "segment",
+        {
+            "segments_completed": budget.get("segments_completed"),
+            "budget_segments": budget["evicted"]["budget_segments"],
+            "budget_bytes": budget["evicted"]["budget_bytes"],
+            **budget_monitor,
+        },
+    )
 
+    retention_dir = env.run_dir / "eviction_retention"
+    retention_spool = retention_dir / "spool"
+    retention_handoff = retention_dir / "handoff"
+    retention_config = env.spool_config(retention_spool, handoff=True, max_bytes=64 << 20,
+                                        segment_bytes=65536, segment_interval_ms=100,
+                                        retention_ms=1000, recovery_interval_ms=100,
+                                        queue_capacity=8192, queue_bytes=8 << 20)
+    probe2 = env.start_probe("eviction_retention", retention_config)
+    env.add_rule(probe2)
+    monitor2 = HandoffMonitor(retention_spool, retention_handoff)
+    monitor2.start()
+    base2 = probe2.stats()
+    second = [build_udp_frame(CLIENT_IP, SERVER_IP, CLIENT_SPORT, SERVER_PORT, 10600 + index,
+                              f"retain:{index:03d}", payload_size=700) for index in range(300)]
+    env.send(second, pacing_s=0.002)
+    wait_for(
+        "all 300 retention-phase frames captured",
+        lambda: stats_counter(probe2.stats(), "captured")
+        - stats_counter(base2, "captured") >= 300, timeout=20.0,
+    )
+    wait_frame_keys(env.zeek_frames, 10600, 10899, keys_for(10600, 300),
+                    "Zeek to receive every retention-phase frame")
+    wait_for(
+        "spool segments to rotate in the retention phase",
+        lambda: probe2.stats()["spool"].get("segments_completed", 0) >= 2, timeout=20.0,
+    )
     time.sleep(2.0)
 
     def retention_attempt() -> dict | None:
-        stats_now = probe.stats()["spool"]
+        stats_now = probe2.stats()["spool"]
         return stats_now if stats_now.get("evicted", {}).get("retention_segments", 0) >= 1 else None
 
     retention = wait_for("retention_ms eviction", retention_attempt, timeout=20.0)
     check(retention["evicted"]["retention_segments"] >= 1,
           "retention eviction did not happen")
-    check(not partial_segments(handoff_dir), "handoff contains a .part after retention eviction")
-    assert_handoff_links(spool_dir, handoff_dir, settle_timeout=10.0)
-    monitor_result = monitor.assert_clean()
-
+    check(not partial_segments(retention_handoff),
+          "handoff contains a .part after retention eviction")
     env.stop_probe()
-    assert_handoff_links(spool_dir, handoff_dir, settle_timeout=10.0)
+    assert_handoff_links(retention_spool, retention_handoff, settle_timeout=10.0)
+    retention_monitor = monitor2.assert_clean()
     env.results.add(
-        "spool_rotation_eviction_handoff",
+        "spool_retention_eviction_handoff",
         "pass",
-        "small segment sizes rotated the spool; max_bytes and retention_ms evictions were "
-        "counted; handoff never exposed .part and the 10ms monitor never saw a handoff link "
-        "outlive its spool segment",
+        "retention_ms=1s evicted aged segments; handoff links were removed before the spool "
+        "segments and never exposed .part",
         {
             "segments_completed": retention.get("segments_completed"),
-            "budget_segments": retention["evicted"]["budget_segments"],
             "retention_segments": retention["evicted"]["retention_segments"],
-            **monitor_result,
+            "retention_bytes": retention["evicted"]["retention_bytes"],
+            **retention_monitor,
         },
     )
 
