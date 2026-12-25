@@ -204,6 +204,10 @@ WP0 默认按 UDS 设计；Broker 仅在 UDS 无法满足（如跨主机）时�
 | `filter_name` | `probe-uds` | filter 名 |
 | `routes` | Conn/HTTP/DNS/SSL/Files | stream 表 |
 
+注意：表里是**脚本常量名**（命令行用 `ProbeWriter::<name>=...` 覆盖）。
+`filter_config()` 会把 `socket_path` 映射为 filter `config` 表的键 `socket`；
+其余键名与常量名一致。`path` 字段即 connector 的 stream 名。
+
 ### 11.3 帧、线程、队列、丢弃、重连、半帧（实际行为）
 
 - 线协议与 §4 一致；补充冻结语义：`len` 指**后续 body 字节数**，不含 4 字节

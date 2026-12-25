@@ -59,7 +59,9 @@ function writer_config(): table[string] of string
 
 global counter: count = 0;
 
-function tick()
+# schedule only accepts events (ScheduleExpr resolves an EventHandlerPtr), so
+# this must be an event even though it is called on a timer.
+event tick()
 	{
 	++counter;
 	if ( counter == 5 )

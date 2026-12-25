@@ -595,11 +595,15 @@ void UdsClient::reader_loop(int fd, std::uint64_t generation) {
             fail("response_poll_failed", std::strerror(errno), true);
             return;
         }
-        if ((descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-            fail("response_hangup", "poll revents", true);
-            return;
-        }
+        // Drain readable bytes before acting on POLLHUP/POLLERR: Linux
+        // reports POLLIN|POLLHUP when the peer wrote a partial frame and then
+        // closed. Failing on the hangup first would lose those bytes and
+        // undercount half frames.
         if ((descriptor.revents & POLLIN) == 0) {
+            if ((descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                fail("response_hangup", "poll revents", true);
+                return;
+            }
             continue;
         }
 
@@ -781,7 +785,6 @@ void UdsClient::requeue_unacked_locked() {
     // (resend_ only holds payloads that had not been sent yet), so insert
     // them at the front to keep the original per-stream order.
     std::deque<std::string> requeued;
-    requeued.reserve(frames.size());
     for (auto& frame : frames) {
         requeued.push_back(std::move(frame.second));
         ++requeued_frames_;
