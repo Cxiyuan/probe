@@ -297,8 +297,13 @@ def test_apply_upstream_failure_keeps_the_old_target(paths: StorePaths) -> None:
 def test_apply_failure_during_replace_cleans_tmp_and_backup(
     paths: StorePaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def broken_replace(_src: object, _dst: object) -> None:
-        raise OSError(errno.EIO, "Input/output error")
+    real_replace = os.replace
+
+    def broken_replace(src: str, dst: str) -> None:
+        # 只让正式目标的 replace 失败：备份写入仍然要成功，才能验证失败后的清理。
+        if dst == str(paths.target):
+            raise OSError(errno.EIO, "Input/output error")
+        real_replace(src, dst)
 
     monkeypatch.setattr(os, "replace", broken_replace)
     with pytest.raises(UpstreamFailedError) as excinfo:
@@ -307,8 +312,24 @@ def test_apply_failure_during_replace_cleans_tmp_and_backup(
     assert excinfo.value.status == 502
     assert paths.target.read_bytes() == OLD
     assert list_names(paths.config_dir) == [".revisions", "probe.json"]
+    # 备份属于“本次新建”：replace 失败后必须被删掉，不能把半成品当成历史
     assert list_names(paths.revisions) == []
     assert list_names(paths.drafts) == []
+
+
+def test_apply_failure_while_writing_the_backup_leaves_no_empty_revision(
+    paths: StorePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken_replace(_src: str, _dst: str) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, "replace", broken_replace)
+    with pytest.raises(UpstreamFailedError):
+        build_store(paths, FakeRunner()).apply(NEW.decode())
+
+    assert paths.target.read_bytes() == OLD
+    assert list_names(paths.config_dir) == [".revisions", "probe.json"]
+    assert list_names(paths.revisions) == []
 
 
 def test_apply_creates_a_missing_target_without_a_backup(paths: StorePaths) -> None:

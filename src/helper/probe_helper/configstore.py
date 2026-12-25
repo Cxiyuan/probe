@@ -139,8 +139,14 @@ class ConfigStore:
     def apply(self, content: object, *, expected_revision: object = None) -> dict[str, Any]:
         """``config.apply``：校验通过才落盘，落盘前先备份旧内容。"""
 
-        raw = self._encode_content(content)
-        expected = self._optional_revision(expected_revision)
+        return self._apply_bytes(
+            self._encode_content(content),
+            self._optional_revision(expected_revision),
+        )
+
+    def _apply_bytes(self, raw: bytes, expected: str | None) -> dict[str, Any]:
+        """写路径本体：rollback 把备份字节直接交到这里，不重新编码/不再限长。"""
+
         with self._apply_lock():
             current = self._read_file(self._config_target)
             current_revision = "" if current is None else sha256_hex(current)
@@ -203,7 +209,7 @@ class ConfigStore:
             raise InvalidParamsError(
                 f"unknown revision {name}: no backup under {self._revisions_dir}"
             )
-        result = self.apply(content)
+        result = self._apply_bytes(content, None)
         result["rolled_back_from"] = name
         LOG.info(
             "config rolled back from=%s revision=%s previous=%s",
@@ -393,6 +399,7 @@ class ConfigStore:
             )
         self._ensure_dir(self._revisions_dir)
         directory = os.path.join(self._revisions_dir, revision)
+        directory_existed = os.path.isdir(directory)
         self._ensure_dir(directory)
         target = os.path.join(directory, REVISION_FILE)
         existing = self._read_file(target)
@@ -401,13 +408,20 @@ class ConfigStore:
             with contextlib.suppress(OSError):
                 os.utime(target, None)
             return target, False
-        self._write_atomic(
-            directory=directory,
-            name=REVISION_FILE,
-            content=content,
-            mode=_BACKUP_FILE_MODE,
-            chown=False,
-        )
+        try:
+            self._write_atomic(
+                directory=directory,
+                name=REVISION_FILE,
+                content=content,
+                mode=_BACKUP_FILE_MODE,
+                chown=False,
+            )
+        except BaseException:
+            if not directory_existed:
+                # 刚建的备份目录里什么都没有，别留一个空壳让 revisions 列表看着像有历史。
+                with contextlib.suppress(OSError):
+                    os.rmdir(directory)
+            raise
         return target, True
 
     def _list_revisions(self) -> list[dict[str, Any]]:
