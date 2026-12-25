@@ -182,11 +182,11 @@ rootfs、uid 10001、`--network none`；E8 另加 64 KiB tmpfs）。
 | Q | 坏 pcap（InitPcapFile 失败） | 文件被移入 `quarantine/` 并写 `quarantine.log` 审计；后续 d1 正常告警，容器存活。 |
 | R | 容器重启重放 | SIGTERM 退出码 **0**（stop 1.40 s）；2005 个 ready 文件全部重放，每 flow 恰好 +1（共 2005 条），无读者期间的 c1 恢复；重放前后同一 flow 的 `flow_id` 零重叠（§5 随机 hash_rand）；2007 条 alert 只有 **854** 个不同 `pcap_filename`（随调度波动）。 |
 | U | SIGUSR2 规则重载 | 转发到 Suricata 后日志出现 `rule reload complete`，容器存活，后续 f1 正常告警。 |
-| E5 | 同一进程双 EVE 输出（`unix_stream` + regular file） | **支持**。30 条 alert：UDS 30/30、文件 30/30，按 client port 各恰好一次；两输出 `flow_id` 一致；`-T` PASS；无 UDS 重连/丢弃告警；无额外 EVE 文件（仅 `eve-alert.json`）；文件 0644、属主 10001:10001；30 条在 1.0 s 内 drain。 |
-| E6 | 运行期换输出（改挂载配置 + SIGUSR2） | **不支持热切换**。SIGUSR2 只做规则重载（`rule reload complete`），输出不变：a2 仍走 UDS、`eve-hot-file.json` 未出现；停止（exit 0，0.96 s）后以 file-only 配置重启，a3 只进文件、UDS 无 → 换输出必须重启。旁证：`-r` 模式 unix-command 可用（socket 建立；`version`=8.0.8 RELEASE、`running-mode`=autofp、`capture-mode`=PCAP_FILE；镜像自带 `suricatasc`，`suricatasc -c version <socket>` 返回 `{"message":"8.0.8 RELEASE","return":"OK"}`）。 |
+| E5 | 同一进程双 EVE 输出（`unix_stream` + regular file） | **支持**。30 条 alert：UDS 30/30、文件 30/30，按 client port 各恰好一次；两输出 `flow_id` 一致；`-T` PASS；无 UDS 重连/丢弃告警；无额外 EVE 文件（仅 `eve-alert.json`）；文件 0644、属主 10001:10001；30 条在 0.81 s 内 drain。 |
+| E6 | 运行期换输出（改挂载配置 + SIGUSR2） | **不支持热切换**。SIGUSR2 只做规则重载（`rule reload complete`），输出不变：a2 仍走 UDS、`eve-hot-file.json` 未出现；停止（exit 0，1.01 s）后以 file-only 配置重启，a3 只进文件、UDS 无 → 换输出必须重启。旁证：`-r` 模式 unix-command 可用（socket 建立；`version`=8.0.8 RELEASE、`running-mode`=autofp、`capture-mode`=PCAP_FILE；镜像自带 `suricatasc`，`suricatasc -c version <socket>` 返回 `{"message":"8.0.8 RELEASE","return":"OK"}`）。 |
 | E7 | 文件 EVE 轮转（`rotate-interval`、外部 mover、reopen） | `rotate-interval: 2s` 只是**同文件名 append 重开**：无 mover 时 2 s 后 inode 不变、无新文件；外部 `rename` 成 `.1` 后下一次写入新建同名文件（新 inode），旧文件保留；`filemode: "0640"` 生效；`tail -F` 跟随 rename，3/3 端口各一次；`reopen-log-files`（返回 OK）与**直接发给 Suricata 进程**的 SIGHUP 都在下次写入重开。Suricata 不做自动命名/保留/删除；8.0.8 无按大小轮转。 |
 | E7c | 给容器 PID1 发 SIGHUP | entrypoint 只转发 TERM/INT/USR2；HUP 未转发、PID1 忽略，容器继续运行 → 轮转不要依赖 `docker kill -s HUP`。 |
-| E8 | 文件 EVE 写满 64 KiB tmpfs | 101 条 alert：文件侧接受 50 条后满（65536 B，含 1 条半行），首个 ENOSPC 记 1 条 `Error … No space left on device error while writing to …`，关闭汇总 `There were 51 output errors`；UDS 101/101 全收到，检测继续（ENOSPC 后新 alert 2.0 s 内送达），退出码 0。**文件侧丢事件，UDS/检测不受影响**。 |
+| E8 | 文件 EVE 写满 64 KiB tmpfs | 101 条 alert：文件侧接受 50 条后满（65536 B，含 1 条半行），首个 ENOSPC 记 1 条 `Error … No space left on device error while writing to …`，关闭汇总 `There were 51 output errors`；UDS 101/101 全收到，检测继续（ENOSPC 后新 alert 约 2.0 s 送达），退出码 0。**文件侧丢事件，UDS/检测不受影响**。 |
 
 源码级依据（8.0.8，`src/util-logopenfile.c`）：offline/pcap 模式下 Unix socket 写
 **不带 `MSG_DONTWAIT`**（阻塞写），live 模式才非阻塞；连接失败时
