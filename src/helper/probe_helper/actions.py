@@ -12,9 +12,12 @@
 * ``config.apply``/``config.rollback`` 不接受 path：正式落点固定 ``CONFIG_TARGET``，
   写入细节见 ``configstore.py``（DESIGN §7）。
 * ``version`` 只读：``probe --version`` 失败/超时不能把动作变成错误，
-  只回 ``probe_version=null`` + ``probe_error``（DESIGN §14.1）。
+  只回 ``probe_version=null`` + ``probe_error``（DESIGN §14.1）。stdout 与 stderr
+  走同一条 ``redact_secrets()`` 路径（版本字符串也可能带 token），且用更短的
+  超时预算（``min(subprocess_timeout, 3s)``），避免 BFF 的 10s 读超时先到。
 * ``upgrade.probe`` 本期是**骨架**：先做入参/路径/校验和/大小校验（错误码可测），
-  全部通过后才回 ``501``；不下载、不替换、不执行 artifact（DESIGN §14）。
+  全部通过后才回 ``501``；不下载、不替换、不执行 artifact，也不读 artifact 内容
+  （sha256 只校验格式；与 root-owned allowlist 的比对属于实现阶段，DESIGN §14）。
 """
 
 from __future__ import annotations
@@ -80,6 +83,9 @@ from .upgrade import (
 MAX_PATH_CHARS: Final = 4096
 # ``probe --version`` 只取第一行并截断：版本字符串不该能把帧撑大。
 MAX_PROBE_VERSION_CHARS: Final = 200
+# ``version`` 的独立超时预算：BFF 的读超时是 10s，helper 若也用 10s 只会先给 BFF
+# 一个 504；版本查询必须在 3s 内给出结果（DESIGN §14.1）。
+PROBE_VERSION_TIMEOUT_S: Final = 3.0
 # 失败时回传的 stderr 尾部长度（与其它动作的 512 字符一致）。
 _PROBE_ERROR_TAIL_CHARS: Final = 512
 _NO_OPTIONAL_PARAMS: Final[frozenset[str]] = frozenset()
@@ -440,7 +446,9 @@ class Actions:
 
         argv = [self._probe_bin, "--version"]
         try:
-            completed = self._run(argv, env=subprocess_env())
+            completed = self._run(
+                argv, env=subprocess_env(), timeout=self._probe_version_timeout()
+            )
         except ProtocolError as exc:
             # 超时/不可执行都不是 helper 故障：BFF 只展示“版本不可用”。
             return None, {"code": exc.code, "message": exc.message}
@@ -453,7 +461,10 @@ class Actions:
                     f"{stderr_tail[-_PROBE_ERROR_TAIL_CHARS:]}"
                 ),
             }
-        version = _first_text_line(completed.stdout or b"")
+        # stdout 与 stderr 同一条掩码路径：版本串由子进程输出，同样可能带 token。
+        version = redact_secrets(_first_text_line(completed.stdout or b""))[
+            :MAX_PROBE_VERSION_CHARS
+        ]
         if not version:
             return None, {
                 "code": "upstream_failed",
@@ -481,24 +492,37 @@ class Actions:
         real = resolve_artifact_path(artifact_path, base=self._updates_dir)
         size = validate_artifact_size(real, max_bytes=self._max_artifact_bytes)
         raise UnsupportedError(
-            "upgrade.probe artifact validation passed "
+            "upgrade.probe shape/size validated "
             f"({real}, {size} bytes, sha256={sha256}, "
-            f"restart={'true' if restart else 'false'}) but the replacement is not "
-            "implemented in this release (protocol fixed, release artifacts pending; "
-            "nothing was written)"
+            f"restart={'true' if restart else 'false'}) but content sha256/signature "
+            "not verified (allowlist check is implementation phase) and the "
+            "replacement is not implemented in this release (protocol fixed, release "
+            "artifacts pending; nothing was written)"
         )
+
+    def _probe_version_timeout(self) -> float:
+        """``version`` 的预算：不超过 ``HELPER_SUBPROCESS_TIMEOUT_S``，且不多于 3s。"""
+
+        return min(self._timeout_s, PROBE_VERSION_TIMEOUT_S)
 
     def _run(
         self,
         argv: Sequence[str],
         *,
         env: Mapping[str, str],
+        timeout: float | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
-        return execute(self._runner, argv, timeout=self._timeout_s, env=env)
+        return execute(
+            self._runner,
+            argv,
+            timeout=self._timeout_s if timeout is None else timeout,
+            env=env,
+        )
 
 
 __all__ = [
     "MAX_PROBE_VERSION_CHARS",
+    "PROBE_VERSION_TIMEOUT_S",
     "REGISTRY",
     "SPECS",
     "STDERR_TAIL_CHARS",

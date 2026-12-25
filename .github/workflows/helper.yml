@@ -43,7 +43,7 @@ jobs:
           set -euo pipefail
           tracked="$(git ls-files src/helper)"
           test -n "${tracked}"
-          bad="$(printf '%s\n' "${tracked}" | grep -vE '\.(py|md|toml|txt|service|sh)$' || true)"
+          bad="$(printf '%s\n' "${tracked}" | grep -vE '\.(py|md|toml|txt|service|conf|sh)$' || true)"
           if [ -n "${bad}" ]; then
             echo "unexpected tracked files under src/helper:" >&2
             echo "${bad}" >&2
@@ -91,6 +91,14 @@ jobs:
           grep -q '^RuntimeDirectory=probe-helper$' src/helper/deploy/probe-helper.service
           grep -q '^RestrictAddressFamilies=AF_UNIX$' src/helper/deploy/probe-helper.service
           grep -q '^ProtectSystem=strict$' src/helper/deploy/probe-helper.service
+          # 主单元默认不放开 probe_bin 目录；升级写权限只能来自 drop-in（DESIGN §14.5）。
+          grep -q '^ReadWritePaths=/xbits/etc /run$' src/helper/deploy/probe-helper.service
+          if grep -qE '^ReadWritePaths=.*(^|[[:space:]])/usr/local/bin([[:space:]]|$)' \
+              src/helper/deploy/probe-helper.service; then
+            echo "the main unit must not grant write access to /usr/local/bin" >&2
+            exit 1
+          fi
+          grep -q '^ReadWritePaths=/usr/local/bin$' src/helper/deploy/probe-helper-upgrade.conf
           echo "privilege guard passed"
 
       - name: Setup Python

@@ -5,7 +5,12 @@
 下一期（设计见 DESIGN §14）。本模块只做校验：
 
 * 不写盘、不创建目录、不执行 artifact、不产生任何子进程；
-* 不下载：artifact 必须由外部（BFF/运维）预先落盘到 ``UPDATES_DIR``；
+* 不下载：artifact 必须由 **root / 运维**预先落盘到 ``UPDATES_DIR``（`0700 root:root`）；
+  BFF 不写这个目录，也不接受 URL；
+* 不读 artifact 内容：``sha256`` 参数只校验格式。实现期的判据是**运维提供的
+  root-owned allowlist**（``updates/allowlist.json``，`0600 root:root`）：artifact 的
+  内容哈希必须命中 allowlist 才允许替换，RPC 入参的 ``sha256`` 只是“请求方声明”；
+  签名 / 受控上传列为未来项（DESIGN §14.5）。本期 501 不下载也不读 allowlist；
 * 路径纪律与 ``validate_config_path`` 同构：先 ``realpath`` 再判前缀，``..`` 直接
   拒绝，末段符号链接也拒绝（升级会执行这个文件，内容寻址的 artifact 不该是别名）。
 
@@ -27,13 +32,28 @@ from .settings import MAX_ARTIFACT_BYTES, MAX_ARTIFACT_PATH_CHARS, UPDATES_DIR
 
 _SHA256_PATTERN: Final = re.compile(r"\A[0-9a-f]{64}\Z")
 _CONTROL_CHARS: Final = ("\x00", "\n", "\r", "\t")
+# 运维维护的“允许升级到哪些 artifact”清单：实现在 ``UPDATES_DIR`` 内，
+# ``0600 root:root``，由 root/运维写入，BFF 不可写。本期 501 不读它；
+# 导出常量 + ``allowlist_path()`` 是为了让部署、verify-helper.sh 与测试用同一个名字。
+ALLOWLIST_NAME: Final = "allowlist.json"
+
+
+def allowlist_path(base: str = UPDATES_DIR) -> str:
+    """返回 ``<updates>/allowlist.json``：实现期“内容 sha256 是否被允许”的唯一判据。
+
+    本期只钉名字/位置：``upgrade.probe`` 固定 501，不下载、不读 allowlist、不比对
+    artifact 内容哈希。部署侧（DESIGN §14.5）要求该文件 ``0600 root:root``。
+    """
+
+    return os.path.join(base, ALLOWLIST_NAME)
 
 
 def validate_sha256(raw: object) -> str:
     """``sha256`` 必须是 64 位小写 hex：大写/短/长/非字符串都是 400 ``invalid_params``。
 
     本期只校验**格式**：内容是 64 MiB 的 artifact，比对哈希属于实现阶段（DESIGN §14），
-    骨架不在 501 之前做一次没有后续动作的整文件读。
+    骨架不在 501 之前做一次没有后续动作的整文件读。实现期的比对判据是 root-owned
+    ``updates/allowlist.json``（``allowlist_path()``），而不是这个 RPC 入参。
     """
 
     if not isinstance(raw, str):
@@ -105,6 +125,8 @@ def validate_artifact_size(real: str, *, max_bytes: int = MAX_ARTIFACT_BYTES) ->
 
 
 __all__ = [
+    "ALLOWLIST_NAME",
+    "allowlist_path",
     "resolve_artifact_path",
     "validate_artifact_shape",
     "validate_artifact_size",

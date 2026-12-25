@@ -5,6 +5,8 @@
 #   0. helper --check 自检（socket 路径、probe 二进制、属组、动作清单、开关）；
 #   a. systemd 单元状态与加固项（User/Group/ProtectSystem/RestrictAddressFamilies/
 #      CapabilityBoundingSet/MemoryDenyWriteExecute/SystemCallFilter/ReadWritePaths）；
+#      HELPER_ALLOW_UPGRADE=1 时额外要求升级 drop-in 存在且 ReadWritePaths 含
+#      probe_bin 同目录（默认 501 不要求，DESIGN §14.5）；
 #   b. /run/probe-helper.sock 的存在性、类型与 `0660 root:<allowed_gid>`；
 #   b2. 文件属主（配置 0640 root:<HELPER_CONFIG_GROUP>、.revisions/drafts 0700 root）；
 #   c. SO_PEERCRED：以 --user 身份 ping 成功，未授权身份被拒；
@@ -14,7 +16,8 @@
 #   g. --apply-test：备份 → 用同样内容 apply → 校验 revision/备份（可选）；
 #   h. --restart-test：经 helper 重启 probe（开关关闭时直连 systemctl）→ health（可选）；
 #   i. journalctl 最近 50 行的 traceback/EPERM（提示性，不判失败）；
-#   j. version / upgrade 骨架（T-41）：版本清单可读，upgrade.probe 本期固定 501。
+#   j. version / upgrade 骨架（T-41）：版本清单可读，upgrade.probe 本期固定 501；
+#      升级目录 0700 root:root 与 root-owned allowlist.json 0600（本期只检查不下载）。
 #
 # 默认只读：不调用 config.apply / system.restart_probe。危险动作必须显式传
 # --apply-test / --restart-test，并在终端里二次输入确认词（--yes 跳过确认，
@@ -74,6 +77,7 @@ APPLY_ENABLED=""
 RESTART_ENABLED=""
 UPGRADE_ENABLED=""
 UPDATES_DIR_CHECK=""
+UPGRADE_DROPIN_NAME=10-probe-helper-upgrade.conf
 ALLOW_ROOT=""
 ROOT_ALLOWED=1
 CHECK_JSON=""
@@ -773,6 +777,77 @@ assert_prop_set() {
     fi
 }
 
+# 把一行 ReadWritePaths 的值归一化成单个空格分隔的路径串。
+normalize_paths() {
+    printf '%s' "$1" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'
+}
+
+# 默认只写 /xbits/etc 与 /run；启用升级时 drop-in 会追加 probe_bin 同目录。
+expected_readwrite_paths() {
+    if [ "$UPGRADE_ENABLED" = "true" ]; then
+        printf '/xbits/etc /run %s' "$(dirname "$PROBE_BIN")"
+    else
+        printf '/xbits/etc /run'
+    fi
+}
+
+# 启用升级时：drop-in 必须存在、ReadWritePaths（生效值）含 probe_bin 同目录，
+# 而主单元文件不得自行放开该目录（DESIGN §14.4/§14.5）。
+check_upgrade_dropin() {
+    local fragment="$1"
+    local probe_dir dropin rw line value found=0
+    probe_dir=$(dirname "$PROBE_BIN")
+    dropin="/etc/systemd/system/$UNIT.d/$UPGRADE_DROPIN_NAME"
+    if [ "$UPGRADE_ENABLED" != "true" ]; then
+        skip "升级 drop-in（HELPER_ALLOW_UPGRADE=${UPGRADE_ENABLED:-<未知>}）：本期 501 不写 probe_bin，不要求"
+        return 0
+    fi
+    note "HELPER_ALLOW_UPGRADE=1：升级暂存需要 $probe_dir 可写（ProtectSystem=strict 下默认只读）"
+    if [ -f "$dropin" ]; then
+        pass "升级 drop-in 存在：$dropin"
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                ReadWritePaths=*)
+                    value=$(normalize_paths "${line#ReadWritePaths=}")
+                    ;;
+                *) continue ;;
+            esac
+            case " $value " in
+                *" $probe_dir "*) found=1 ;;
+            esac
+        done < "$dropin"
+        if [ "$found" -eq 1 ]; then
+            pass "升级 drop-in 的 ReadWritePaths 含 probe_bin 目录 $probe_dir"
+        else
+            fail "升级 drop-in 的 ReadWritePaths 不含 $probe_dir（改这一行或用 --probe-bin 对齐）"
+        fi
+    else
+        fail "缺少升级 drop-in：$dropin（启用 HELPER_ALLOW_UPGRADE 前必须安装 deploy/probe-helper-upgrade.conf）"
+    fi
+    rw=$(show_prop "$UNIT" ReadWritePaths)
+    case " $(normalize_paths "$rw") " in
+        *" $probe_dir "*) pass "生效的 systemd ReadWritePaths 含 $probe_dir" ;;
+        *)
+            fail "生效的 systemd ReadWritePaths 不含 $probe_dir（实际 '${rw:-<空>}'）：drop-in 未安装、未 daemon-reload 或未重启"
+            ;;
+    esac
+    if [ -n "$fragment" ] && [ -f "$fragment" ]; then
+        # 主单元文件不得自己放开 probe_bin 目录（写权限只能来自 drop-in）。
+        local main_hits=""
+        main_hits=$(grep -E '^ReadWritePaths=' "$fragment" 2>/dev/null \
+            | sed 's/^ReadWritePaths=//' | tr '[:space:]' '\n' \
+            | grep -cx -- "$probe_dir" || true)
+        if [ "${main_hits:-0}" -gt 0 ]; then
+            fail "主单元文件自行放开了 $probe_dir 写权限（应只放在升级 drop-in 里）"
+        else
+            pass "主单元文件未放开 $probe_dir（写权限只由 drop-in 追加）"
+        fi
+    fi
+    note "drop-in 会让 systemd-analyze security 的暴露面分数变差（多一个可写目录）；"
+    note "只在启用升级的机器上装，不要跟主单元一起默认下发（systemd-analyze security $UNIT）。"
+    return 0
+}
+
 check_unit() {
     section "a. systemd 单元与加固"
     local state load
@@ -796,7 +871,7 @@ check_unit() {
     assert_prop_eq "SystemCallFilter" "@system-service" "$(show_prop "$UNIT" SystemCallFilter)"
     assert_prop_set "CapabilityBoundingSet" "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER" \
         "$(show_prop "$UNIT" CapabilityBoundingSet)"
-    assert_prop_set "ReadWritePaths" "/xbits/etc /run" "$(show_prop "$UNIT" ReadWritePaths)"
+    assert_prop_set "ReadWritePaths" "$(expected_readwrite_paths)" "$(show_prop "$UNIT" ReadWritePaths)"
 
     local fragment expected_line missing=""
     fragment=$(show_prop "$UNIT" FragmentPath)
@@ -828,6 +903,7 @@ EOF
     else
         fail "unit 文件缺少加固指令：$missing"
     fi
+    check_upgrade_dropin "$fragment"
 
     local shipped=""
     if [ -n "$UNIT_FILE" ]; then
@@ -1521,11 +1597,13 @@ check_version() {
     fi
 
     # upgrade.probe 本期固定 501：开关关闭时“开关先于文件系统”（越界路径也回 501）。
-    local sha_sentinel="" params=""
+    local updates_dir state_dir sha_sentinel="" params=""
+    updates_dir=${UPDATES_DIR_CHECK:-/var/lib/probe-helper/updates}
+    state_dir=$(dirname "$updates_dir")
     printf -v sha_sentinel '%064d' 0
     params=$("$PYTHON" -c 'import json, sys
 print(json.dumps({"artifact_path": sys.argv[1], "sha256": sys.argv[2]}))' \
-        /var/lib/probe-helper/updates/verify-missing-artifact "$sha_sentinel")
+        "$updates_dir/verify-missing-artifact" "$sha_sentinel")
     if [ "$UPGRADE_ENABLED" = "true" ]; then
         assert_helper_error "upgrade.probe 缺失 artifact → path_not_allowed（开关已开，本期仍 501）" \
             upgrade.probe "$params" path_not_allowed
@@ -1534,17 +1612,46 @@ print(json.dumps({"artifact_path": sys.argv[1], "sha256": sys.argv[2]}))' \
             upgrade.probe "$params" unsupported
     fi
 
-    if [ -d /var/lib/probe-helper ]; then
-        local state_mode=""
-        state_mode=$(stat -c '%a %U %G %n' /var/lib/probe-helper/updates 2>/dev/null || true)
-        if [ "$state_mode" = "700 root root /var/lib/probe-helper/updates" ]; then
-            pass "updates 目录权限 0700 root:root"
+    if [ ! -d "$updates_dir" ]; then
+        if [ "$UPGRADE_ENABLED" = "true" ]; then
+            fail "HELPER_ALLOW_UPGRADE=1 但升级目录缺失：$updates_dir（0700 root:root，DESIGN §14.5）"
         else
-            warn "/var/lib/probe-helper/updates 权限不符合 0700 root:root（本期 upgrade.probe 不写盘，不硬失败）"
-            note "实际：${state_mode:-<缺失>}"
+            note "未安装 $state_dir（升级实现阶段再创建也是合法的）"
         fi
+        return 0
+    fi
+    local state_mode=""
+    state_mode=$(stat -c '%a %U %G' "$updates_dir" 2>/dev/null || true)
+    if [ "$state_mode" = "700 root root" ]; then
+        pass "updates 目录权限 0700 root:root（$updates_dir）"
+    elif [ "$UPGRADE_ENABLED" = "true" ]; then
+        fail "updates 目录权限：期望 0700 root:root，实际 ${state_mode:-<缺失>}（$updates_dir）"
     else
-        note "未安装 /var/lib/probe-helper（升级实现阶段再创建也是合法的）"
+        warn "updates 目录权限不符合 0700 root:root（本期 upgrade.probe 不写盘，不硬失败）"
+        note "实际：${state_mode:-<缺失>}（$updates_dir）"
+    fi
+
+    # 信任根：内容 sha256 的判据是 root/运维维护的 allowlist.json（0600 root:root），
+    # 不是 RPC 入参的 sha256。本期 501 不读它、也不下载；启用升级前必须存在。
+    local allowlist="$updates_dir/allowlist.json"
+    if [ -f "$allowlist" ]; then
+        local allow_mode allow_uid allow_gid
+        allow_mode=$(stat -c '%a' "$allowlist" 2>/dev/null || true)
+        allow_uid=$(stat -c '%u' "$allowlist" 2>/dev/null || true)
+        allow_gid=$(stat -c '%g' "$allowlist" 2>/dev/null || true)
+        if [ "$allow_mode" = "600" ] && [ "$allow_uid" = "0" ] && [ "$allow_gid" = "0" ]; then
+            pass "allowlist.json 0600 root:root（$allowlist）"
+        elif [ "$UPGRADE_ENABLED" = "true" ]; then
+            fail "allowlist.json 权限：期望 0600 root:root，实际 ${allow_mode:-?} uid=$allow_uid gid=$allow_gid"
+        else
+            warn "allowlist.json 权限不符合 0600 root:root（本期 501 不读；实现期是硬要求）"
+            note "实际：${allow_mode:-?} uid=$allow_uid gid=$allow_gid（$allowlist）"
+        fi
+    elif [ "$UPGRADE_ENABLED" = "true" ]; then
+        fail "启用升级但缺少 root-owned allowlist：$allowlist（0600 root:root，DESIGN §14.5）"
+        note "升级只允许 allowlist 里的内容 sha256；BFF 不写 updates/，也不提供这个文件。"
+    else
+        skip "allowlist.json 不存在：$allowlist（本期 501 不读；启用升级前由 root/运维创建 0600 root:root）"
     fi
     return 0
 }

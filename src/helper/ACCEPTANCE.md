@@ -97,7 +97,7 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
 | HA-04 | `systemctl is-active probe-helper.service` = `active`，`LoadState=loaded` | 脚本 a |
-| HA-05 | `systemctl show` 的 `User=root`、`Group=root`、`ProtectSystem=strict`、`RestrictAddressFamilies=AF_UNIX`、`MemoryDenyWriteExecute=yes`、`SystemCallFilter=@system-service`、`CapabilityBoundingSet={CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER}`、`ReadWritePaths={/xbits/etc,/run}` | 脚本 a |
+| HA-05 | `systemctl show` 的 `User=root`、`Group=root`、`ProtectSystem=strict`、`RestrictAddressFamilies=AF_UNIX`、`MemoryDenyWriteExecute=yes`、`SystemCallFilter=@system-service`、`CapabilityBoundingSet={CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER}`、`ReadWritePaths={/xbits/etc,/run}`（默认部署）；`HELPER_ALLOW_UPGRADE=1` 时额外要求：升级 drop-in `/etc/systemd/system/probe-helper.service.d/10-probe-helper-upgrade.conf` 存在、其 `ReadWritePaths=` 与生效值都包含 `dirname(probe_bin)`，且主单元文件没自行放开该目录（默认 501 时这三项 SKIP） | 脚本 a（`check_upgrade_dropin`） |
 | HA-06 | 线上单元文件（`FragmentPath`）含 10 条加固指令；与仓库副本逐字节一致（不一致为 WARN，需说明差异） | 脚本 a + `src/helper/deploy/probe-helper.service` |
 | HA-07 | 重启后加固项仍然生效（systemd 解析的不是旧 drop-in） | 人工：`systemctl cat probe-helper` + 脚本 a |
 
@@ -141,14 +141,16 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 
 本期**没有**任何替换 `/usr/local/bin/probe` 的路径：`upgrade.probe` 只做只读校验后
 返回 `501 unsupported`（DESIGN §14）。因此下面全部条目都不会写二进制。
+启用升级时需要额外装 drop-in（HA-05/HA-28）；本期默认部署不装、不放开任何写权限。
 
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
-| HA-24 | `version` 动作返回 `helper_version`/`probe_bin`/`probe_version`/`probe_error`/`socket`/`actions`/`upgrade_enabled`；`probe --version` 失败/超时/空输出时动作**仍成功**（`probe_version=null` + `probe_error.code`），且不改任何文件 | 脚本 section `j` + `tests/test_version_upgrade.py` |
-| HA-25 | `upgrade.probe` 默认（`HELPER_ALLOW_UPGRADE=0`）回 `501 unsupported`，不产生子进程、不写盘；开关打开后**仍是 501**（message 含“not implemented / nothing was written”） | `tests/test_version_upgrade.py` |
+| HA-24 | `version` 动作返回 `helper_version`/`probe_bin`/`probe_version`/`probe_error`/`socket`/`actions`/`upgrade_enabled`；`probe --version` 用 `min(HELPER_SUBPROCESS_TIMEOUT_S, 3s)` 的短预算（不拖到 BFF 10s 超时）；失败/超时/空输出时动作**仍成功**（`probe_version=null` + `probe_error.code`），且不改任何文件；stdout 与 stderr 同样过密钥掩码 | 脚本 section `j` + `tests/test_version_upgrade.py` |
+| HA-25 | `upgrade.probe` 默认（`HELPER_ALLOW_UPGRADE=0`）回 `501 unsupported`，不产生子进程、不写盘；开关打开后**仍是 501**，message 必须同时含“shape/size validated”与“content sha256/signature not verified / not implemented / nothing was written”，**不包含**“artifact validation passed” | `tests/test_version_upgrade.py` |
 | HA-26 | `upgrade.probe` 入参错误码：`sha256` 非 64 位小写 hex / 非字符串 / `restart` 非布尔 / 空 artifact / > 64 MiB → `invalid_params`（400）；相对路径、`..`、realpath 越界、末段符号链接、目录本身、文件缺失 → `path_not_allowed`（400） | `tests/test_version_upgrade.py` |
 | HA-27 | `--check` 含 `versions`/`upgrade` 段与 `upgrade_enabled`：`versions.probe_version=null`、`upgrade.implemented=false`、`unsupported_actions=["upgrade.probe"]`；不创建升级目录、不调用 probe | `tests/test_check.py` + 脚本 section `0` |
-| HA-28 | 部署侧（人工）：`/var/lib/probe-helper/{updates,releases}` 由部署创建为 `0700 root:root`；把 `/var/lib/probe-helper` 加进 unit 的 `ReadWritePaths` 属于**实现阶段**（DESIGN §14.5），本期不加 | 人工（`stat -c '%a %U %G'`） |
+| HA-28 | 部署侧（人工）：`/var/lib/probe-helper/{updates,releases}` 由部署创建为 `0700 root:root`；启用升级（`HELPER_ALLOW_UPGRADE=1`）必须先安装 `deploy/probe-helper-upgrade.conf` 并 `daemon-reload` + 重启（否则暂存 `open()` 会 `EROFS`，DESIGN §14.4/§14.5）；主单元文件不加写权限，默认部署不装 drop-in | 脚本 a/j + `src/helper/deploy/probe-helper-upgrade.conf` |
+| HA-29 | 信任根：`/var/lib/probe-helper/updates/allowlist.json` 必须是 `0600 root:root`，由 **root/运维**维护，**BFF 不写**该目录；本期只检查存在与权限（501 不下载、不读 allowlist、不比对 artifact 内容 sha256），启用升级时缺失/权限不符直接 FAIL，默认 501 时 SKIP/WARN | 脚本 j + `tests/test_version_upgrade.py`（`allowlist_path()` 与“本期零 `open`”） |
 
 ## 3. 预期输出（摘要）
 
@@ -171,13 +173,14 @@ probe-helper 真机验收（T-38）
 [PASS] unit probe-helper.service is-active=active
 [PASS] systemd ProtectSystem=strict
 [PASS] systemd CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+[SKIP] 升级 drop-in（HELPER_ALLOW_UPGRADE=false）：本期 501 不写 probe_bin，不要求
 ...
 == c. SO_PEERCRED 鉴权 ==
 [PASS] 以 probe-ui ping 成功（version=0.1.0）
 [PASS] 以 nobody 连接被 socket 模式 0660 拒绝（DAC：EACCES/EPERM）
 ...
 == 汇总 ==
-PASS 31  FAIL 0  WARN 1  SKIP 4
+PASS 32  FAIL 0  WARN 1  SKIP 5
 ```
 
 未开 `--restart-test` 时 `restart_enabled=false` 与 `skip` 是预期；WARN 需按
@@ -343,21 +346,36 @@ stderr 一行 `error: ...`，逐项对照：
 /opt/probe-helper/venv/bin/probe-helper --check | jq '.versions, .upgrade, .unsupported_actions'
 # 真实 probe 的版本输出：helper 的 version 动作跑的就是这一条
 /usr/local/bin/probe --version; echo "exit=$?"
-# 本期不应出现 /var/lib/probe-helper（实现阶段才会加进 ReadWritePaths）
+# 默认部署：主单元只写 /xbits/etc 与 /run，不装升级 drop-in
 systemctl show probe-helper.service -p ReadWritePaths --no-pager
 ls -ld /var/lib/probe-helper /var/lib/probe-helper/updates 2>&1 || true
+ls -l /var/lib/probe-helper/updates/allowlist.json 2>&1 || true
+# 启用升级（HELPER_ALLOW_UPGRADE=1）时必须看到 drop-in 且 ReadWritePaths 含 probe 目录
+systemctl cat probe-helper.service | sed -n '/systemd\/system.*\.d/,/^$/p'
+systemd-analyze security probe-helper.service | tail -n 5
 ```
 
 - `versions.probe_version` 为空且 `probe_error.code=upstream_failed`：probe `--version`
   非 0 退出或没有输出（例如装了个不认 `--version` 的旧二进制）。`--check` 的
   `probe.bin` 只校验“存在 + 可执行”，不会跑它。
-- `probe_error.code=upstream_timeout`：probe 在 `HELPER_SUBPROCESS_TIMEOUT_S`（默认 10s）
-  内没有返回；这不影响 `version` 动作本身成功。
-- `upgrade.probe → 501 unsupported` 是**本期预期**（DESIGN §14）：message 会区分
-  “开关关闭（`HELPER_ALLOW_UPGRADE=0`）”与“校验通过但未实现（pending release artifacts）”。
+- `probe_error.code=upstream_timeout`：probe 在
+  `min(HELPER_SUBPROCESS_TIMEOUT_S, 3s)`（默认 3s）内没有返回；这不影响 `version`
+  动作本身成功，也保证 BFF 的 10s 读超时不会先到（否则前端只能看到 504）。
+- `upgrade.probe → 501 unsupported` 是**本期预期**（DESIGN §14）：开关关闭时 message 是
+  “upgrade.probe is disabled; set HELPER_ALLOW_UPGRADE=1”；开关打开时是
+  “shape/size validated … content sha256/signature not verified … not implemented …
+  nothing was written”——两种都不代表已经验签/验哈希。
 - `path_not_allowed`：artifact 不在 `/var/lib/probe-helper/updates/`、末段是符号链接、
   不是普通文件或不存在。`invalid_params`：`sha256` 不是 64 位小写 hex、`restart` 非布尔、
   文件为空或超过 64 MiB。
+- 启用升级后报 `path_not_allowed` / 升级实现阶段报 `EROFS`：先查 drop-in。
+  `HELPER_ALLOW_UPGRADE=1` 但暂存 `open()` 得到 `EROFS`，说明
+  `/etc/systemd/system/probe-helper.service.d/10-probe-helper-upgrade.conf` 没装、
+  没 `daemon-reload` 或没重启；`ReadWritePaths` 必须是 `dirname(HELPER_PROBE_BIN)`。
+  脚本 section `a` 会把这三项分开报；`systemd-analyze security` 的 writable-path
+  项会因 drop-in 变差，这是预期代价（DESIGN §14.5）。
+- 信任根：`allowlist.json` 必须 `0600 root:root` 且由 root/运维维护；**BFF 不写**
+  `updates/`。本期 501 不读它、不下载、不比对内容 sha256（DESIGN §14.5/§14.7）。
 - **不要在验收机上为了“试试升级”而真的替换** `/usr/local/bin/probe`：本期没有任何
   替换路径；出现替换行为说明跑的不是本版本。
 
@@ -414,6 +432,8 @@ curl -fsS -X POST -b cookie.txt -H 'X-CSRF-Token: ...' \
 | probe `/api/v1/health` | 不跑 | 不跑 | ✅ 脚本 h（一次性机） |
 | `version` 动作（`probe --version`） | 不跑 | ✅ pytest（fake runner）+ socket 冒烟 | ✅ 脚本 j（真实 probe） |
 | `upgrade.probe` 参数校验与 501 | 不跑 | ✅ pytest（临时目录，不写盘） | ✅ 脚本 j（开关关闭时 501） |
+| 升级 drop-in / `ReadWritePaths` 含 probe 目录 | 不跑 | 不跑（需真实 systemd） | ✅ 脚本 a（仅 `HELPER_ALLOW_UPGRADE=1`） |
+| `updates/` 0700 root:root 与 `allowlist.json` 0600 root:root | 不跑 | 不跑（需真实 root） | ✅ 脚本 j（只检查，不下载/不读内容） |
 | 真实替换 `/usr/local/bin/probe` | 不跑 | 不跑（未实现） | 不跑（未实现） |
 
 说明：`.github/workflows/helper.yml` 只做脚本语法与既有质量门禁，

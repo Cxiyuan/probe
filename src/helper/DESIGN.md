@@ -329,6 +329,7 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
 ├─ DESIGN.md
 ├─ ACCEPTANCE.md                   # T-38 验收清单/排查/结果记录
 ├─ deploy/probe-helper.service
+├─ deploy/probe-helper-upgrade.conf  # 启用升级时才安装的 drop-in（§14.5）
 ├─ deploy/verify-helper.sh         # T-38 真机验收脚本（root 运行，默认只读）
 └─ venv/                           # 只装标准库包，无第三方运行时依赖
 /etc/probe-helper/env              # EnvironmentFile=-，仅 root 可读
@@ -339,7 +340,9 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
 /xbits/etc/probe.json              # 唯一可写落点：0640 root:probe
 /xbits/etc/.revisions/<sha256>/    # 0700，备份 probe.json（0600），保留最新 20 个
 /var/lib/probe-helper/             # 升级骨架（T-41）：部署创建，0700 root:root
-├─ updates/                        # 0700，BFF/运维落盘的 artifact（helper 只读）
+├─ updates/                        # 0700 root:root，root/运维落盘 artifact（helper 只读）
+│  ├─ allowlist.json               # 0600 root:root，允许升级的内容 sha256（信任根，§14.5）
+│  └─ probe-<version>-<arch>       # 名字随意，只认内容；末段不得是符号链接
 └─ releases/                       # 0700，实现期写旧二进制备份（本期不写）
 ```
 
@@ -352,7 +355,12 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
 
 升级目录 `/var/lib/probe-helper/{updates,releases}` 也由部署创建
 （`install -d -m 0700 -o root -g root`），helper **不创建**它们；目录缺失时
-`upgrade.probe` 的路径校验会回 `path_not_allowed`（§14.5）。
+`upgrade.probe` 的路径校验会回 `path_not_allowed`（§14.5）。artifact 与
+`allowlist.json`（`0600 root:root`）**只由 root/运维落盘**，BFF 不写这个目录。
+
+启用升级（`HELPER_ALLOW_UPGRADE=1`）前必须额外安装 drop-in
+（`deploy/probe-helper-upgrade.conf` → `/etc/systemd/system/probe-helper.service.d/`），
+主单元文件本身保持只读路径集合不变（§14.5）。
 
 真机验收：`sudo /opt/probe-helper/deploy/verify-helper.sh` 只做只读检查；
 完整验收（含 `config.apply` 写路径与 `system.restart_probe`）只在一次性验收机加
@@ -393,7 +401,7 @@ systemd 加固与理由：
 | 指令 | 理由 |
 | --- | --- |
 | `User=root` | 唯一需要特权的动作（写 `/xbits/etc`、`systemctl restart`） |
-| `ProtectSystem=strict` + `ReadWritePaths=/xbits/etc /run` | 除配置与 socket 外全只读；`/etc`、`/usr` 不可写。升级目录（`/var/lib/probe-helper`）**本期不加入**：`upgrade.probe` 是 501、不写盘，而 `ReadWritePaths=` 指向不存在的目录会让 unit 起不来；实现阶段按 §14.5 改成 `-/var/lib/probe-helper` |
+| `ProtectSystem=strict` + `ReadWritePaths=/xbits/etc /run` | 除配置与 socket 外全只读；`/etc`、`/usr` 不可写。升级目录（`/var/lib/probe-helper`）与 probe_bin 目录（`/usr/local/bin`）**都不在主单元里**：`upgrade.probe` 是 501、不写盘，而 `ReadWritePaths=` 指向不存在的目录会让 unit 起不来。启用升级的机器才安装 `deploy/probe-helper-upgrade.conf`（drop-in 追加 `ReadWritePaths=<probe_bin 目录>`，§14.4）|
 | `ProtectHome=yes` / `PrivateTmp=yes` | 不碰用户目录，tmp 私有 |
 | `ReadOnlyPaths=/opt/probe-helper` | 代码目录不可被自己改写 |
 | `RestrictAddressFamilies=AF_UNIX` | 不监听、不外连；`systemctl` 也只走 UNIX socket |
@@ -418,7 +426,7 @@ systemd 加固与理由：
 | apply 并发 | `flock(LOCK_EX)` 串行化（revisions 也拿同一把锁）；等不到 → 409 `apply_busy`，不做队列/重试 |
 | 日志注入/泄密 | 不记录请求原文与配置正文；stderr 只留尾部并截断，回传前按行掩码 token/secret/password/api_key；备份路径只含 sha256 |
 | 重放 | 无状态；validate/ping/version 幂等；apply 用 `expected_revision` 做乐观并发，restart 由 BFF 会话 + CSRF 控制（T-38） |
-| 升级 artifact 投毒 | 只接受已落盘的本地文件（不下载、不接受 URL），路径限定常量目录、末段不得是符号链接、大小 ≤ 64 MiB；`sha256` 必须 64 位小写 hex，实现阶段的“哈希不匹配即拒绝”写成提交点之前的硬失败（§14.4） |
+| 升级 artifact 投毒 | 只接受**已由 root/运维落盘**的本地文件（不下载、不接受 URL、**BFF 不写 updates/**），路径限定常量目录、末段不得是符号链接、大小 ≤ 64 MiB；`sha256` 必须 64 位小写 hex。实现期的内容哈希判据是 root-owned `updates/allowlist.json`（`0600 root:root`）而不是 RPC 入参，“哈希不命中 allowlist 即拒绝”写成提交点之前的硬失败；签名/受控上传列为未来项（§14.4/§14.5） |
 
 ## 11. 模块结构
 
@@ -435,13 +443,14 @@ src/helper/
 │  ├─ peer.py                 # SO_PEERCRED 读取 + PeerPolicy（可注入）
 │  ├─ errors.py               # 动作层错误类型（code/status 与 protocol 对齐）
 │  ├─ proc.py                 # 唯一的子进程出口（list argv / 白名单 env / 超时）
-│  ├─ upgrade.py              # 升级骨架（T-41）：artifact 路径/校验和/大小校验（只读）
+│  ├─ upgrade.py              # 升级骨架（T-41）：artifact 路径/校验和/大小校验 + allowlist 位置（只读）
 │  ├─ configstore.py          # 草稿校验、原子 apply、备份/revision、rollback、flock
 │  ├─ actions.py              # 白名单 registry、路径校验、restart、动作分派
 │  └─ server.py               # 单线程 selectors accept 循环、socket 权限
 ├─ tests/                     # 不需要 root：临时 socket、注入 peer、mock subprocess
 └─ deploy/
    ├─ probe-helper.service
+   ├─ probe-helper-upgrade.conf  # 启用升级时才安装的 drop-in（追加 probe_bin 目录的写权限）
    └─ verify-helper.sh        # T-38 真机验收脚本
 ```
 
@@ -452,7 +461,8 @@ T-37 拆出的三个模块：`proc.py` 让“只有一个子进程出口”成�
 guard 只扫它）；`errors.py` 让 `actions` 与 `configstore` 不互相 import；`configstore.py`
 把写路径从动作分派里隔离出来，可以用构造参数注入临时目录做完整测试。
 T-41 新增 `upgrade.py`：artifact 的路径/校验和/大小校验与“本期 501”分开，
-`actions.py` 只负责“纯内存形态 → 开关 → 文件系统”的顺序（§14.2）。
+`actions.py` 只负责“纯内存形态 → 开关 → 文件系统”的顺序（§14.2）；
+`upgrade.allowlist_path()` 只固定信任根的位置（本期不读）。
 
 ## 12. 测试与 CI
 
@@ -467,12 +477,15 @@ T-41 新增 `upgrade.py`：artifact 的路径/校验和/大小校验与“本期
 | `test_config_store.py` | validate_content 成功/exit2/异常退出/超时/临时文件清理、content 边界（帧推导上限、UTF-8 字节计数）、apply（校验→备份→原子替换→`0640`/`0600`/`0700`、revision 语义）、expected_revision 冲突（含 `""` 首次/再次写）、非法内容不动目标、replace 失败清理、目录 fsync EIO 保留旧备份、replace 后 prune 失败只告警（`current=None` 首写与有 current 两种场景，`UpstreamFailedError`/`OSError` 都覆盖，QA S1）、配置目录缺失不自动创建、符号链接/目录/超大目标拒绝、chown 分支、保留 20 个且跳过 active、锁冲突 `apply_busy`（含 revisions）与锁释放、revisions 列表/排序/忽略非 revision 条目、rollback（新 revision + 格式/未知/符号链接）、422 stderr 密钥掩码 |
 | `test_server.py` | 真实临时 UNIX socket 端到端：ping、config.validate、config.validate_content、config.apply + `revision_conflict`、config.revisions、version（含 `socket` 回显）、upgrade.probe（默认 501 / 非法 sha256 400）、未知动作、坏帧、超大帧、peer 拒绝（注入 fake `SO_PEERCRED`）、socket 权限 0660、SIGTERM 式 shutdown |
 | `test_check.py` | `--check` 合法 → 0 + JSON 摘要（含 `config`/`apply_enabled`/帧推导的 `max_content_bytes`/`version`/`upgrade`/`upgrade_enabled`）；非法 probe/uid/gid/组名/socket/开关 → 2；不创建 socket、runtime 目录与升级目录 |
-| `test_version_upgrade.py` | `version` 动作的固定 argv/env、首行截断、`probe --version` 失败/超时/缺失/空输出（动作仍成功 + `probe_error`）、升级开关回显；`upgrade.probe` 的登记/闭集参数、sha256 格式（大小写/长度/非字符串）、artifact 路径（相对/`..`/越界/符号链接越界/末段符号链接/目录/缺失/目录本身）、大小（空/上限/超限/可注入上限）、`restart` 布尔、开关先于文件系统、校验通过后 501 且无子进程无写盘 |
+| `test_deploy.py` | 部署产物静态守卫（QA S1/S2）：drop-in 只含 `[Service]` + `ReadWritePaths=<probe_bin 目录>`，主单元 `ReadWritePaths` 恒为 `/xbits/etc /run` 且注释指向 drop-in；`verify-helper.sh` 只在 `HELPER_ALLOW_UPGRADE=1` 时检查 drop-in（含生效值）与 allowlist 权限；`ACCEPTANCE.md`/`DESIGN.md` 写着 drop-in/EROFS/`systemd-analyze security`/`allowlist.json` 0600 root:root 与“BFF 不写” |
+| `test_version_upgrade.py` | `version` 动作的固定 argv/env（含 `min(subprocess_timeout, 3s)` 的短超时）、首行截断、stdout 密钥掩码、`probe --version` 失败/超时/缺失/空输出（动作仍成功 + `probe_error`）、升级开关回显；`allowlist_path()` 指向 `<updates>/allowlist.json` 且本期一次 `open` 都没有；`upgrade.probe` 的登记/闭集参数、sha256 格式（大小写/长度/非字符串）、artifact 路径（相对/`..`/越界/符号链接越界/末段符号链接/目录/缺失/目录本身）、大小（空/上限/超限/可注入上限）、`restart` 布尔、开关先于文件系统（monkeypatch `os.stat`/`realpath`/`open` 断言 0 次调用）、校验通过后 501（message 明确“shape/size validated；content sha256/signature not verified”）且无子进程无写盘 |
 
 `.github/workflows/helper.yml`：path filter `src/helper/**`，ubuntu-24.04、Python 3.12，
-守卫（tracked 文件后缀含 `.sh`、无 `shell=True`/`setuid`、只许 `AF_UNIX`、unit 必须
-`User=root`）→ 脚本语法（`bash -n`，runner 自带 `shellcheck` 时
-`--severity=warning -x`）→ `ruff check .` → `mypy` → `compileall` → `--check` 冒烟
+守卫（tracked 文件后缀含 `.py/.md/.toml/.txt/.service/.conf/.sh`、无
+`shell=True`/`setuid`、只许 `AF_UNIX`、unit 必须 `User=root`、主单元不得放开
+`/usr/local/bin`、drop-in 必须存在那一行）→ 脚本语法（`bash -n`，runner 自带
+`shellcheck` 时 `--severity=warning -x`）→ `ruff check .` → `mypy` → `compileall`
+→ `--check` 冒烟
 → 真实 socket ping 冒烟 → `pytest --cov=probe_helper`（覆盖率门槛 85%）。CI 不执行
 需要 root 的集成测试（真实 chown 到 `probe-ui`、真实 `systemctl restart` 由 T-38
 在验收机执行 `deploy/verify-helper.sh`）。
@@ -498,6 +511,14 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 与 `ACCEPTANCE.md` HA-24..HA-28。真实下载/替换/回滚仍未实现（§14.4），
 因此 CI 的 `pytest` 里没有任何写 `/usr/local/bin` 的用例。
 
+QA 第二轮（本 PR，W21）：升级写路径的前置条件补齐——`deploy/probe-helper-upgrade.conf`
+（drop-in）、§14.4/§14.5 的“tmp 必须在 probe_bin 同目录 + 装 drop-in 才可升级 +
+`systemd-analyze security` 影响”、§14.5 的信任根（`updates/` 0700 root:root、
+`allowlist.json` 0600 root:root、BFF 不落盘）、`version` 的短超时
+（`min(subprocess_timeout, 3s)`）与 stdout 掩码、501 文案改成
+“shape/size validated; content sha256/signature not verified”。测试补
+“开关关闭时 `os.stat`/`realpath`/`open` 零调用”、allowlist 路径、短超时与 501 文案断言。
+
 ## 13. 交接（T-35..T-38）
 
 - **T-35**：无 helper 依赖，已完成。
@@ -519,9 +540,10 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 - 任何新增动作都必须先改 §4 表格 + `SPECS`，并补 `test_actions.py` 用例；
   不接受“临时多加一个 action”。
 - **T-41**：helper 侧只交付骨架（§14）。BFF 侧：设置页“版本”卡片读 `version`
-  （`probe_error` 非空只展示“版本不可用”，不要 5xx）；“升级”先落盘 artifact 到
-  `/var/lib/probe-helper/updates/`，再按 §14.7 把 `501` 透传成“升级未开放”的
-  **能力开关**而不是错误页。
+  （`probe_error` 非空只展示“版本不可用”，不要 5xx）；“升级”只把 `501` 透传成
+  “升级未开放”的**能力开关**（类似 `restart_enabled=false`）而不是错误页。
+  **BFF 不写** `/var/lib/probe-helper/updates/`：artifact 与 allowlist 只由 root/运维
+  落盘（§14.5/§14.7）。
 
 ## 14. 版本清单与升级骨架（T-41）
 
@@ -529,11 +551,13 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 `upgrade.probe` 用来把“参数、路径、校验和、目录、上限、错误码”钉死，校验通过后固定
 返回 `501 unsupported`——**不下载、不备份、不替换 `/usr/local/bin/probe`、不重启**。
 
-不做的三件事（本期，也写进 ACCEPTANCE 的“未实现”说明）：
+不做的四件事（本期，也写进 ACCEPTANCE 的“未实现”说明）：
 
-- 不下载、不接受 URL：网络与发布清单都在外部（BFF/运维），artifact 必须已经落盘；
+- 不下载、不接受 URL：artifact 由 **root/运维** 落盘到 `updates/`，BFF 没有写权限；
 - 不复刻二进制校验（不跑 `<artifact> --version`）：那是实现阶段在**暂存**文件上做的；
-- 不比对 artifact 内容的 sha256：本期只校验 `sha256` **参数格式**（见 §14.2 末段）。
+- 不比对 artifact 内容的 sha256：本期只校验 `sha256` **参数格式**（§14.2 末段）；
+- 不读 allowlist：内容哈希的信任根（`updates/allowlist.json`，`0600 root:root`）本期
+  只钉位置与文件权限，比对属于实现阶段（§14.4/§14.5）。
 
 ### 14.1 `version`（只读）
 
@@ -557,7 +581,7 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 | --- | --- | --- |
 | `helper_version` | string | 包 `__version__`（`probe_helper/__init__.py`），与 `--check` 的 `versions.helper_version` 同源 |
 | `probe_bin` | string | `HELPER_PROBE_BIN`（`Settings.validate()` 已保证绝对路径 + 可执行） |
-| `probe_version` | string \| null | `[probe_bin, "--version"]` 的**第一行** stdout（去空白，≤200 字符） |
+| `probe_version` | string \| null | `[probe_bin, "--version"]` 的**第一行** stdout（去空白、过 `redact_secrets()`、≤200 字符） |
 | `probe_error` | object \| null | `{code,message}`，`code` ∈ `upstream_failed` / `upstream_timeout`；成功时恒为 `null`（字段始终存在） |
 | `socket` | string | 当前 socket 路径（`HELPER_SOCKET_PATH`），方便 BFF 确认自己连的是哪个实例 |
 | `actions` | string[] | 白名单顺序（与 `--check` 的 `actions` 一致） |
@@ -565,13 +589,16 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 
 纪律：
 
-- argv 固定 `[probe_bin, "--version"]`，list argv、白名单 env（§6）、超时
-  `HELPER_SUBPROCESS_TIMEOUT_S`；不拼 shell、不接受参数覆盖。
+- argv 固定 `[probe_bin, "--version"]`，list argv、白名单 env（§6）、**短超时预算**
+  `min(HELPER_SUBPROCESS_TIMEOUT_S, 3s)`（默认即 3s）：BFF 的读超时是 10s，helper 若
+  也用 10s，只会在 BFF 已经 504 之后才回一个 `upstream_timeout`；不拼 shell、不接受
+  参数覆盖。
 - 超时 / 非 0 退出 / 无法执行 / 空输出：动作**仍然成功**（`ok=true`），
   `probe_version=null` 且带 `probe_error`。版本查询失败不是 helper 故障，BFF 不应因此
   5xx；设置页只展示“probe 版本不可用”。
 - 非 0 退出的 message 带掩码后的 stderr 尾部（≤512 字符）；只取 stdout 第一行，
-  避免后续行/警告把帧撑大（版本字符串另截断到 200 字符）。
+  stdout 也走**同一条** `redact_secrets()`（版本串也可能带 token），再截断到 200 字符，
+  避免后续行/警告把帧撑大。
 - 该动作不写盘、不重启、没有除 `probe --version` 之外的子进程。
 
 ### 14.2 `upgrade.probe`（本期 501）
@@ -594,8 +621,10 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 4. **路径**：`realpath(artifact_path)` 必须落在 `realpath(UPDATES_DIR)` 内、不能是目录本身、
    末段**不得是符号链接**、必须是已存在的普通文件 → 否则 `path_not_allowed`；
 5. **大小**：1 B..64 MiB（`MAX_ARTIFACT_BYTES`）→ 空文件/超限都是 `invalid_params`；
-6. 以上全过 → `501 unsupported`，message 明确“artifact 校验通过、本期不实现替换、
-   未写盘”（带上 `realpath`/字节数/`restart` 便于排障，不带文件内容）。
+6. 以上全过 → `501 unsupported`，message 固定为“**shape/size validated**（带
+   `realpath`/字节数/`sha256` 参数/`restart`），但 **content sha256/signature not
+   verified**、replacement **not implemented**、nothing was written”。不写“artifact
+   validation passed”：本期没有比对内容哈希，也没有签名校验，措辞不能让人以为已经验过。
 
 错误码（稳定契约，BFF 按 code 分支）：
 
@@ -607,6 +636,9 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 
 **本期不读 artifact 内容**：`sha256` 参数只校验格式，不比对文件哈希——比对属于实现阶段
 （§14.4 第 1 步）。这条写死，避免把“501 前做了一半校验”误当成安全承诺。
+**信任根是实现阶段的 root-owned allowlist**：内容 sha256 的判据是
+`updates/allowlist.json`（`0600 root:root`，运维维护），RPC 入参的 `sha256` 只是
+“请求方声明”。本期只固定 `upgrade.allowlist_path()` 这个名字，不读文件、不下载。
 
 ### 14.3 常量与开关
 
@@ -616,6 +648,8 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 | `UPDATES_DIR` | `/var/lib/probe-helper/updates` | **否**（协议常量） |
 | `RELEASES_DIR` | `/var/lib/probe-helper/releases` | **否**（实现期备份目录） |
 | `MAX_ARTIFACT_BYTES` | `67108864`（64 MiB） | **否**（实现期也不放大：artifact 是单个二进制） |
+| `ALLOWLIST_NAME` / `upgrade.allowlist_path()` | `<UPDATES_DIR>/allowlist.json` | **否**（信任根位置，`0600 root:root`） |
+| `PROBE_VERSION_TIMEOUT_S` | `3.0`（`version` 超时取 `min(subprocess_timeout, 3s)`） | **否**（常量） |
 | `HELPER_PROBE_BIN` | `/usr/local/bin/probe` | 是（既有行为；替换目标就是它） |
 
 > 部署 env 里**没有** `HELPER_UPDATES_DIR`：这里的语义就是“固定常量”。
@@ -627,16 +661,34 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 
 有发布产物 + 签名/校验策略后，按下面顺序补实现（每一步都要先补 `test_*` 用例）：
 
-1. **校验内容哈希**：流式算 `sha256(artifact)`（不把 64 MiB 读进内存），
-   与 `sha256` 参数不一致 → `400 invalid_params`，不备份、不落盘。复制到暂存文件时
-   **再算一次**，两次都匹配才算通过（消除 `realpath`→读取之间的 TOCTOU 窗口）。
+0. **安装升级 drop-in（前置条件，不是代码步骤）**：`HELPER_ALLOW_UPGRADE=1` 的机器必须
+   先装 `deploy/probe-helper-upgrade.conf`（`[Service] ReadWritePaths=<probe_bin 同目录>`），
+   否则第 3 步在 `ProtectSystem=strict` 下必 `EROFS`。drop-in 只把 probe_bin 目录加进
+   可写集合，不把 `/usr/local/bin` 变成默认可写；影响见 §14.5。
+1. **校验内容哈希**：流式算 `sha256(artifact)`（不把 64 MiB 读进内存），并**只**接受
+   `updates/allowlist.json` 里登记过的摘要（`0600 root:root`，root/运维写）。RPC 入参的
+   `sha256` 必须与 allowlist 命中值一致 → 否则 `400 invalid_params`，不备份、不落盘。
+   复制到暂存文件时**再算一次**，两次都匹配才算通过（消除 `realpath`→读取之间的 TOCTOU
+   窗口）。allowlist 缺失/属主不是 root/模式宽于 `0600` → `400 path_not_allowed`（配置
+   错误，不是用户错误）。签名与受控上传列为未来项。
 2. **备份当前二进制**：把 `probe_bin` 复制到 `RELEASES_DIR/<当前 sha256>/probe`
    （目录 `0700`、文件 `0750 root:root`，`fsync` 文件与目录）；同内容只写一次
    （内容寻址，与 `.revisions` 同思路）。
-3. **暂存 + 原子替换**：artifact → `probe_bin` 同目录的 `.<name>.tmp-<pid>-<rand>`
-   （`O_CREAT|O_EXCL|O_NOFOLLOW`、`0600`、`fsync`），**在 tmp 上**先 `fchown(0,0)` +
-   `fchmod(0750)`，再 `os.replace` 到 `probe_bin`，最后 `fsync(目录)`；权限在替换前
-   就设好，目标从出现的第一刻就是最终权限。
+3. **暂存 + 原子替换**：artifact → `probe_bin` **同目录**（同文件系统）的
+   `.<name>.tmp-<pid>-<rand>`（`O_CREAT|O_EXCL|O_NOFOLLOW`、`0600`、`fsync`），
+   **在 tmp 上**先 `fchown(0,0)` + `fchmod(0750)`，再 `os.replace` 到 `probe_bin`，
+   最后 `fsync(目录)`；权限在替换前就设好，目标从出现的第一刻就是最终权限。
+   **tmp 绝不能建在别处**（`/tmp`/`PrivateTmp`/`/var/lib/probe-helper`）：跨文件系统
+   `os.replace` 会 `EXDEV`，非原子复制又会在 `probe_bin` 目录留下半成品。
+   `ProtectSystem=strict` 只给 `ReadWritePaths` 里的目录写权限，因此这一步完全依赖
+   第 0 步的 drop-in；没有 drop-in 时 `open()` 就是 `EROFS`（本期 §14.5 把它写成
+   验收硬条件，而不是默认部署就放开 `/usr/local/bin`）。
+   **同盘与 staged 文件**：`updates/` 可能在另一个挂载点（`/var` 独立分区），所以
+   artifact → tmp 是“读 + 复制 + 二次哈希”，不是 `rename`；如果运维选择“预 staged”
+   （避免 helper 读大文件），staged 源文件也必须由 **root/运维**放在 **probe_bin
+   同盘目录**（建议 `dirname(probe_bin)/.probe-staging/`，`0700 root:root`），且同样
+   受 allowlist 校验；helper 不接受 BFF 提供的 staged 路径，也绝不会在 BFF 可写的
+   目录里创建 tmp。
 4. **暂存校验**（可选但推荐）：在 tmp 上跑 `[tmp, "--version"]`（固定 argv、超时
    `HELPER_SUBPROCESS_TIMEOUT_S`），失败 → 删 tmp、旧二进制不动、回
    `502 upstream_failed`。这一步不跑用户提供的参数，只有常量 `--version`。
@@ -657,26 +709,66 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 
 ### 14.5 部署要求
 
+**信任根与落盘方（本期就冻结，不等实现）**：`updates/` 是 `0700 root:root`，artifact 与
+allowlist 只由 **root/运维**写入；**BFF（`probe-ui`）不写这个目录**，也不接受 URL/
+上传接口。`updates/allowlist.json`（`0600 root:root`）是内容 sha256 的唯一判据：
+RPC 入参的 `sha256` 只是“请求方声明”，实现期必须命中 allowlist 才允许替换。签名文件 /
+受控上传通道列为**未来项**，不在本期也不在下一期的前置条件里。
+
 ```text
 /var/lib/probe-helper/            # 0700 root:root，部署创建（helper 不创建）
-├─ updates/                       # 0700，BFF/运维落盘 artifact，helper 只读
+├─ updates/                       # 0700 root:root，root/运维落盘；helper 只读，BFF 不可写
+│  ├─ allowlist.json              # 0600 root:root，允许升级的内容 sha256（信任根）
 │  └─ probe-<version>-<arch>      # 名字随意，只认内容；末段不得是符号链接
 └─ releases/                      # 0700，实现期写旧二进制备份（本期不写）
+/usr/local/bin/                   # probe_bin 目录：缺省只读；升级时由 drop-in 加进可写集合
+└─ .probe-staging/                # 可选（实现期），0700 root:root：运维预 staged 的同盘源文件
 ```
 
-- 由部署脚本 `install -d -m 0700 -o root -g root` 创建；缺失时 `upgrade.probe`
-  的路径校验回 `path_not_allowed`（`--check` 不要求它存在，也不创建任何目录）。
-- unit 的 `ReadWritePaths` **本期不改**（§9 加固表）：`upgrade.probe` 是 501、不写盘，
-  而 `ReadWritePaths=` 指向不存在的目录会让整个 unit 起不来；`-` 前缀虽可容忍缺失，
-  但 `systemctl show` 的呈现与 `deploy/verify-helper.sh` 的逐词/逐字节比对会漂移。
-  实现期与发布产物一起改成：
+- 由部署脚本 `install -d -m 0700 -o root -g root /var/lib/probe-helper{,/updates,/releases}`
+  创建；`install -m 0600 -o root -g root` 放 allowlist。缺失时 `upgrade.probe` 的路径
+  校验回 `path_not_allowed`（`--check` 不要求它存在，也不创建任何目录）。
+- **同盘纪律**：`updates/` 与 `probe_bin` 可能不在同一个文件系统。实现期只能从
+  `updates/`（或运维预 staged 的 `dirname(probe_bin)/.probe-staging/`，同样 `0700
+  root:root`、同样过 allowlist）读源文件，再**复制**到 `probe_bin` 同目录的 tmp 后
+  `os.replace`；不要试图 `rename` 跨盘，也不要让 BFF 指定 staged 路径。
+- **升级必须装 drop-in**：`ProtectSystem=strict` 下 `/usr/local/bin` 只读，而暂存文件
+  必须建在 `probe_bin` 同目录（同文件系统）才能 `os.replace` 原子替换。因此
+  `HELPER_ALLOW_UPGRADE=1` 的机器必须先装
+  `deploy/probe-helper-upgrade.conf`：
 
   ```ini
-  ReadWritePaths=/xbits/etc /run -/var/lib/probe-helper
+  # /etc/systemd/system/probe-helper.service.d/10-probe-helper-upgrade.conf
+  [Service]
+  ReadWritePaths=/usr/local/bin
   ```
 
-  并同步 `verify-helper.sh` 的 `assert_prop_set ReadWritePaths`、unit 副本的
-  `ReadWritePaths=` 行与 `ACCEPTANCE.md` HA-05。
+  安装：`install -D -m 0644 -o root -g root deploy/probe-helper-upgrade.conf \
+  /etc/systemd/system/probe-helper.service.d/10-probe-helper-upgrade.conf && \
+  systemctl daemon-reload && systemctl restart probe-helper.service`。
+  `HELPER_PROBE_BIN` 不在 `/usr/local/bin` 时把这一行改成 `<dirname(probe_bin)>`。
+- **主单元文件不加写权限**：`deploy/probe-helper.service` 的
+  `ReadWritePaths=/xbits/etc /run` 保持不变（其注释指向这个 drop-in），`verify-helper.sh`
+  会额外断言主单元文件本身**没有**放开 probe_bin 目录。默认部署（升级关闭）不装
+  drop-in、不加任何写权限。
+- **`systemd-analyze security` 影响**：多一个 `ReadWritePaths=` 目录 = 给 root helper
+  多一条写路径（被拿下后可篡改 `PATH` 目录里的任何二进制，包括 `probe` 自身）。
+  `systemd-analyze security probe-helper.service` 的暴露面分数会变差（`ProtectSystem`
+  仍为 `strict`，变化只在 “writable path” 那一项），所以：
+  1. 只在**确实要升级**的机器上装 drop-in，不随主单元默认下发；
+  2. 更彻底的方案是把 probe 装到专用目录（例如 `/usr/local/libexec/probe/`）只放开它，
+     本期不改变部署路径，因此先接受 `/usr/local/bin` 整目录可写；
+  3. 验收时记录分数，升级完成后可选择卸掉 drop-in 再重启（本期没实现替换，不存在
+     “平滑窗口”，无需为此放宽）。
+- `deploy/verify-helper.sh` 的对应检查（section `a`/`j`）：
+  - `HELPER_ALLOW_UPGRADE=1` → drop-in 文件必须存在、其 `ReadWritePaths=` 与生效值
+    （`systemctl show`）都包含 probe_bin 目录，且主单元文件没自行放开；
+  - 默认（`0`）→ 这些检查为 SKIP，不要求 drop-in（本期 501，不写 probe_bin）；
+  - `updates/` 必须 `0700 root:root`；`allowlist.json` 存在时必须 `0600 root:root`，
+    启用升级时缺失直接 FAIL，默认 501 时为 SKIP（本期不下载、不读 allowlist）。
+- 同步点：`ACCEPTANCE.md` HA-05（drop-in/ReadWritePaths）与 HA-28/HA-29（目录与
+  allowlist），以及 `deploy/verify-helper.sh` 的 `expected_readwrite_paths` /
+  `check_upgrade_dropin` / section `j`。
 
 ### 14.6 `--check` 增补（§8 的增量）
 
@@ -710,10 +802,16 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 
 - 设置页“版本”卡片：`version` 拿 `helper_version` / `probe_version` / `probe_bin`；
   `probe_error` 非空时显示“probe 版本不可用（code）”，**不要**当 5xx。
-- “升级”：先把 artifact 落盘到 `/var/lib/probe-helper/updates/`，再调 `upgrade.probe`；
-  本期把 `501 unsupported` 透传成“升级未开放（需要发布产物）”的**能力开关**
-  （类似 `restart_enabled=false`），而不是错误页/红色 toast。
-  `invalid_params` / `path_not_allowed` 说明 BFF 侧入参或落盘路径写错了，属于 BFF bug，
-  不是用户操作问题（不要提示用户“重试”）。
-- 不要在 BFF 里复刻 64 MiB / hex / 路径前缀校验：helper 是唯一判据；BFF 只需要
-  把 `error.code` 映射成用户可读的提示，并保留 helper 的 `message` 作为展开详情。
+- **BFF 不落盘升级 artifact、也不写 allowlist**：`/var/lib/probe-helper/updates/` 属于
+  root/运维，BFF 进程（`probe-ui`）没有写权限；升级流程是“运维把 artifact 放到
+  `updates/` 并在 `allowlist.json` 登记 sha256” → BFF 只传 **已落盘** 的
+  `artifact_path` + `sha256`。需要上传入口时再单独立项（受控上传 + 签名，未来项）。
+- “升级”按钮：本期把 `501 unsupported` 透传成“升级未开放（需要发布产物）”的**能力
+  开关**（类似 `restart_enabled=false`），而不是错误页/红色 toast。message 只能转述
+  helper 的原文：本期是“shape/size validated；content sha256/signature not verified；
+  nothing was written”，**不得**在 UI/日志里写成“校验通过/已验签”。
+  `invalid_params` / `path_not_allowed` 说明入参或落盘/allowlist 配错了，属于部署或 BFF
+  bug，不是用户操作问题（不要提示用户“重试”）。
+- 不要在 BFF 里复刻 64 MiB / hex / 路径前缀 / allowlist 校验：helper 是唯一判据；
+  BFF 只需要把 `error.code` 映射成用户可读的提示，并保留 helper 的 `message` 作为展开
+  详情。

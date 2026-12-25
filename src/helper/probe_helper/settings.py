@@ -10,7 +10,8 @@
   “校验通过后 501”，真正的替换要等发布产物（DESIGN §14）。
 * 白名单路径 ``/xbits/etc``、正式落点、``.revisions``、草稿目录、probe 单元名以及
   升级目录 ``/var/lib/probe-helper/{updates,releases}`` 都是常量，不接受环境变量
-  覆盖：它们属于协议契约，不是部署参数。
+  覆盖：它们属于协议契约，不是部署参数。升级 artifact 只由 **root/运维** 落盘到
+  ``updates/``（`0700 root:root`）；BFF 不写该目录（DESIGN §14.5）。
 
 ``--check`` 与真正启动走同一套 ``validate()``，避免“启动时才发现配错”。
 """
@@ -37,8 +38,10 @@ DRAFTS_DIR: Final = "/run/probe-helper/drafts"
 APPLY_LOCK_PATH: Final = "/run/probe-helper/apply.lock"
 PROBE_UNIT: Final = "probe.service"
 SYSTEMCTL_BIN: Final = "/usr/bin/systemctl"
-# 升级骨架（T-41）：artifact 只能来自固定目录（发布产物由外部预先落盘，helper
-# 不下载）；旧二进制备份目录与大小上限同理，都是协议常量，不接受 env 覆盖。
+# 升级骨架（T-41）：artifact 只能来自固定目录（发布产物由 root/运维预先落盘，
+# helper 不下载、BFF 不写该目录）；内容 sha256 的判据是 root-owned
+# ``updates/allowlist.json``（0600），见 upgrade.py / DESIGN §14.5。旧二进制备份
+# 目录与大小上限同理，都是协议常量，不接受 env 覆盖。
 UPGRADE_STATE_DIR: Final = "/var/lib/probe-helper"
 UPDATES_DIR: Final = "/var/lib/probe-helper/updates"
 RELEASES_DIR: Final = "/var/lib/probe-helper/releases"
