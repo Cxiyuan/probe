@@ -55,7 +55,7 @@ KEY_ENDPOINTS: dict[tuple[str, str], frozenset[str]] = {
         {"path", "revision", "previous_revision", "backup", "restarted", "draft_revision"}
     ),
     ("get", f"{API}/config/revisions"): frozenset({"revisions", "active"}),
-    ("post", f"{API}/config/revisions/{revision}/rollback"): frozenset(
+    ("post", f"{API}/config/revisions/{{revision}}/rollback"): frozenset(
         {
             "path",
             "revision",
