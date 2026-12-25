@@ -57,6 +57,116 @@ struct AtomicEngineCounters {
     AtomicCounter unavailable_drops;
 };
 
+struct AtomicFlowCounters {
+    std::atomic<std::uint64_t> new_flows{0};
+    std::atomic<std::uint64_t> hits{0};
+    std::atomic<std::uint64_t> denied{0};
+    std::atomic<std::uint64_t> deny_cache_hits{0};
+    std::atomic<std::uint64_t> deny_cache_evictions{0};
+    std::atomic<std::uint64_t> timeouts{0};
+    std::atomic<std::uint64_t> evictions{0};
+    std::atomic<std::uint64_t> capacity_drops{0};
+    std::atomic<std::uint64_t> internal_errors{0};
+    std::atomic<std::uint64_t> no_snapshot{0};
+    std::atomic<std::uint64_t> dispatch_errors{0};
+    std::atomic<std::uint64_t> malformed_frames{0};
+    std::atomic<std::uint64_t> fragments_buffered{0};
+    std::atomic<std::uint64_t> fragments_released{0};
+    std::atomic<std::uint64_t> fragments_dropped{0};
+    std::atomic<std::uint64_t> fragment_overflows{0};
+    std::atomic<std::uint64_t> fragment_timeouts{0};
+    std::atomic<std::uint64_t> active_flows{0};
+    std::atomic<std::uint64_t> deny_cache_entries{0};
+    std::atomic<std::uint64_t> buffered_fragments{0};
+    std::atomic<std::uint64_t> buffered_fragment_bytes{0};
+
+    void add(FlowEvent event) noexcept {
+        std::atomic<std::uint64_t>* target = nullptr;
+        switch (event) {
+            case FlowEvent::kNew:
+                target = &new_flows;
+                break;
+            case FlowEvent::kHit:
+                target = &hits;
+                break;
+            case FlowEvent::kDeny:
+                target = &denied;
+                break;
+            case FlowEvent::kDenyCacheHit:
+                target = &deny_cache_hits;
+                break;
+            case FlowEvent::kDenyCacheEvict:
+                target = &deny_cache_evictions;
+                break;
+            case FlowEvent::kTimeout:
+                target = &timeouts;
+                break;
+            case FlowEvent::kEvict:
+                target = &evictions;
+                break;
+            case FlowEvent::kCapacityDrop:
+                target = &capacity_drops;
+                break;
+            case FlowEvent::kInternalError:
+                target = &internal_errors;
+                break;
+            case FlowEvent::kNoSnapshot:
+                target = &no_snapshot;
+                break;
+            case FlowEvent::kDispatchError:
+                target = &dispatch_errors;
+                break;
+            case FlowEvent::kMalformedFrame:
+                target = &malformed_frames;
+                break;
+            case FlowEvent::kFragmentBuffered:
+                target = &fragments_buffered;
+                break;
+            case FlowEvent::kFragmentReleased:
+                target = &fragments_released;
+                break;
+            case FlowEvent::kFragmentDropped:
+                target = &fragments_dropped;
+                break;
+            case FlowEvent::kFragmentOverflow:
+                target = &fragment_overflows;
+                break;
+            case FlowEvent::kFragmentTimeout:
+                target = &fragment_timeouts;
+                break;
+        }
+        if (target != nullptr) {
+            target->fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    FlowCounters load() const noexcept {
+        FlowCounters out;
+        out.new_flows = new_flows.load(std::memory_order_relaxed);
+        out.hits = hits.load(std::memory_order_relaxed);
+        out.denied = denied.load(std::memory_order_relaxed);
+        out.deny_cache_hits = deny_cache_hits.load(std::memory_order_relaxed);
+        out.deny_cache_evictions = deny_cache_evictions.load(std::memory_order_relaxed);
+        out.timeouts = timeouts.load(std::memory_order_relaxed);
+        out.evictions = evictions.load(std::memory_order_relaxed);
+        out.capacity_drops = capacity_drops.load(std::memory_order_relaxed);
+        out.internal_errors = internal_errors.load(std::memory_order_relaxed);
+        out.no_snapshot = no_snapshot.load(std::memory_order_relaxed);
+        out.dispatch_errors = dispatch_errors.load(std::memory_order_relaxed);
+        out.malformed_frames = malformed_frames.load(std::memory_order_relaxed);
+        out.fragments_buffered = fragments_buffered.load(std::memory_order_relaxed);
+        out.fragments_released = fragments_released.load(std::memory_order_relaxed);
+        out.fragments_dropped = fragments_dropped.load(std::memory_order_relaxed);
+        out.fragment_overflows = fragment_overflows.load(std::memory_order_relaxed);
+        out.fragment_timeouts = fragment_timeouts.load(std::memory_order_relaxed);
+        out.active_flows = active_flows.load(std::memory_order_relaxed);
+        out.deny_cache_entries = deny_cache_entries.load(std::memory_order_relaxed);
+        out.buffered_fragments = buffered_fragments.load(std::memory_order_relaxed);
+        out.buffered_fragment_bytes = buffered_fragment_bytes.load(std::memory_order_relaxed);
+        return out;
+    }
+};
+
 // 每秒增量环形缓冲；只由采样线程访问。
 struct Series {
     std::array<Bucket, kBucketCount> buckets{};
@@ -165,6 +275,16 @@ public:
         }
     }
 
+    void on_flow_event(FlowEvent event) noexcept override { flow_.add(event); }
+
+    void on_flow_gauges(const FlowGauges& gauges) noexcept override {
+        flow_.active_flows.store(gauges.active_flows, std::memory_order_relaxed);
+        flow_.deny_cache_entries.store(gauges.deny_cache_entries, std::memory_order_relaxed);
+        flow_.buffered_fragments.store(gauges.buffered_fragments, std::memory_order_relaxed);
+        flow_.buffered_fragment_bytes.store(gauges.buffered_fragment_bytes,
+                                            std::memory_order_relaxed);
+    }
+
     StatsSnapshot snapshot() const override {
         StatsSnapshot out;
         const auto now = std::chrono::steady_clock::now();
@@ -182,6 +302,7 @@ public:
             out.engines[index].mtu_errors = engines_[index].mtu_errors.load();
             out.engines[index].unavailable_drops = engines_[index].unavailable_drops.load();
         }
+        out.flow = flow_.load();
         {
             std::lock_guard<std::mutex> guard(rates_.mutex);
             out.captured_rates = rates_.captured;
@@ -278,6 +399,7 @@ private:
     AtomicCounter queue_drops_;
     AtomicCounter all_down_drops_;
     std::array<AtomicEngineCounters, kEngineCount> engines_{};
+    AtomicFlowCounters flow_;
 
     mutable RateCache rates_;
 

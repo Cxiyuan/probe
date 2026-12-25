@@ -475,6 +475,11 @@ void test_engines_and_stats(Fixture& fixture) {
     snapshot.filtered_out = probe::Counter{4, 400};
     snapshot.engines[0].sent = probe::Counter{6, 600};
     snapshot.engines[0].sent_rates.last_1s = probe::Counter{1, 100};
+    snapshot.flow.new_flows = 3;
+    snapshot.flow.hits = 9;
+    snapshot.flow.denied = 1;
+    snapshot.flow.fragments_buffered = 2;
+    snapshot.flow.active_flows = 2;
     fixture.stats.snapshot_data = snapshot;
 
     const Response stats = request(fixture, "GET", "/api/v1/stats");
@@ -487,6 +492,11 @@ void test_engines_and_stats(Fixture& fixture) {
     CHECK_EQ(stats_body["engines"][0]["sent"]["packets"].get<int>(), 6);
     CHECK_EQ(stats_body["rates"]["captured"]["last_1s"]["packets"].get<int>(), 0);
     CHECK_EQ(stats_body["engines"][0]["rates"]["last_1s"]["bytes"].get<int>(), 100);
+    CHECK_EQ(stats_body["flow"]["new_flows"].get<int>(), 3);
+    CHECK_EQ(stats_body["flow"]["hits"].get<int>(), 9);
+    CHECK_EQ(stats_body["flow"]["denied"].get<int>(), 1);
+    CHECK_EQ(stats_body["flow"]["fragments"]["buffered"].get<int>(), 2);
+    CHECK_EQ(stats_body["flow"]["active_flows"].get<int>(), 2);
 }
 
 void test_lifecycle() {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <thread>
@@ -11,6 +12,7 @@
 #include "probe/config.hpp"
 #include "probe/dispatch.hpp"
 #include "probe/filter.hpp"
+#include "probe/flow.hpp"
 #include "probe/network.hpp"
 #include "probe/stats.hpp"
 #include "probe/store.hpp"
@@ -36,6 +38,9 @@ private:
     void start_capture_thread();
     void capture_loop();
     void handle_frame(FrameView frame);
+    static void flow_forward_callback(void* context, FrameView frame);
+    static void flow_drop_callback(void* context, FrameView frame);
+    void log_dispatch_error(const char* detail) noexcept;
     void shutdown();
     void log_summary();
 
@@ -45,6 +50,7 @@ private:
     std::unique_ptr<IStats> stats_;
     std::unique_ptr<IStore> store_;
     std::unique_ptr<IFilter> filter_;
+    std::unique_ptr<IFlowClassifier> flow_;
     std::unique_ptr<RuleService> rule_service_;
     std::unique_ptr<INetworkSystem> network_;
     std::unique_ptr<IDispatch> dispatch_;
@@ -53,6 +59,8 @@ private:
 
     std::thread capture_thread_;
     std::atomic<bool> stopping_{false};
+    std::atomic<std::uint64_t> dispatch_error_count_{0};
+    std::atomic<std::uint64_t> frame_error_count_{0};
     bool capture_opened_ = false;
     bool capture_running_ = false;
     bool shutdown_done_ = false;

@@ -126,3 +126,38 @@
 - 不新增流表代码；不修改 `App::handle_frame()`；不扩展 `IFilter`。
 - 不实现 Suricata/fan-out、spool、connector。
 - 不把方案 A 当作已批准；等 SPK-05 结论和评审。
+
+## 8. 实现记录（FEAT-01）
+
+> 追加于实现阶段；上文保留实现前审计原貌。
+
+### 8.1 落地文件
+
+- `src/framework/include/probe/packet.hpp` + `src/framework/src/packet.cpp`：filter/flow 共享解析器（单层 VLAN、IPv4 校验、端口仅首片/未分片 TCP/UDP）。
+- `src/framework/include/probe/flow.hpp`：`FlowPolicy`、`FlowConfig`、`FlowCallbacks`、`IFlowClassifier`、工厂。
+- `src/modules/flow/flow_module.cpp`：流表、deny cache、有界分片关联、LRU/超时、审计。
+- `src/framework/include/probe/filter.hpp`：`FilterSnapshot::matches_flow()` 默认退化为 `matches()`；生产 `Snapshot` 覆盖为正向 + 交换五元组回程。
+- `src/framework/src/app.cpp`：`App::handle_frame()` 改为调用 classifier；内部错误按 `flow.internal_error_policy` 兜底（默认 fail-open），dispatch 异常单独审计。
+- `src/framework/include/probe/stats.hpp`、`stats_module.cpp`、`api_module.cpp`：`FlowEvent`/`FlowGauges`/`FlowCounters`；`/api/v1/stats` 增加 `flow` 对象；停机摘要追加 flow 计数。
+- `src/framework/src/config.cpp`：`flow` 配置段（10 个键，含范围校验、`--print-config` 输出）。
+- `tests/unit/flow/flow_test.cpp`、`tests/unit/filter/filter_test.cpp`、`tests/unit/stats/stats_test.cpp`、`tests/unit/api/api_test.cpp`、`src/framework/tests/test_framework.cpp`：覆盖验收项。
+
+### 8.2 默认值与策略
+
+- `max_flows=65536`；TCP idle 300s、UDP 30s；deny cache TTL 30s / 16384 条。
+- `capacity_policy=fail_closed`（新流丢弃 + 审计，已有流继续）；`internal_error_policy=fail_open`。
+- 分片有界关联：窗口 1000ms、1024 帧、4MiB；未关联/溢出/超时一律不进入 fan-out。
+- canonical key 使用 `FrameView::ifindex`（非 0），否则 `FlowConfig::session_id`；VLAN 作为附加维度；规则评估始终按 client/server 语义双向评估。
+- 空规则表按 `default_allow_when_empty` 逐帧判定、不建流；ICMP/其它协议不建流，逐包双向判定。
+
+### 8.3 统计口径
+
+- 计数：new/hit/deny/deny_cache_hit/deny_cache_evict/timeout/evict/capacity_drop/internal_error/no_snapshot/dispatch_error/malformed/fragment_*。
+- gauge：active_flows、deny_cache_entries、buffered_fragments、buffered_fragment_bytes。
+  运行期包计数满足 `captured = matched + filtered_out + buffered_fragments`；进程退出时缓存分片不再回填，不保证该等式。
+- flow 模块审计日志限频（30s），日志失败不得改变 fail-closed 决策；App 的 dispatch 错误日志按 1/1000 抽样。
+
+### 8.4 验证
+
+- 全部构建、单测、sanitizer、覆盖率与 e2e 均由 GitHub Actions 执行；本地不编译。
+- 测试注入点仅在 `flow_testing`（测试时钟、错误注入），生产路径不调用。

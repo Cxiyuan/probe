@@ -25,6 +25,11 @@ inline std::string format_shutdown_summary(const StatsSnapshot& snapshot) {
             << counters.send_errors.packets << ", mtu_errors " << counters.mtu_errors.packets
             << ", unavailable_drops " << counters.unavailable_drops.packets;
     }
+    out << "; flow new " << snapshot.flow.new_flows << ", hits " << snapshot.flow.hits
+        << ", denied " << snapshot.flow.denied << ", timeouts " << snapshot.flow.timeouts
+        << ", evictions " << snapshot.flow.evictions << ", capacity_drops "
+        << snapshot.flow.capacity_drops << ", internal_errors "
+        << snapshot.flow.internal_errors << ", active " << snapshot.flow.active_flows;
     return out.str();
 }
 

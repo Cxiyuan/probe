@@ -3,6 +3,7 @@ add_library(probe_framework STATIC
     src/config.cpp
     src/logger.cpp
     src/network_system.cpp
+    src/packet.cpp
     src/rule_service.cpp
     src/veth_mtu.cpp
 )

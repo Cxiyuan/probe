@@ -373,7 +373,11 @@ void test_delivery_exclusion_and_truncation() {
     CHECK_EQ(socket->bound_ifindex, static_cast<std::uint32_t>(1));
 
     std::vector<std::size_t> lengths;
-    const auto sink = [&lengths](probe::FrameView frame) { lengths.push_back(frame.size); };
+    std::vector<std::uint32_t> ifindexes;
+    const auto sink = [&lengths, &ifindexes](probe::FrameView frame) {
+        lengths.push_back(frame.size);
+        ifindexes.push_back(frame.ifindex);  // FEAT-01：流 key 的 capture 维度
+    };
 
     socket->steps.push_back({Step::Kind::kFrame, 1, 64, false});
     socket->steps.push_back({Step::Kind::kFrame, 3, 64, false});   // 排除接口 → 不交付
@@ -386,9 +390,12 @@ void test_delivery_exclusion_and_truncation() {
     runner.join();
 
     CHECK_EQ(lengths.size(), static_cast<std::size_t>(2));
-    if (lengths.size() == 2) {
+    CHECK_EQ(ifindexes.size(), static_cast<std::size_t>(2));
+    if (lengths.size() == 2 && ifindexes.size() == 2) {
         CHECK_EQ(lengths[0], static_cast<std::size_t>(64));
         CHECK_EQ(lengths[1], static_cast<std::size_t>(48));
+        CHECK_EQ(ifindexes[0], static_cast<std::uint32_t>(1));
+        CHECK_EQ(ifindexes[1], static_cast<std::uint32_t>(1));
     }
     capture->close();
     capture->close();  // 幂等

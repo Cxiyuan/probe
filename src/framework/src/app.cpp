@@ -109,6 +109,12 @@ bool App::initialize(std::string& error) {
         return false;
     }
 
+    flow_ = create_flow_classifier(config_.flow, logger_, *stats_, error);
+    if (!flow_) {
+        error = "flow classifier init failed: " + error;
+        return false;
+    }
+
     rule_service_ =
         std::make_unique<RuleService>(*store_, *filter_, logger_, config_.filter.max_rules);
     result = rule_service_->load_initial();
@@ -241,17 +247,77 @@ void App::handle_frame(FrameView frame) {
     if (frame_empty(frame)) {
         return;
     }
+    stats_->on_captured(frame.size);
+    const FlowCallbacks callbacks{this, &App::flow_forward_callback, &App::flow_drop_callback};
     try {
-        stats_->on_captured(frame.size);
-        const auto snapshot = filter_->current();
-        if (!snapshot || !snapshot->matches(frame)) {
-            stats_->on_filtered_out(frame.size);
-            return;
-        }
-        stats_->on_matched(frame.size);
-        dispatch_->submit(frame);
+        const std::shared_ptr<const FilterSnapshot> snapshot = filter_->current();
+        flow_->classify(frame, snapshot, callbacks);
+        return;
     } catch (const std::exception& ex) {
-        logger_.log(LogLevel::kError, std::string("frame handling error: ") + ex.what());
+        // 流分类器按契约自行处理内部错误；走到这里说明不变量已破坏。
+        stats_->on_flow_event(FlowEvent::kInternalError);
+        const std::uint64_t count = frame_error_count_.fetch_add(1) + 1;
+        if (count == 1 || count % 1000 == 0) {
+            try {
+                logger_.log(LogLevel::kError,
+                            std::string("frame handling fallback: ") + ex.what());
+            } catch (...) {
+                (void)0;
+            }
+        }
+    } catch (...) {
+        stats_->on_flow_event(FlowEvent::kInternalError);
+        const std::uint64_t count = frame_error_count_.fetch_add(1) + 1;
+        if (count == 1 || count % 1000 == 0) {
+            try {
+                logger_.log(LogLevel::kError,
+                            "frame handling fallback: unknown exception");
+            } catch (...) {
+                (void)0;
+            }
+        }
+    }
+    // 兜底策略与流分类器一致：内部错误默认 fail-open，可配置 fail-closed。
+    if (config_.flow.internal_error_policy == FlowPolicy::kFailOpen) {
+        flow_forward_callback(this, frame);
+    } else {
+        flow_drop_callback(this, frame);
+    }
+}
+
+void App::flow_forward_callback(void* context, FrameView frame) {
+    if (context == nullptr) {
+        return;
+    }
+    auto* app = static_cast<App*>(context);
+    app->stats_->on_matched(frame.size);
+    try {
+        app->dispatch_->submit(frame);
+    } catch (const std::exception& ex) {
+        app->stats_->on_flow_event(FlowEvent::kDispatchError);
+        app->log_dispatch_error(ex.what());
+    } catch (...) {
+        app->stats_->on_flow_event(FlowEvent::kDispatchError);
+        app->log_dispatch_error("unknown exception");
+    }
+}
+
+void App::flow_drop_callback(void* context, FrameView frame) {
+    if (context == nullptr) {
+        return;
+    }
+    static_cast<App*>(context)->stats_->on_filtered_out(frame.size);
+}
+
+void App::log_dispatch_error(const char* detail) noexcept {
+    const std::uint64_t count = dispatch_error_count_.fetch_add(1) + 1;
+    if (count != 1 && count % 1000 != 0) {
+        return;
+    }
+    try {
+        logger_.log(LogLevel::kError, std::string("dispatch submit error: ") + detail);
+    } catch (...) {
+        (void)0;
     }
 }
 

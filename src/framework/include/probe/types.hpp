@@ -23,6 +23,10 @@ inline constexpr const char* kContractVersion = "contract-v1.4.0";
 struct FrameView {
     const std::uint8_t* data = nullptr;
     std::size_t size = 0;
+    // capture 接口索引（AF_PACKET 交付的 ifindex），用于流级筛选的 canonical key
+    // 维度，避免 "any" 接口下不同网卡的相同五元组串流。手工构造/单测帧为 0，
+    // 此时 flow 分类器退回 FlowConfig::session_id。
+    std::uint32_t ifindex = 0;
 };
 
 inline bool frame_empty(const FrameView& frame) noexcept {
