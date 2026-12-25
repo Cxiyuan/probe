@@ -9,6 +9,9 @@
 * 校验一律交给 ``probe --check-config``，helper 不复刻配置语义（防漂移）。
 * 备份按内容寻址：``.revisions/<sha256>/probe.json``，只保留最新 20 个。
 * 任何一步失败都不动正式文件：先校验、再备份、最后 replace。
+* ``os.replace`` 之后再没有“能失败的动作”：目录 fsync 与裁剪备份都是
+  best-effort，失败只能记日志。配置已经落盘，此时抛 502 会让 BFF 把“写成功”
+  当成“没写成功”（QA S1）。
 """
 
 from __future__ import annotations
@@ -207,7 +210,8 @@ class ConfigStore:
                 if backup_is_new and backup is not None:
                     self._discard_revision_file(backup)
                 raise
-            self._prune_revisions(sha256_hex(raw))
+            # replace 已经成功（目标就是 NEW）：裁剪只是维护动作，绝不能改写结果。
+            self._prune_revisions_best_effort(sha256_hex(raw))
         result: dict[str, Any] = {
             "path": self._config_target,
             "revision": sha256_hex(raw),
@@ -507,11 +511,33 @@ class ConfigStore:
             entries.append((name, info))
         return entries
 
+    def _prune_revisions_best_effort(self, active_revision: str) -> None:
+        """``replace`` 之后的裁剪：失败只告警，绝不改变 RPC 结果。
+
+        裁剪要先读 ``.revisions/``；它若被换成普通文件、不可读，或将来实现里
+        出现别的维护性错误，配置本身**已经**是本次要写的新内容了。这时回 502 就是
+        谎报（BFF 会以为没写成功并丢掉刚提交的配置），所以这里把 ``OSError``/
+        ``UpstreamFailedError`` 一律降级为 warning。
+        """
+
+        try:
+            self._prune_revisions(active_revision)
+        except (OSError, UpstreamFailedError) as exc:
+            LOG.warning(
+                "cannot prune revisions under %s: %s "
+                "(the config was already replaced; continuing)",
+                self._revisions_dir,
+                exc,
+            )
+
     def _prune_revisions(self, active_revision: str) -> None:
         """只保留最新 ``keep_revisions`` 个，但 active revision 永远是回滚点。
 
         active 是当前 ``/xbits/etc/probe.json`` 的内容哈希；如果它恰好是最旧的备份
         （例如 apply A → B → A），按 mtime 裁剪会把它删掉，等于把唯一的回滚点丢掉。
+
+        调用方必须是 ``_prune_revisions_best_effort``：本方法跑在 ``os.replace``
+        之后，任何抛错都只能告警，不能变成 502。
         """
 
         entries = self._revision_entries()
