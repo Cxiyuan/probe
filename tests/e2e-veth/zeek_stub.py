@@ -56,28 +56,44 @@ def read_frames(args: argparse.Namespace) -> None:
     frames_path = Path(args.frames)
     frames_path.parent.mkdir(parents=True, exist_ok=True)
     packet_socket: socket.socket | None = None
+    bound_index = 0
     with frames_path.open("a", encoding="utf-8") as output:
         while not STOP.is_set():
+            # The harness deletes and recreates the dispatch veth between
+            # probe starts, so the AF_PACKET socket has to follow the peer's
+            # ifindex; a socket bound to a deleted ifindex silently stops
+            # receiving.
+            try:
+                current_index = socket.if_nametoindex(args.iface)
+            except OSError:
+                current_index = 0
+            if packet_socket is not None and current_index != bound_index:
+                packet_socket.close()
+                packet_socket = None
+                bound_index = 0
             if packet_socket is None:
-                try:
-                    socket.if_nametoindex(args.iface)
-                except OSError:
+                if current_index == 0:
                     time.sleep(0.05)
                     continue
+                candidate: socket.socket | None = None
                 try:
-                    packet_socket = socket.socket(
+                    candidate = socket.socket(
                         socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL)
                     )
-                    packet_socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
-                    packet_socket.bind((args.iface, 0))
-                    packet_socket.settimeout(0.2)
-                    atomic_write(Path(args.ready), "ready\n")
+                    candidate.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+                    candidate.bind((args.iface, 0))
+                    candidate.settimeout(0.2)
                 except OSError:
-                    if packet_socket is not None:
-                        packet_socket.close()
-                    packet_socket = None
+                    if candidate is not None:
+                        candidate.close()
                     time.sleep(0.05)
                     continue
+                packet_socket = candidate
+                bound_index = current_index
+                atomic_write(
+                    Path(args.ready),
+                    json.dumps({"iface": args.iface, "ifindex": current_index}) + "\n",
+                )
             if pause_file.exists():
                 if not paused_marker.exists():
                     atomic_write(paused_marker, "paused\n")
@@ -96,6 +112,7 @@ def read_frames(args: argparse.Namespace) -> None:
             except OSError:
                 packet_socket.close()
                 packet_socket = None
+                bound_index = 0
                 continue
             record = parse_frame(data)
             record["ts"] = time.time()

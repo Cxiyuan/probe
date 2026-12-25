@@ -768,8 +768,37 @@ class Env:
             "log": {"level": "info"},
         }
 
+    def reset_dispatch_veth(self) -> None:
+        """Remove the probe-owned dispatch pair before a fresh probe starts.
+
+        The probe creates ``o<suffix>`` / ``i<suffix>`` but deliberately does not
+        remove them on shutdown. A new probe process cannot adopt such a pair:
+        its ``netns_target`` is empty, so the host-side ``iflink`` is resolved by
+        ifindex, and on this runner the peer's ifindex inside the netns (2)
+        collides with the host's ``eth0`` (2). The probe then reports
+        ``peer_missing`` forever. FEAT-07 keeps link lifecycle in the harness;
+        the stand-in Zeek rebinds when the peer is recreated.
+        """
+        run_cmd(["ip", "link", "del", "dev", self.zeek_out])
+        run_cmd(["ip", "netns", "exec", self.netns,
+                 "ip", "link", "del", "dev", self.zeek_in])
+
+        def gone() -> bool:
+            try:
+                socket.if_nametoindex(self.zeek_out)
+            except OSError:
+                return True
+            return False
+
+        wait_for(f"dispatch veth {self.zeek_out} to be removed", gone, timeout=10.0)
+        try:
+            self.zeek_ready.unlink()
+        except FileNotFoundError:
+            pass
+
     def start_probe(self, scene: str, spool: dict) -> Probe:
         self.stop_probe()
+        self.reset_dispatch_veth()
         scene_dir = self.run_dir / scene
         scene_dir.mkdir(parents=True, exist_ok=True)
         api_port = free_port()
@@ -1256,7 +1285,12 @@ def scenario_main(env: Env) -> None:
     check(matched == 72, f"matched={matched} != 72")
     check(filtered == 21, f"filtered_out={filtered} != 21 (20 denied + 1 malformed)")
     flow = stats.get("flow", {})
-    check(int(flow.get("denied", 0)) >= 20, f"denied={flow.get('denied')} < 20")
+    # ``denied`` counts denied flows, not frames: the 20 denied frames (both
+    # directions) share one bidirectional 5-tuple, so the first frame is the
+    # single kDeny event and the rest are deny-cache hits.
+    check(int(flow.get("denied", 0)) == 1,
+          f"denied flow count={flow.get('denied')} != 1 "
+          "(the 20 denied frames share one bidirectional 5-tuple)")
     check(int(flow.get("malformed_frames", 0)) >= 1,
           f"malformed_frames={flow.get('malformed_frames')} < 1")
     fragments = flow.get("fragments", {})
