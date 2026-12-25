@@ -143,6 +143,9 @@ class Settings:
     # 打开后登录限速按 X-Forwarded-For 的首个地址分桶。
     trust_proxy: bool = False
     log_limit_max: int = 500
+    # 同一时刻允许的 SSE 日志流（= 并发 `journalctl --follow` 子进程）上限。
+    # 已登录会话也不能无限制起跟随进程，否则一次刷新就能把机器压住（QA S3）。
+    log_stream_max: int = 4
     cookie_name: str = "probe_ui_session"
     cookie_secure: bool = False
     admin_username: str = "admin"
@@ -196,6 +199,9 @@ class Settings:
             ),
             trust_proxy=_env_bool(source, "MANGER_TRUST_PROXY", defaults.trust_proxy),
             log_limit_max=_env_int(source, "MANGER_LOG_LIMIT_MAX", defaults.log_limit_max),
+            log_stream_max=_env_int(
+                source, "MANGER_LOG_STREAM_MAX", defaults.log_stream_max
+            ),
             cookie_name=_env_text(source, "MANGER_COOKIE_NAME", defaults.cookie_name),
             cookie_secure=_env_bool(source, "MANGER_COOKIE_SECURE", defaults.cookie_secure),
             admin_username=_env_text(source, "MANGER_ADMIN_USERNAME", defaults.admin_username),
@@ -262,6 +268,8 @@ class Settings:
             raise ConfigError("MANGER_PROBE_MAX_CONCURRENCY must be within 1..32")
         if self.log_limit_max < 1:
             raise ConfigError("MANGER_LOG_LIMIT_MAX must be >= 1")
+        if not (1 <= self.log_stream_max <= 32):
+            raise ConfigError("MANGER_LOG_STREAM_MAX must be within 1..32")
         if not self.cookie_name.strip():
             raise ConfigError("MANGER_COOKIE_NAME must not be empty")
         if not self.admin_username.strip():

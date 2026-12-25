@@ -39,6 +39,9 @@ def test_settings_shape(client: TestClient, csrf: str) -> None:
     assert payload["security"]["min_password_len"] == 8
     assert payload["sampler"]["enabled"] is False
     assert payload["logs"]["limit_max"] == 500
+    # SSE 并发名额：上限来自配置，活动数是当前在跟的流（空闲时为 0）。
+    assert payload["logs"]["stream_max"] == 4
+    assert payload["logs"]["active_streams"] == 0
 
 
 def test_settings_capability_matrix(client: TestClient, csrf: str) -> None:

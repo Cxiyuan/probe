@@ -49,6 +49,7 @@ def test_from_env_parses_values() -> None:
             "MANGER_COOKIE_SECURE": "true",
             "MANGER_TRUST_PROXY": "yes",
             "MANGER_PROBE_MAX_CONCURRENCY": "6",
+            "MANGER_LOG_STREAM_MAX": "8",
             "MANGER_SAMPLE_PERSIST_RETENTION_S": "7200",
             "MANGER_PROBE_TOKEN": "x" * 32,
         }
@@ -61,6 +62,7 @@ def test_from_env_parses_values() -> None:
     assert settings.cookie_secure is True
     assert settings.trust_proxy is True
     assert settings.probe_max_concurrency == 6
+    assert settings.log_stream_max == 8
     assert settings.sample_persist_retention_s == 7200
     assert settings.probe_token == "x" * 32
 
@@ -167,6 +169,20 @@ def test_validate_rejects_bad_probe_concurrency() -> None:
         replace(Settings(), probe_max_concurrency=33).validate()
 
 
+def test_log_stream_max_default() -> None:
+    # SSE 并发名额默认 4：1 够用但太紧（日志页 + 第二个标签页），太大等于没限。
+    assert Settings().log_stream_max == 4
+    Settings().validate()
+
+
+def test_validate_rejects_bad_log_stream_max() -> None:
+    for value in (0, 33, -1):
+        with pytest.raises(ConfigError):
+            replace(Settings(), log_stream_max=value).validate()
+    for value in (1, 32):
+        replace(Settings(), log_stream_max=value).validate()
+
+
 def test_origin_allowed() -> None:
     allowed = ("127.0.0.1", "localhost", "::1")
     assert origin_allowed("http://127.0.0.1:8080", allowed)
@@ -202,6 +218,7 @@ def test_check_mode_does_not_touch_db(
     }
     assert payload["sampler"]["persist_retention_s"] == 86400
     assert payload["probe"]["auth"] == "none"
+    assert payload["logs"] == {"limit_max": 500, "stream_max": 4}
     assert not db_path.exists()
     assert not db_path.parent.exists()
 

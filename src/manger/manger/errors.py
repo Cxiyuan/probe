@@ -29,6 +29,8 @@ ERROR_CODES = frozenset(
         "invalid_argument",
         "invalid_password",
         "logs_unavailable",
+        # SSE 并发名额已满：可重试（关掉一个已有的流再来），不是服务故障。
+        "too_many_streams",
         # 配置写路径（root helper v2）：BFF 只按 code 分支，message 只用于展示。
         "helper_unavailable",
         "helper_timeout",

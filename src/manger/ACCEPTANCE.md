@@ -13,14 +13,14 @@
 ## 当前实测（随 CI 更新）
 
 - `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
-- 300 个测试通过，总覆盖率 93.12%（门禁 65%）；新代码 `routes/config.py`
-  （144 行，含 `_content_bytes`）与 `routes/logs.py`、`manger/static_ui.py` 仍为 100%，
+- 306 个测试通过，总覆盖率 93.21%（门禁 65%）；`routes/logs.py`（78 行，含并发名额）、
+  `routes/config.py`（144 行，含 `_content_bytes`）与 `manger/static_ui.py` 仍为 100%，
   `journal_stream.py` 94%、`helper_client.py` 95%、`store.py` 98%。
-- 证据：run 51776717528（push）与 run 51777147311（pull_request），head `6885a3a`，
-  2026-12-25，含 W12 QA S2（AC-87..AC-89）。上一批：run 51765843532 / 51765848596
-  （W8 日志 SSE T-3A）、51755525764 / 51755533034（W7 加固 T-69）、
-  51751891031 / 51751896658（配置写路径 T-36..T-38）、51606170874（T.2 P0 加固）、
-  51605069854（鉴权边界）。
+- 证据：run 51784910053（push）与 run 51784915791（pull_request），head `6ff34a7`，
+  2026-12-25，含 W15 SSE 并发上限（AC-91）。上一批：run 51776717528 / 51777147311
+  （W12 QA S2，AC-87..AC-89）、51765843532 / 51765848596（W8 日志 SSE T-3A）、
+  51755525764 / 51755533034（W7 加固 T-69）、51751891031 / 51751896658（配置写路径 T-36..T-38）、
+  51606170874（T.2 P0 加固）、51605069854（鉴权边界）。
 
 ## A. 配置与进程
 
@@ -188,3 +188,9 @@
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
 | AC-90 | 关键端点（`POST /auth/login`、`POST /auth/bootstrap`、`POST /auth/logout`、`GET /auth/session`、`GET /overview`、`GET`/`PUT /config/draft`、`POST /config/validate`、`POST /config/apply`、`GET /config/revisions`、`POST /config/revisions/{rev}/rollback`）的 OpenAPI 2xx JSON schema 必须是 `$ref` → `components.schemas` 的具名模型，模型 `properties` 非空且不是整段 `additionalProperties`；`overview.bff/probe/system/sampler` 与 `config/revisions[]` 等需要收窄的嵌套对象同样是具名模型；模型字段集合与现行响应逐字段一致（响应体不变，FastAPI 按模型过滤，漏字段由既有响应用例打红）；模型名稳定（`ui` 生成类型依赖）。`ui/` 与 `schema.d.ts` 不在本 PR 同步 | `tests/test_openapi_models.py::test_key_endpoints_use_named_response_models`、`test_session_model_fields_are_nullable_not_missing`、`test_overview_nested_objects_are_modelled`、`test_config_models_cover_nested_fields`、`test_models_declared_in_components` |
+
+## P. W15 SSE 并发上限（T-72）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-91 | `GET /api/ui/v1/logs/stream` 有**全局**并发上限 `MANGER_LOG_STREAM_MAX`（默认 4，校验 1..32，`--check` 的 `logs.stream_max` 回显）：名额满时返回普通 JSON `429 too_many_streams`，message 含上限与当前活动数（`max N`/`active M`），且**不启动** journalctl；名额在启动失败 `503 logs_unavailable`、启动时意外异常/取消、流正常结束、客户端断开时都归还（不泄漏、重复 release 不会把上限“还”大）；`GET /settings` 的 `logs` 段给出 `stream_max` 与 `active_streams`（`source`/`unit`/`limit_max`/`query_max_len` 不变） | `tests/test_logs.py::test_logs_stream_rejects_when_slot_taken`、`test_logs_stream_start_failure_releases_slot`、`test_logs_stream_unexpected_start_error_releases_slot`、`test_stream_slot_helpers_guard_double_release`、`tests/test_settings.py::test_validate_rejects_bad_log_stream_max`、`tests/test_settings_api.py::test_settings_shape` |

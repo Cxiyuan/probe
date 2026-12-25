@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
@@ -17,7 +18,7 @@ from fastapi.responses import StreamingResponse
 from manger.errors import ApiError
 from manger.journal import JournalUnavailable, level_rank, read_journal, validate_since
 from manger.journal_stream import start_journal_stream
-from manger.routes.deps import get_state, require_csrf
+from manger.routes.deps import AppState, get_state, require_csrf
 
 router = APIRouter(
     prefix="/api/ui/v1",
@@ -27,6 +28,39 @@ router = APIRouter(
 
 MAX_QUERY_LEN = 128
 DEFAULT_STREAM_LINES = 50
+
+
+async def acquire_stream_slot(state: AppState) -> bool:
+    """非阻塞地拿一个 SSE 名额：拿不到返回 ``False``，调用方回 429。
+
+    ``asyncio.Semaphore`` 没有非阻塞的 ``acquire``，但 ``locked()`` 为假就说明「还有空位
+    且没有等待者」，此时 CPython 的 ``acquire()`` 只做 ``_value -= 1``，不让出事件循环。
+    因此在单事件循环里「检查 + 获取」是原子的，这里永远不会把请求挂起。
+
+    先检查后获取还有一层意义：只要有一个流在排队（等名额），``locked()`` 必为真，
+    后来者拿到的是 429 而不是无限排队。
+    """
+
+    semaphore = state.log_stream_semaphore
+    if semaphore.locked():
+        return False
+    await semaphore.acquire()
+    state.log_streams_active += 1
+    return True
+
+
+def release_stream_slot(state: AppState) -> None:
+    """归还名额：计数减一 + ``release``，供 ``finally`` 与启动失败路径共用。
+
+    这是唯一的幂等点：计数归零后再调用是 no-op，名额不会被“还”成超过上限。
+    路由里「启动失败」与「生成器 finally」互斥（流没起来就不会有生成器），
+    所以每个成功取到的名额恰好归还一次。
+    """
+
+    if state.log_streams_active <= 0:
+        return
+    state.log_streams_active -= 1
+    state.log_stream_semaphore.release()
 
 
 def parse_filters(
@@ -145,6 +179,19 @@ async def logs_stream(
 
     min_rank, needle = parse_filters(level=level, q=q, since=since)
 
+    # 并发上限：名额满就直接 429，绝不启动 journalctl（否则“限额”只是心理安慰）。
+    # message 带上上限与当前活动数，UI 能直接告诉用户是谁占着名额。
+    if not await acquire_stream_slot(state):
+        raise ApiError(
+            429,
+            "too_many_streams",
+            "too many concurrent log streams: "
+            f"max {state.settings.log_stream_max}, active {state.log_streams_active}",
+        )
+
+    # 名额可能经由两条互斥的路径归还：启动失败（下面）与流结束/断开的 finally。
+    # 流没起来就没有生成器，所以每个名额只会归还一次（详见 release_stream_slot）。
+
     # 关键：进程必须在返回响应之前起来。起不来就还是普通的 503 JSON，
     # 而不是先 200 再在流里报错（前端对这两种情况的处理完全不同）。
     try:
@@ -156,10 +203,25 @@ async def logs_stream(
             needle=needle,
         )
     except JournalUnavailable as exc:
+        # 503 发生在拿到名额之后：先归还再报错，否则这一格永远回不来。
+        release_stream_slot(state)
         raise ApiError(503, "logs_unavailable", str(exc)) from exc
+    except BaseException:
+        # 取消/意外异常同样不能漏掉名额，然后原样抛出（含 CancelledError）。
+        release_stream_slot(state)
+        raise
+
+    async def frames() -> AsyncGenerator[str, None]:
+        """包一层只为落名额：正常结束、运行中异常、客户端断开都由 finally 归还。"""
+
+        try:
+            async for frame in stream.frames(is_disconnected=request.is_disconnected):
+                yield frame
+        finally:
+            release_stream_slot(state)
 
     return StreamingResponse(
-        stream.frames(is_disconnected=request.is_disconnected),
+        frames(),
         media_type="text/event-stream",
         headers={
             # SSE 必须禁用缓存与代理缓冲，否则前端只能看到“卡住的最后一行”。

@@ -138,6 +138,9 @@ async def read_settings(request: Request) -> dict[str, Any]:
             "unit": settings.probe_unit,
             "limit_max": settings.log_limit_max,
             "query_max_len": 128,
+            # SSE 名额：stream_max 是配置上限，active_streams 是当前占用（观测值）。
+            "stream_max": settings.log_stream_max,
+            "active_streams": state.log_streams_active,
         },
         "capabilities": [dict(item) for item in CAPABILITIES],
     }
