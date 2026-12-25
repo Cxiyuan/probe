@@ -149,7 +149,6 @@ private:
                 break;
             }
             if (!is_retry) {
-                retry_expected = false;
                 last_seq = frame.seq;
                 have_seq = true;
             }

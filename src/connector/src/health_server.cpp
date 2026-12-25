@@ -19,7 +19,7 @@ namespace {
 
 constexpr const char* kLoopbackHost = "127.0.0.1";
 constexpr std::uint64_t kListenWaitMs = 3000;
-constexpr std::size_t kMaxHealthRequestBytes = 64 * 1024;
+constexpr std::size_t kMaxHealthRequestBytes = std::size_t{64} * 1024;
 
 }  // namespace
 

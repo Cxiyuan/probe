@@ -281,7 +281,8 @@ bool apply_json(const json& root, ConnectorConfig& config, std::string& error) {
                 return false;
             }
             std::uint64_t max_line = config.suricata.max_line_bytes;
-            if (!get_uint(suricata, "max_line_bytes", 1024, 4 * 1024 * 1024, max_line,
+            if (!get_uint(suricata, "max_line_bytes", 1024,
+                          std::uint64_t{4} * 1024 * 1024, max_line,
                           "config.inputs.suricata", error)) {
                 return false;
             }

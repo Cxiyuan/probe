@@ -61,7 +61,7 @@ void StderrLogger::log(LogLevel level, const std::string& message) {
     std::fflush(stderr);
 }
 
-bool parse_log_level(std::string text, LogLevel& out) noexcept {
+bool parse_log_level(const std::string& text, LogLevel& out) noexcept {
     if (iequals(text, "trace")) {
         out = LogLevel::kTrace;
         return true;

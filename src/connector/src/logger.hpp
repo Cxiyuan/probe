@@ -25,7 +25,7 @@ private:
     std::mutex mutex_;
 };
 
-bool parse_log_level(std::string text, LogLevel& out) noexcept;
+bool parse_log_level(const std::string& text, LogLevel& out) noexcept;
 
 }  // namespace internal
 }  // namespace connector
