@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "probe-helper"
+version = "0.1.0"
+description = "probe 特权动作 helper：固定动作白名单 + AF_UNIX + SO_PEERCRED 校验"
+requires-python = ">=3.12"
+# 只依赖标准库：特权进程的依赖面越小越好，CI 装的就是生产要跑的。
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "mypy==1.13.0",
+    "pytest==8.3.4",
+    "pytest-cov==6.0.0",
+    "ruff==0.8.4",
+]
+
+[project.scripts]
+probe-helper = "probe_helper.__main__:main"
+
+[tool.setuptools]
+packages = ["probe_helper"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "RUF"]
+ignore = [
+    "E501",  # 行宽交给格式化
+    "N818",  # PeerLookupError / PathNotAllowedError 之外的短名更贴合协议错误码
+    "RUF001",  # 中文全角标点在注释/文档串里是正常写法，不当作混淆字符
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["probe_helper", "tests"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["probe_helper", "tests"]
+mypy_path = "."
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+strict_equality = true
+warn_redundant_casts = true
+warn_unused_configs = true
+warn_return_any = false
+
+[[tool.mypy.overrides]]
+module = ["pytest", "pytest.*", "_pytest", "_pytest.*"]
+ignore_missing_imports = true
