@@ -118,7 +118,7 @@
 | 打开/读取失败、路径不是普通文件（含 FIFO/目录） | `unavailable` | `true` | 权限/路径错误；FIFO 用 `O_NONBLOCK` 打开，不得阻塞 API |
 | 文件 > 8192 B、嵌套 > 32 层、非法 JSON、缺字段 | `unknown` | `true` | 解析边界（8192 B 本身可接受） |
 | 文件含 raw NUL 字节（含“合法 JSON + NUL + 垃圾”） | `unknown` | `true` | vendored nlohmann 把 NUL 当 `end_of_input`，必须在 parse 前拒绝 |
-| `reason`/`detail` 含非法 UTF-8 | 按其余字段判定 | 按其余字段判定 | 脱敏为 `?`；完整校验 overlong/surrogate/>U+10FFFF/截断，响应仍是合法 UTF-8 |
+| 状态文件任意位置含 raw 非法 UTF-8（ill-formed/overlong/surrogate/>U+10FFFF/截断） | `unknown` | `true` | lexer 在 parse 阶段拒绝，整份文档无效，`reason=null` |
 | `age_ms > stale_ms` | `unknown` | `true` | 旧 A/C 不再采信 |
 | `updated_monotonic_ms` 在未来 | `unknown` | `true` | 时钟异常 |
 | `boot_id` 与本机不匹配 | `unknown` | `true` | 重启后的旧文件 |
@@ -128,8 +128,11 @@
 （恰好 8192 B 可接受，8193 B 起降级）、parse 前拒绝 raw NUL、做嵌套深度护栏、
 解析使用 `third_party/nlohmann/json.hpp` 的 `allow_exceptions=false`；读取/解析异常
 按 30 秒限频写 warn 审计日志，文件不存在不写日志（避免 connector 未部署时刷屏）。
-所有进 JSON 的字符串先经完整 UTF-8 校验脱敏（overlong/surrogate/>U+10FFFF/截断均
-替换），响应序列化另用 `error_handler_t::replace` + 兜底，任何读取错误都不得变成 500。
+状态文件内的字符串由解析器保证 UTF-8 合法：任意位置含 raw 非法 UTF-8 即整份
+文档无效（`unknown`、`reason=null`）。probe 自己生成/回显的字符串（`detail`、
+`reason`、审计日志等）在输出前经完整 UTF-8 校验脱敏（overlong/surrogate/
+>U+10FFFF/截断均替换为 `?`），响应序列化另用 `error_handler_t::replace` + 兜底，
+任何读取错误都不得变成 500。
 
 ### 3.6 `modules.kafka`（控制状态派生，不是 broker 探活）
 
@@ -185,9 +188,10 @@ capture/Zeek/Suricata/spool 的动作属于 FEAT-06b，未在本版本实现。
 - 配置：默认值、范围、未知键、旧配置启动、`--check-config` 无副作用、
   `config_to_json` 包含新段（`src/framework/tests/test_framework.cpp`）。
 - 健康：无状态文件、合法 A/C、非法 JSON、NUL 后缀、截断多字节、raw 非法 UTF-8
-  （含 overlong/surrogate/>U+10FFFF）、8192/8193 边界、深嵌套、目录/FIFO、
-  过期 stale、超大文件、读取失败、boot_id 不匹配、reason 脱敏；端点始终 200
-  且字段可解析（`tests/unit/api/api_test.cpp`）。
+  （ill-formed/overlong/surrogate/>U+10FFFF → 整份 `unknown`、`reason=null`）、
+  8192/8193 边界、深嵌套、目录/FIFO、probe 生成 `detail` 含非法 UTF-8 仍 200
+  且脱敏、过期 stale、超大文件、读取失败、boot_id 不匹配、reason 脱敏；端点始终
+  200 且字段可解析（`tests/unit/api/api_test.cpp`）。
 - 统计：新增 `connector`/`kafka` 且旧字段不回归。
 - CI：`build-test`（单元/集成）、`runtime-verification`（真实 root 启动 +
   状态文件 A/C/过期/非法/缺失场景断言）、`contract-tests`、`connector-e2e`、

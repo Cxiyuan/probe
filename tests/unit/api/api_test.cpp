@@ -659,7 +659,9 @@ void test_health_modules_and_connector_state(Fixture& fixture) {
         CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
     }
 
-    // reason 含 raw 非法 UTF-8（0xFF/0xFE/截断的多字节）：脱敏为 '?'，端点仍 200。
+    // raw 非法 UTF-8 落在 JSON 字符串内：vendored lexer 在 parse 阶段即拒绝
+    // （ill-formed UTF-8），整份文档无效 -> state=unknown、reason=null，
+    // 不得把非法字节带进响应。
     {
         std::string invalid_reason = "bad";
         const unsigned char invalid_bytes[] = {0xff, 0xfe, 0xe4, 0xb8};
@@ -670,18 +672,16 @@ void test_health_modules_and_connector_state(Fixture& fixture) {
         health = request(fixture, "GET", "/api/v1/health");
         CHECK_EQ(health.status, 200);
         body = parse_body(health);
-        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("A"));
-        CHECK_FALSE(body["modules"]["connector"]["stale"].get<bool>());
-        const std::string sanitized =
-            body["modules"]["connector"]["reason"].get<std::string>();
-        CHECK_TRUE(is_valid_utf8(sanitized));
-        CHECK_TRUE(sanitized.find('?') != std::string::npos);
-        CHECK_TRUE(sanitized.rfind("bad", 0) == 0);
-        CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(),
-                 std::string("available"));
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+                 std::string("unknown"));
+        CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+        CHECK_TRUE(body["modules"]["connector"]["reason"].is_null());
+        CHECK_TRUE(body["modules"]["connector"]["last_state"].is_null());
+        CHECK_TRUE(!body["modules"]["connector"]["detail"].get<std::string>().empty());
+        CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
     }
 
-    // overlong(C0 AF) / surrogate(ED A0 80) / >U+10FFFF(F4 90 80 80)：同样必须脱敏。
+    // overlong(C0 AF) / surrogate(ED A0 80) / >U+10FFFF(F4 90 80 80)：同样整份无效。
     {
         std::string invalid_reason = "x";
         const unsigned char invalid_bytes[] = {0xc0, 0xaf, 0xed, 0xa0, 0x80,
@@ -693,13 +693,11 @@ void test_health_modules_and_connector_state(Fixture& fixture) {
         health = request(fixture, "GET", "/api/v1/health");
         CHECK_EQ(health.status, 200);
         body = parse_body(health);
-        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(), std::string("A"));
-        CHECK_FALSE(body["modules"]["connector"]["stale"].get<bool>());
-        const std::string sanitized =
-            body["modules"]["connector"]["reason"].get<std::string>();
-        CHECK_TRUE(is_valid_utf8(sanitized));
-        CHECK_TRUE(sanitized.rfind("x", 0) == 0);
-        CHECK_TRUE(sanitized.find('?') != std::string::npos);
+        CHECK_EQ(body["modules"]["connector"]["state"].get<std::string>(),
+                 std::string("unknown"));
+        CHECK_TRUE(body["modules"]["connector"]["stale"].get<bool>());
+        CHECK_TRUE(body["modules"]["connector"]["reason"].is_null());
+        CHECK_EQ(body["modules"]["kafka"]["state"].get<std::string>(), std::string("unknown"));
     }
 
     // boot_id 不匹配（重启后的旧文件）：unknown，不采信 monotonic 时间。
@@ -813,11 +811,15 @@ void test_connector_state_fifo() {
 }
 
 void test_connector_state_invalid_utf8_path() {
-    // 状态路径本身带 overlong 字节（C0 AF）：detail 会把路径回显给客户端，
-    // 必须经同一 sanitizer 脱敏，否则 strict dump 会 500。
+    // probe 自己生成/回显的 detail（这里是配置路径）可能带非法 UTF-8：
+    // 覆盖 overlong(C0 AF)/surrogate(ED A0 80)/>U+10FFFF(F4 90 80 80)/
+    // 截断(E4 B8)/ill-formed(FF FE)，必须脱敏为 '?'，不得让 dump 抛 500。
     std::string name = "probe-api-connector-state-bad-" + std::to_string(::getpid());
-    name.push_back(static_cast<char>(0xc0));
-    name.push_back(static_cast<char>(0xaf));
+    const unsigned char invalid_bytes[] = {0xc0, 0xaf, 0xed, 0xa0, 0x80, 0xf4, 0x90,
+                                           0x80, 0x80, 0xe4, 0xb8, 0xff, 0xfe};
+    for (const unsigned char byte : invalid_bytes) {
+        name.push_back(static_cast<char>(byte));
+    }
     const auto dir = std::filesystem::temp_directory_path() / name;
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

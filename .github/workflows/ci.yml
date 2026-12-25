@@ -959,16 +959,18 @@ jobs:
             (.modules.connector.detail | contains("NUL")) and
             .modules.kafka.state == "unknown"
           ' <<<"${health}" >/dev/null
-          # raw 非法 UTF-8（0xFF/0xFE）在 reason 中：脱敏后端点仍 200 且 JSON 可解析。
+          # raw 非法 UTF-8（0xFF/0xFE）在 JSON 字符串内：lexer 在 parse 阶段拒绝
+          # 整份文档，必须降级 unknown 且 reason=null（不得把非法字节带进响应）。
           printf '{"state":"A","epoch":7,"pid":12345,"boot_id":"%s","updated_monotonic_ms":%s,"reason":"bad\xff\xfe"}\n' \
             "${boot_id}" "$(mono_ms)" |
             sudo tee /run/probe/egress/connector-state.json >/dev/null
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
           jq -e '
-            .modules.connector.state == "A" and
-            .modules.connector.stale == false and
-            (.modules.connector.reason | startswith("bad")) and
-            .modules.kafka.state == "available"
+            .modules.connector.state == "unknown" and
+            .modules.connector.stale == true and
+            .modules.connector.reason == null and
+            (.modules.connector.detail | contains("JSON")) and
+            .modules.kafka.state == "unknown"
           ' <<<"${health}" >/dev/null
           # 深嵌套（>32 层）与 8193 字节上限：解析前护栏直接降级。
           python3 -c 'print("[" * 40 + "]" * 40)' |
