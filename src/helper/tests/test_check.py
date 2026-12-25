@@ -209,6 +209,8 @@ def test_validate_checks_systemctl_only_when_restart_is_enabled(
     settings = Settings(
         probe_bin=str(probe_stub),
         socket_path=str(short_dir / "h.sock"),
+        allowed_uid_spec=str(os.getuid()),
+        allowed_gid_spec=str(os.getgid()),
         allow_restart=True,
     )
     if not os.access(SYSTEMCTL_BIN, os.X_OK):
