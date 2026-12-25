@@ -358,6 +358,7 @@ class Actions:
 __all__ = [
     "REGISTRY",
     "SPECS",
+    "STDERR_TAIL_CHARS",
     "ActionSpec",
     "Actions",
     "ApplyBusyError",
@@ -367,7 +368,6 @@ __all__ = [
     "PathNotAllowedError",
     "RevisionConflictError",
     "Runner",
-    "STDERR_TAIL_CHARS",
     "UnknownActionError",
     "UnsupportedError",
     "UpstreamFailedError",
