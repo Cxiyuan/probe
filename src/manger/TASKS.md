@@ -261,7 +261,8 @@
          只记写方法，GET/SSE 天然排除；路径不带 query，**不记**请求体/Cookie/CSRF/
          Authorization；`actor` 在处理器之前从会话取（logout 会删行），登录/bootstrap
          成功时按刚认证的管理员记；`result` = 2xx/3xx `ok`、401/403 `denied`、
-         其余 4xx `failed`、5xx `error`；未知路径回 `http.<method>`。
+         其余 4xx `failed`、5xx `error`；未知路径回 `http.<method>`
+         （W22 的 T-43.1 第 5 条已取消该兜底，改为只审计已登记的写路径）。
       3. 审计写失败只记 warning，原请求状态码/响应体不变（`append_audit` 抛错用例覆盖
          200/403/404 三条路径）。
       4. `GET /api/ui/v1/audit`（session 必需，GET 免 CSRF）：`limit` 1..500（默认 100）、
@@ -297,13 +298,15 @@
       S3 顺手补：带 query 的写请求 `path` 断言、Host/Origin/415 门的 `audit_events` 断言、
       v3 老库 → `initialize()` 升级用例。
       375 passed / 94.18% 覆盖率（基线 359 @ `fc9fb31`，本轮 +16：新增 9 个用例函数 + 7 个参数化 case），ruff/mypy/compileall/`--check` 全过，
-      run 51820281901（push）/ 51820316320（PR），head `6d12978`，PR #112（未合并）；
+      首轮 run 51820281901（push）/ 51820316320（PR），head `6d12978`，PR #112；
       ci 51820281911（push）/ 51820316360（PR）全绿。
-      已知红：`ui` 的 `openapi-contract`（51820281931/51820316309）——新增
-      `has_more`/`next_cursor` 让 `ui/src/api/schema.d.ts` 漂移，这是本轮把 `src/manger/**`
-      纳入 ui.yml 触发面后**第一次真的抓到契约漂移**；按「只改 src/manger/** 与 ui.yml」
-      的约束未在本分支重新生成，UI 侧 `npm run sync:openapi` 后即转绿
-      （`ui-ci`/`ui-real-bff` 已绿，运行时旧客户端不受影响：`events` 形状不变）。
+      本轮把 `src/manger/**` 纳入 ui.yml 触发面后**第一次真的抓到契约漂移**：新增
+      `has_more`/`next_cursor` 让 `ui/src/api/schema.d.ts` 漂移，`ui` 的 `openapi-contract`
+      在 `6d12978` 上红（51820281931/51820316309）；已在同 PR 内由 `61760ef`
+      （UI 侧 `npm run sync:openapi`）同步，`ui` 转绿（ui run 51823554 push /
+      51825228525 PR），`ui-ci`/`ui-real-bff` 全绿，运行时旧客户端不受影响
+      （`events` 形状不变）。PR #112 最终 head `2a025fa`（已合并进 main）：
+      manger 51827006989 / ui 51827006883 全绿。
 - [ ] T-44 多管理员与角色（单管理员够用时不做）。
 
 ## T.5 前端协作交付物

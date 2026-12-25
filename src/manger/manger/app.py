@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -46,7 +47,9 @@ ANONYMOUS_ACTOR = "anonymous"
 # 这两个动作在本请求里才建立会话（请求头的 Cookie 还是旧的），成功后 actor 按管理员记。
 AUDIT_LOGIN_ACTIONS = frozenset({"auth.login", "auth.bootstrap"})
 
-# 写操作路径 → 规范化动作名。未命中的路径**不审计**（见 ``audit_action``）。
+# 固定写路径（method + path 全等）→ 规范化动作名。未命中的路径**不审计**
+# （见 ``audit_action``）。带 id/sha 的动态族见下面的 ``AUDIT_RULES_ITEM`` /
+# ``AUDIT_CONFIG_ROLLBACK``：只做受限正则整段匹配，不做前缀猜测。
 AUDIT_ACTIONS: dict[tuple[str, str], str] = {
     ("POST", "/api/ui/v1/auth/login"): "auth.login",
     ("POST", "/api/ui/v1/auth/bootstrap"): "auth.bootstrap",
@@ -61,6 +64,12 @@ AUDIT_ACTIONS: dict[tuple[str, str], str] = {
     ("POST", "/api/ui/v1/settings/password"): "settings.password",
     ("POST", "/api/ui/v1/engines/zeek/check"): "engines.check",
 }
+
+# 动态族：`[^/]+` 只吃一段，且 ``fullmatch`` 锁死整段路径。
+# `/rules/7/extra`、`/config/revisions/x`（缺 /rollback）、
+# `/config/revisions/x/rollback/extra` 都不会命中 → 不审计。
+AUDIT_RULES_ITEM = re.compile(r"/api/ui/v1/rules/[^/]+")
+AUDIT_CONFIG_ROLLBACK = re.compile(r"/api/ui/v1/config/revisions/[^/]+/rollback")
 
 logger = logging.getLogger("manger")
 
@@ -136,18 +145,25 @@ def audit_action(method: str, path: str) -> str | None:
 
     只记**已登记**的写路径，不给未知路径兜底成 ``http.<method>``：任何本机进程都能
     对不存在的路径发写请求（404/415/403 都有），若一并落库就能把 90 天审计表灌满，
-    把真正的操作记录淹掉。登记表（``AUDIT_ACTIONS`` + 下面两个前缀族）之外一律不写。
+    把真正的操作记录淹掉。登记口径：
+
+    - 固定路径：``AUDIT_ACTIONS`` 里 method + path 全等；
+    - 动态族：``PUT|DELETE /rules/<一段>``、``POST /config/revisions/<一段>/rollback``，
+      用受限正则 ``fullmatch`` 整段匹配（不做 ``startswith`` 前缀猜测）。
+
+    其它一律 ``None``：`PUT /rules/7/extra`、`POST /config/revisions/x`（缺
+    ``/rollback``）、``/config/revisions/x/rollback/extra`` 都不算已登记。
     """
 
     known = AUDIT_ACTIONS.get((method, path))
     if known is not None:
         return known
-    if path.startswith("/api/ui/v1/rules/"):
+    if AUDIT_RULES_ITEM.fullmatch(path):
         if method == "PUT":
             return "rules.update"
         if method == "DELETE":
             return "rules.delete"
-    if path.startswith("/api/ui/v1/config/revisions/"):
+    if method == "POST" and AUDIT_CONFIG_ROLLBACK.fullmatch(path):
         return "config.rollback"
     return None
 
@@ -307,9 +323,9 @@ def create_app(
         """写操作留痕（T-43）：请求照常走，回响应后补一条审计。
 
         注册在 ``request_guard`` 之后 → 位于其外层，连被 Host/Origin/JSON 门拒绝的写
-        请求也留痕（这些拒绝本身就是安全事件）。只留**已登记**的写路径（见
-        ``audit_action``）；未登记的 ``http.<method>`` 兜底已取消，避免本机进程用
-        404/415 请求灌满审计表。
+        请求也留痕（这些拒绝本身就是安全事件）。只留**已登记**的写路径（``audit_action``
+        的固定路径表 + 两条受限动态正则）；既无 ``http.<method>`` 兜底，也不按前缀
+        放行任意子路径——否则本机进程用 404/415 请求就能灌满审计表。
 
         硬约束：审计**不得**改变原请求语义。actor 解析与落库都包在兜底里，失败只记
         warning，响应原样返回；未处理异常也先记一条 500/error 再把异常原样抛出。

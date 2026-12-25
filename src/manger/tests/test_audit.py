@@ -3,6 +3,9 @@
 口径（见 ``manger/app.py`` 的 ``audit_writes`` 中间件）：
 
 - 只记写方法（POST/PUT/PATCH/DELETE），GET 天然排除（含 SSE ``/logs/stream``）；
+- 只记**已登记**的写路径：固定表 method+path 全等，加 `/rules/<一段>`（PUT/DELETE）与
+  `/config/revisions/<一段>/rollback`（POST）两条受限正则；其它路径（含多一段的子路径、
+  方法不对的 404/405）一律不落库，没有 `http.<method>` 兜底；
 - 记录字段是白名单：ts/actor/method/path(无 query)/status/client_ip/result/action；
   请求体、Cookie、CSRF token、Authorization 一律不落库；
 - 结果分类：2xx/3xx=ok、401/403=denied、其余 4xx=failed、5xx=error；
@@ -185,7 +188,94 @@ def test_unknown_write_path_is_not_audited(
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "not_found"
     assert state_of(app).store.count_audit() == before
-    assert state_of(app).store.list_audit(limit=10, action="http.post") == []
+    # 表里只有 csrf 夹具那一次登录，没有 404 写路径的任何花样。
+    assert {row.action for row in state_of(app).store.list_audit(limit=50)} == {
+        "auth.login"
+    }
+
+
+def test_unregistered_write_subpaths_are_not_audited(
+    client: TestClient, app: FastAPI, csrf: str
+) -> None:
+    # 前缀放行会把不存在的子路径也灌进审计表：这里逐条锁死「不落库」。
+    before = state_of(app).store.count_audit()
+
+    extra_segment = client.put(
+        f"{API}/rules/7/extra", json=RULE_BODY, headers={CSRF_HEADER: csrf}
+    )
+    assert extra_segment.status_code == 404
+    assert extra_segment.json()["error"]["code"] == "not_found"
+
+    # 缺 /rollback 的 revisions 子路径也是未登记。
+    missing_rollback = client.post(
+        f"{API}/config/revisions/{'a' * 64}",
+        json={"restart": False},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert missing_rollback.status_code == 404
+
+    extra_rollback = client.post(
+        f"{API}/config/revisions/{'a' * 64}/rollback/extra",
+        json={"restart": False},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert extra_rollback.status_code == 404
+
+    # 方法不对的固定路径同样不算已登记（405 不是写路径白名单）。
+    wrong_method = client.delete(f"{API}/rules", headers={CSRF_HEADER: csrf})
+    assert wrong_method.status_code == 405
+    assert wrong_method.json()["error"]["code"] == "method_not_allowed"
+
+    wrong_restart = client.put(f"{API}/system/restart", headers={CSRF_HEADER: csrf})
+    assert wrong_restart.status_code == 405
+
+    assert state_of(app).store.count_audit() == before
+    # 只有夹具的登录一条：404/405 的写路径一条都没插进去。
+    assert {row.action for row in state_of(app).store.list_audit(limit=50)} == {
+        "auth.login"
+    }
+
+
+def test_registered_dynamic_write_paths_are_audited(
+    client: TestClient, app: FastAPI, csrf: str
+) -> None:
+    # 受限正则命中的真实动态路径照常留痕（不是只放行固定表）。
+    created = client.post(f"{API}/rules", json=RULE_BODY, headers={CSRF_HEADER: csrf})
+    assert created.status_code == 201
+    rule_id = created.json()["rule"]["id"]
+
+    updated = client.put(
+        f"{API}/rules/{rule_id}",
+        json={**RULE_BODY, "proto": "tcp"},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert updated.status_code == 200
+    removed = client.delete(f"{API}/rules/{rule_id}", headers={CSRF_HEADER: csrf})
+    assert removed.status_code == 200
+
+    # rollback 的 sha 是动态段：测试环境没有 root helper → 503，但仍应留痕。
+    revision = "b" * 64
+    rollback = client.post(
+        f"{API}/config/revisions/{revision}/rollback",
+        json={"restart": False},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert rollback.status_code == 503
+    assert rollback.json()["error"]["code"] == "helper_unavailable"
+
+    rows = state_of(app).store.list_audit(limit=10)
+    assert [(row.action, row.path, row.result) for row in rows] == [
+        (
+            "config.rollback",
+            f"{API}/config/revisions/{revision}/rollback",
+            "error",
+        ),
+        ("rules.delete", f"{API}/rules/{rule_id}", "ok"),
+        ("rules.update", f"{API}/rules/{rule_id}", "ok"),
+        ("rules.create", f"{API}/rules", "ok"),
+        # csrf 夹具的登录：唯一一条非本轮写入的记录。
+        ("auth.login", f"{API}/auth/login", "ok"),
+    ]
 
 
 def test_get_requests_are_not_audited(client: TestClient, app: FastAPI, csrf: str) -> None:
@@ -560,15 +650,31 @@ def test_purge_audit_store_method(tmp_path: Path) -> None:
         ("POST", "/api/ui/v1/config/validate", "config.validate"),
         ("POST", "/api/ui/v1/config/apply", "config.apply"),
         ("POST", "/api/ui/v1/config/revisions/abc/rollback", "config.rollback"),
+        (
+            "POST",
+            f"/api/ui/v1/config/revisions/{'a' * 64}/rollback",
+            "config.rollback",
+        ),
         ("POST", "/api/ui/v1/system/restart", "system.restart"),
         ("POST", "/api/ui/v1/settings/password", "settings.password"),
         ("POST", "/api/ui/v1/engines/zeek/check", "engines.check"),
-        # 未命中路径不猜也不落库：返回 None。
+        # 未命中路径不猜也不落库：返回 None（不再有 http.<method> 兜底）。
         ("POST", "/api/ui/v1/unknown", None),
         ("PATCH", "/api/ui/v1/overview", None),
         ("DELETE", "/api/ui/v1/settings", None),
-        # 前缀族只认 PUT/DELETE 与 rollback，POST 到 /rules/<x> 不算已登记。
+        # 动态族只认「恰好一段」：多一段、少 /rollback、方法不对都不算已登记。
         ("POST", "/api/ui/v1/rules/7/extra", None),
+        ("PUT", "/api/ui/v1/rules/7/extra", None),
+        ("DELETE", "/api/ui/v1/rules/7/extra", None),
+        ("PUT", "/api/ui/v1/rules/7/", None),
+        ("PUT", "/api/ui/v1/rules", None),
+        ("DELETE", "/api/ui/v1/rules", None),
+        ("POST", "/api/ui/v1/rules/7", None),
+        ("POST", "/api/ui/v1/config/revisions/x", None),
+        ("POST", "/api/ui/v1/config/revisions/x/rollback/extra", None),
+        ("PUT", "/api/ui/v1/config/revisions/x/rollback", None),
+        ("DELETE", "/api/ui/v1/config/revisions/x/rollback", None),
+        ("POST", "/api/ui/v1/config/revisions/", None),
     ],
 )
 def test_audit_action_mapping(method: str, path: str, action: str | None) -> None:
