@@ -161,6 +161,9 @@
          `application/json`，堵住「chunked + text/plain」绕过 415 的口子。
       本轮范围外（已记入 PR 说明）：BFF 全量 `response_model`、真实 BFF UI e2e、
       SSE 并发上限。
+      300 个测试、总覆盖率 93.12%（`routes/config.py` 仍 100%，新增
+      `request_has_body` 的全部分支被覆盖，`manger/app.py` 与改动前同为 91%），
+      run 51776717528（push）/ 51777147311（PR），head `6885a3a`，PR #98。
 
 ## T.6 探针侧状态（外部依赖，不在本分支实现）
 
