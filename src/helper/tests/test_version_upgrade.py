@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import os
@@ -16,10 +17,18 @@ from typing import Any
 import pytest
 
 from probe_helper import __version__
-from probe_helper.actions import MAX_PROBE_VERSION_CHARS, REGISTRY, SPECS, Actions
+from probe_helper.actions import (
+    MAX_PROBE_VERSION_CHARS,
+    PROBE_VERSION_TIMEOUT_S,
+    REGISTRY,
+    SPECS,
+    Actions,
+)
 from probe_helper.errors import InvalidParamsError, PathNotAllowedError, UnsupportedError
 from probe_helper.settings import MAX_ARTIFACT_BYTES, UPDATES_DIR
 from probe_helper.upgrade import (
+    ALLOWLIST_NAME,
+    allowlist_path,
     resolve_artifact_path,
     validate_artifact_shape,
     validate_artifact_size,
@@ -113,10 +122,25 @@ def test_version_uses_the_fixed_probe_argv(runner: FakeRunner) -> None:
     make_actions(runner).invoke("version", {})
     assert len(runner.calls) == 1
     assert runner.calls[0].argv == [PROBE_BIN, "--version"]
-    assert runner.calls[0].timeout == 10.0
+    # 短超时预算：min(HELPER_SUBPROCESS_TIMEOUT_S=10s, 3s) —— BFF 的读超时是 10s。
+    assert PROBE_VERSION_TIMEOUT_S == 3.0
+    assert runner.calls[0].timeout == 3.0
     # 子进程环境仍是白名单（PATH + PROBE_API_TOKEN），不继承 helper 的整套 env。
     assert set(runner.calls[0].env or {}) <= {"PATH", "PROBE_API_TOKEN"}
     assert "PATH" in (runner.calls[0].env or {})
+
+
+def test_version_timeout_never_exceeds_the_short_budget(runner: FakeRunner) -> None:
+    make_actions(runner, subprocess_timeout_s=1.5).invoke("version", {})
+    assert runner.calls[0].timeout == 1.5
+
+
+def test_version_does_not_raise_its_timeout_above_the_short_budget(
+    runner: FakeRunner,
+) -> None:
+    # 即使运维把 HELPER_SUBPROCESS_TIMEOUT_S 调到 120s，version 仍然最多 3s。
+    make_actions(runner, subprocess_timeout_s=120.0).invoke("version", {})
+    assert runner.calls[0].timeout == PROBE_VERSION_TIMEOUT_S
 
 
 def test_version_reports_the_upgrade_switch(runner: FakeRunner) -> None:
@@ -127,6 +151,25 @@ def test_version_reports_the_upgrade_switch(runner: FakeRunner) -> None:
 def test_version_keeps_only_the_first_stdout_line(runner: FakeRunner) -> None:
     runner.stdout = b"\nprobe 1.0.0\nwarning: later line\n"
     assert make_actions(runner).invoke("version", {})["probe_version"] == "probe 1.0.0"
+
+
+def test_version_redacts_secrets_in_stdout(runner: FakeRunner) -> None:
+    # stdout 与 stderr 同一条掩码路径：版本串也可能把 token 打出来。
+    runner.stdout = b"probe 1.0.0 PROBE_API_TOKEN=deadbeef\nlater line\n"
+    result = make_actions(runner).invoke("version", {})
+
+    assert result["probe_error"] is None
+    assert result["probe_version"] is not None
+    assert "deadbeef" not in json.dumps(result)
+    assert result["probe_version"].startswith("[redacted")
+
+
+def test_version_redacts_secrets_but_keeps_a_clean_first_line(
+    runner: FakeRunner,
+) -> None:
+    runner.stdout = b"probe 2.0.0\nPROBE_API_TOKEN=deadbeef\n"
+    version = make_actions(runner).invoke("version", {})["probe_version"]
+    assert version == "probe 2.0.0"
 
 
 def test_version_truncates_a_long_version_string(runner: FakeRunner) -> None:
@@ -211,15 +254,49 @@ def test_upgrade_is_disabled_by_default(runner: FakeRunner, updates_dir: Path) -
 
 
 def test_upgrade_checks_the_switch_before_touching_the_filesystem(
-    runner: FakeRunner, updates_dir: Path
+    runner: FakeRunner, updates_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 形态合法但路径在 updates 之外：开关关闭时仍然 501（不做 realpath/stat），
-    # 这样“某个 artifact 在不在”不会成为未开放动作的探测面。
+    # 形态合法但路径在 updates 之外：开关关闭时仍然 501。这里把文件系统入口全部
+    # 换成“调用即失败”的桩，断言 os.stat / os.path.realpath / os.path.islink / open
+    # 一次都没被调用 —— “某个 artifact 在不在”不是未开放动作的探测面。
+    actions = make_actions(runner, updates_dir=updates_dir)
+    touched: list[str] = []
+
+    def forbid(name: str) -> Any:
+        def _boom(*_args: object, **_kwargs: object) -> Any:
+            touched.append(name)
+            raise AssertionError(f"{name} must not be called with HELPER_ALLOW_UPGRADE=0")
+
+        return _boom
+
+    monkeypatch.setattr(os, "stat", forbid("os.stat"))
+    monkeypatch.setattr(os.path, "realpath", forbid("os.path.realpath"))
+    monkeypatch.setattr(os.path, "islink", forbid("os.path.islink"))
+    monkeypatch.setattr(builtins, "open", forbid("open"))
+
     with pytest.raises(UnsupportedError) as excinfo:
-        make_actions(runner, updates_dir=updates_dir).invoke(
-            "upgrade.probe", {"artifact_path": "/etc/shadow", "sha256": "a" * 64}
-        )
+        actions.invoke("upgrade.probe", {"artifact_path": "/etc/shadow", "sha256": "a" * 64})
+
     assert excinfo.value.status == 501
+    assert "HELPER_ALLOW_UPGRADE" in excinfo.value.message
+    assert touched == []
+
+
+def test_upgrade_disabled_does_not_stat_a_valid_path_either(
+    runner: FakeRunner, updates_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """开关关闭时，即使是 updates/ 内的真实 artifact，也不得 stat/realpath。"""
+
+    artifact = write_artifact(updates_dir)
+    actions = make_actions(runner, updates_dir=updates_dir)
+
+    def _boom(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("filesystem must not be touched with HELPER_ALLOW_UPGRADE=0")
+
+    monkeypatch.setattr(os.path, "realpath", _boom)
+    monkeypatch.setattr(os, "stat", _boom)
+    with pytest.raises(UnsupportedError):
+        actions.invoke("upgrade.probe", upgrade_params(artifact))
 
 
 def test_upgrade_validates_then_returns_501(runner: FakeRunner, updates_dir: Path) -> None:
@@ -230,9 +307,15 @@ def test_upgrade_validates_then_returns_501(runner: FakeRunner, updates_dir: Pat
 
     assert excinfo.value.code == "unsupported"
     assert excinfo.value.status == 501
-    assert "not implemented" in excinfo.value.message
-    assert "nothing was written" in excinfo.value.message
-    assert sha256_of(ARTIFACT_BYTES) in excinfo.value.message
+    message = excinfo.value.message
+    # 本期只验形态/大小：message 必须说清楚“内容哈希与签名都没验”，
+    # 不能写成 “artifact validation passed”。
+    assert "shape/size validated" in message
+    assert "content sha256/signature not verified" in message
+    assert "artifact validation passed" not in message
+    assert "not implemented" in message
+    assert "nothing was written" in message
+    assert sha256_of(ARTIFACT_BYTES) in message
     # 没有任何子进程：不覆盖 probe、不 systemctl。
     assert runner.calls == []
     # 只读：updates 目录不变，也没有生成 releases 目录。
@@ -250,6 +333,47 @@ def test_upgrade_restart_does_not_reach_systemctl(
     with pytest.raises(UnsupportedError):
         actions.invoke("upgrade.probe", upgrade_params(artifact, restart=True))
     assert runner.calls == []
+
+
+# ---- 信任根（allowlist）：本期只钉位置，不读文件 ---------------------------------
+
+
+def test_allowlist_path_is_the_documented_trust_root(updates_dir: Path) -> None:
+    # 内容 sha256 的判据是运维维护的 <updates>/allowlist.json，不是 RPC 入参。
+    assert ALLOWLIST_NAME == "allowlist.json"
+    assert allowlist_path(str(updates_dir)) == str(updates_dir / "allowlist.json")
+    assert allowlist_path() == "/var/lib/probe-helper/updates/allowlist.json"
+
+
+def test_upgrade_does_not_read_the_allowlist_this_cycle(
+    runner: FakeRunner, updates_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本期 501 不下载、不读 allowlist、不比对内容哈希：事后的 open 必须为 0 次。"""
+
+    artifact = write_artifact(updates_dir)
+    (updates_dir / ALLOWLIST_NAME).write_text(
+        json.dumps({"sha256": [sha256_of(ARTIFACT_BYTES)]}), encoding="utf-8"
+    )
+    actions = make_actions(runner, allow_upgrade=True, updates_dir=updates_dir)
+
+    opened: list[str] = []
+    real_open = builtins.open
+
+    def tracking_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        opened.append(str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+    with pytest.raises(UnsupportedError) as excinfo:
+        actions.invoke("upgrade.probe", upgrade_params(artifact))
+
+    assert opened == []
+    assert "content sha256/signature not verified" in excinfo.value.message
+    assert "allowlist" in excinfo.value.message
+    # 只 stat 了 artifact，没有动 allowlist。
+    assert sorted(entry.name for entry in updates_dir.iterdir()) == sorted(
+        [ARTIFACT_NAME, ALLOWLIST_NAME]
+    )
 
 
 # ---- upgrade.probe：入参形态（纯内存校验，先于开关） -------------------------
