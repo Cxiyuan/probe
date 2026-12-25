@@ -172,7 +172,8 @@ docker run -d --name probe-suricata \
 
 支持（已在 CI 实测或由 8.0.8 源码路径确认）：
 
-- 目录模式连续消费 + 仅 alert 的 `unix_stream` EVE + community-id + pcap_filename；
+- 目录模式连续消费 + 仅 alert 的 `unix_stream` EVE + community-id + pcap_filename
+  （仅提示字段，检测滞后时可能指向别的文件，见 §5）；
 - 非 root、只读 rootfs、`--network none`、cap-drop、资源限制下启动与运行；
 - SIGTERM 优雅退出（退出码 0）、SIGUSR2 规则热重载；
 - 配置/规则错误与 0 规则拒绝启动（退出码 2）；
@@ -229,9 +230,10 @@ docker run -d --name probe-suricata \
   --cap-drop ALL --user 10001:10001` 下 `--check` → 空规则/坏规则/缺配置退出码
   2 → 后台启动、SIGUSR2 重载、SIGTERM 退出码 0。
 - `suricata-e2e`（GitHub Actions，真实容器）：生成 pcap 命中 ET sid 2049400，AF_UNIX
-  server 收 EVE；断言仅 `event_type=alert`、含 community-id、无 flow/stats、无
-  `.part` 文件名、同一次运行不重复；覆盖 E1–E4、quarantine、重启重放、SIGUSR2，
-  输出 `measurements.json` 与容器日志 artifact。
+  server 收 EVE；断言仅 `event_type=alert`、含 community-id、无 flow/stats；按每文件
+  唯一的 5 元组（client port）断言 E1–E4、quarantine、重启重放、SIGUSR2 的投递/
+  去重/重放各一次（不用 pcap_filename，见 §5），输出 `measurements.json` 与容器日志
+  artifact。
 - probe 单测（`tests/unit/spool/spool_test.cpp`）：handoff 可见性/权限/mtime 单调/
   淘汰顺序/启动对账/链接失败重试/默认关闭/跨盘失败；`.part` 永不出现在 ready 顶层。
 - 本文未测项不得写成已支持；新增能力必须先在 CI 实测并更新 §6/§7。

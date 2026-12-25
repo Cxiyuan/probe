@@ -45,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pcaps  # noqa: E402
 
 RULE_SID = 2049400
+CLIENT_IP = pcaps.CLIENT_IP  # E2E 生成流量的客户端地址（$EXTERNAL_NET 侧）
 QUARANTINE_MAX = 256
 # Default runmode is autofp: each detect thread has its own EVE connection and
 # alert writes block once that connection's kernel buffer fills (SO_RCVBUF=2048
