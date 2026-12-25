@@ -202,6 +202,8 @@ def create_app(
             resolved.helper_socket,
             timeout_s=resolved.helper_timeout_s,
         ),
+        # 名额在应用装配时按配置一次性创建：路由只拿不建，避免每个请求各自一份上限。
+        log_stream_semaphore=asyncio.Semaphore(resolved.log_stream_max),
     )
 
     @app.middleware("http")

@@ -184,6 +184,23 @@
       `tests/test_openapi_models.py` 5 条），ruff/mypy/compileall/`--check` 冒烟全过，
       run 51784257325（push）/ 51784262221（PR），head `c7f2a3a`，PR #101。
 
+- [x] T-72（W15 SSE 并发上限，AC-91）：给 `GET /logs/stream` 加全局并发名额：
+      1. `Settings.log_stream_max`（`MANGER_LOG_STREAM_MAX`，默认 4，校验 1..32），
+         `python -m manger --check` 新增 `logs.stream_max` 回显。
+      2. `AppState.log_stream_semaphore`（`create_app` 按上限创建）+ `log_streams_active`
+         计数（单事件循环内不加锁，只做观测）。
+      3. 路由在启动 journalctl **之前**非阻塞取名额：`locked()` 为假时 `acquire()` 走
+         CPython 快路径（只做 `_value -= 1`，不让出事件循环），所以「检查 + 获取」在单
+         事件循环里是原子的；取不到就 `429 too_many_streams`（message 含 `max`/`active`），
+         且不启动子进程。503（journalctl 缺失）、启动时意外异常/取消、流正常结束、
+         客户端断开都归还名额；`released` 标记 + 计数下限保证不会双重归还。
+      4. `GET /settings` 的 `logs` 段新增 `stream_max`、`active_streams`，原有字段不动。
+      并发用例做法：上限设 1 的 app + 注入「阻塞的启动点」（`await asyncio.sleep` 轮询
+      `threading.Event`）：第一个 `GET /logs/stream` 在后台线程停在启动点（名额已占、
+      响应未返回），主线程发第二个请求断言 429 且启动点只被调用 1 次；放行并 join 后
+      再请求 200，`active_streams` 回到 0。
+      测试数与 CI 取证：见 AC-91 及本轮 PR。
+
 ## T.6 探针侧状态（外部依赖，不在本分支实现）
 
 - [x] M1（Zeek 内 nDPI 集成）已完成并合并：PR #54 → merge `abccd0d`；

@@ -41,10 +41,15 @@ class AppState:
     throttle: AttemptThrottle
     started_at: float
     helper: HelperClient
+    # SSE 日志流的全局名额（按 Settings.log_stream_max 在 create_app 里创建）：
+    # 名额用尽时新连接直接 429，不再起新的 journalctl --follow。
+    log_stream_semaphore: asyncio.Semaphore
     # 口令校验是阻塞的 scrypt；整个进程只允许少量并发，避免把 CPU 吃满。
     password_semaphore: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(2)
     )
+    # 当前进行中的 SSE 流数：单事件循环内读写，不需要锁，只用于观测（/settings）。
+    log_streams_active: int = 0
     bootstrap_token: str | None = None
     metadata: dict[str, str] = field(default_factory=dict)
     overview_cache: dict[str, Any] | None = None

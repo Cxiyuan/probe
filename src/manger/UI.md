@@ -155,6 +155,11 @@ MANGER_UI_DIR=/opt/probe-ui/ui
   `event: error` + 与错误封套同构的 `data`，客户端应在收到后重连或退回轮询。
   日志页接“实时尾随”开关时用 `EventSource` + Cookie 即可（GET 不需要 CSRF），
   未登录会得到普通 JSON `401`，先渲染登录态再连流。
+  并发是全局的：同时最多 `log_stream_max` 条流（`MANGER_LOG_STREAM_MAX`，默认 4，1..32），
+  超出返回普通 JSON `429 too_many_streams`（message 带 `max`/`active`，且**不会**启动
+  journalctl）。`GET /settings` 的 `logs.stream_max` / `logs.active_streams` 给出上限与当前
+  占用：EventSource 对非 200 只会静默重试，所以重连前先看这两个值，或直接退回轮询；
+  同一页面重开流之前先 `EventSource.close()`，否则旧流还占着名额。
 - 离线态：`probe.available=false` 时保留页面结构、显示错误码，不跳错误页。
 
 ## CI

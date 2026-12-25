@@ -73,6 +73,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "max_body": settings.max_upstream_body,
                         "auth": "bearer" if settings.probe_token else "none",
                     },
+                    "logs": {
+                        "limit_max": settings.log_limit_max,
+                        # SSE 并发名额（journalctl --follow 子进程上限）。
+                        "stream_max": settings.log_stream_max,
+                    },
                 },
                 ensure_ascii=False,
                 sort_keys=True,

@@ -97,6 +97,13 @@
 返回 `503 logs_unavailable`；运行中非 0 退出发一条 `event: error` 再关闭，
 不会假装流还在。
 
+并发口径（QA S3）：整个 BFF 同时最多 `MANGER_LOG_STREAM_MAX` 条流（默认 4，校验
+1..32），每条流对应一个 `journalctl --follow` 子进程；名额满时新请求直接
+`429 too_many_streams`（message 含上限与当前活动数），**不**启动子进程，所以已登录
+会话反复刷新日志页也不会把跟随进程堆起来。名额在启动失败/意外异常/流结束/客户端断开
+时都会归还；`GET /settings` 的 `logs.stream_max` 与 `logs.active_streams` 是同一份口径
+（配置上限 + 当前占用），UI 可据此决定是否还允许再开一条流。
+
 ### P1 配置写路径（root helper v2，BFF 已接入）
 
 | 编号 | 功能点 | 归属 | 端点 | 状态 |
