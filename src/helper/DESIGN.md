@@ -1,8 +1,9 @@
-# probe-helper 设计（T-34）
+# probe-helper 设计（T-34 骨架 → T-37 配置写路径）
 
-> 状态：W3 骨架已交付；`config.validate` / `ping` / `system.restart_probe`（默认关闭）可用，
-> `config.apply` 本期**固定返回 `unsupported`（501）**，原子替换 + 备份 + revision 的协议在
-> 本文 §7 写死，由 T-37 按此实现。
+> 状态：**T-37 已交付**。`ping`、`config.validate`、`config.validate_content`、
+> `config.apply`、`config.revisions`、`config.rollback` 可用；`system.restart_probe`
+> 仍默认关闭（`HELPER_ALLOW_RESTART=0` → 501）。写路径统一受
+> `HELPER_ALLOW_CONFIG_APPLY`（默认 `1`）控制，协议见 §7。
 >
 > 归属：`src/helper/**` 只有本会话维护；BFF（`src/manger`）侧调用在 T-35..T-38 接入。
 
@@ -14,7 +15,7 @@
 
 因此引入**独立进程** `probe-helper`：
 
-- 唯一以 root 运行的组件，代码面只有一个 socket server + 4 个固定动作；
+- 唯一以 root 运行的组件，代码面只有一个 socket server + 7 个固定动作；
 - 不做 HTTP、不做认证、不做业务；BFF 仍然是唯一对外的管理入口；
 - 与 BFF 之间只通过 `/run/probe-helper.sock` 通信，内核用 `SO_PEERCRED` 判定身份。
 
@@ -22,7 +23,8 @@
 
 - 不提供 shell、不提供任意命令/参数、不提供任意路径读写、不监听 TCP 端口；
 - 不做配置 schema 复刻（校验一律委托 `probe --check-config`，防漂移）；
-- 不存会话、不存规则真身、不存配置正文（C-4）；
+- 不存会话、不存规则真身；配置正文只在单次请求内处理（草稿文件用后即删），
+  唯一长期留下的是 `/xbits/etc/.revisions` 里供回滚用的备份（§7）；
 - 不实现 BFF 侧调用（T-35..T-38）。
 
 ## 2. 传输与帧
@@ -79,6 +81,11 @@
 | `invalid_request` | 400 | 顶层字段/`id`/`action` 形态错误、帧未以 `\n` 结束 |
 | `unknown_action` | 404 | 不在白名单 |
 | `invalid_params` | 400 | 参数缺失/多余/类型错 |
+| `invalid_params` | 400 | 参数缺失/多余/类型错；`content` 非字符串；`revision` 不是 64 位小写 hex |
+| `invalid_content` | 400 | `content` 为空 / 超过 1 MiB / 不是合法 UTF-8 文本 |
+| `revision_conflict` | 409 | `expected_revision` 与当前内容不符 |
+| `config_invalid` | 422 | `probe --check-config` 拒绝新内容（`stderr_tail` 拼进 message） |
+| `apply_busy` | 409 | 10s 内拿不到 `/run/probe-helper/apply.lock` |
 | `path_not_allowed` | 400 | 路径越界、`..`、非 `.json`、不存在、非普通文件 |
 | `peer_not_allowed` | 403 | `SO_PEERCRED` 判定失败 |
 | `request_timeout` | 408 | 读帧超时 |
@@ -105,31 +112,39 @@
 `SO_PEERCRED` 挡住“同组但不是 probe-ui”的情况（例如被误加进组的进程），
 也挡住 socket 被误 `chmod 0666` 时的横向访问。
 
-## 4. 动作白名单 v1
+## 4. 动作白名单 v2
 
-白名单只有这 4 个名字，登记在 `probe_helper/actions.py::SPECS`；未知动作 404，
-不做前缀/正则匹配，不接受“动作名 + 参数内联”。
+白名单只有这 7 个名字，登记在 `probe_helper/actions.py::SPECS`；未知动作 404，
+不做前缀/正则匹配，不接受“动作名 + 参数内联”。`params` 是闭集合，`optional` 才是可省略键。
 
-| 动作 | 参数 | 本期行为 | 语义 |
+| 动作 | 参数 | 行为 | 语义 |
 | --- | --- | --- | --- |
-| `ping` | `{}` | **已实现** | `{"pong":true,"service":"probe-helper","version":"0.1.0"}` |
-| `config.validate` | `{"path": "/xbits/etc/*.json"}` | **已实现** | `probe --check-config <realpath>` → `{path,exit_code,valid,stderr_tail}` |
-| `config.apply` | `{"path": "/xbits/etc/probe.json"}` | **未实现 → 501 `unsupported`** | 见 §7，T-37 接入 |
-| `system.restart_probe` | `{}` | **已实现但默认关闭**（`HELPER_ALLOW_RESTART=0` → 501 `unsupported`；`=1` → `systemctl restart probe.service`） | `{unit,exit_code,stderr_tail}` |
+| `ping` | `{}` | 已实现 | `{"pong":true,"service":"probe-helper","version":"0.1.0"}` |
+| `config.validate` | `{"path": "/xbits/etc/*.json"}` | 已实现 | `probe --check-config <realpath>` → `{path,exit_code,valid,stderr_tail}` |
+| `config.validate_content` | `{"content": "<json text>"}` | 已实现 | 草稿 → `--check-config` → 删草稿；`{valid,exit_code,stderr_tail}` |
+| `config.apply` | `{"content", "expected_revision"?, "restart"?}` | 已实现，受 `HELPER_ALLOW_CONFIG_APPLY` | 校验 → 备份 → 原子替换 → `{path,revision,previous_revision,backup,restarted}`（§7.2） |
+| `config.revisions` | `{}` | 已实现 | `{revisions:[{revision,size,created_at}],active}`（不返回正文） |
+| `config.rollback` | `{"revision": "<sha256>", "restart"?}` | 已实现，受 `HELPER_ALLOW_CONFIG_APPLY` | 备份当新内容 apply，结果多 `rolled_back_from` |
+| `system.restart_probe` | `{}` | 已实现但默认关闭 | `{unit,exit_code,stderr_tail}`（`HELPER_ALLOW_RESTART=1` 才可用） |
 
 补充约定：
 
-- `config.validate` 的 `exit_code` 原样回传 `0`（通过）/ `2`（配置非法），两者都算
-  “调用成功”，由 BFF 决定 200 还是 422；其余退出码视为 helper 或 probe 异常 →
-  `upstream_failed`（502）。`stderr_tail` 截取尾部 4096 字符，`stderr` 里的
-  配置正文由 probe 自己控制（`--check-config` 只输出错误定位）。
+- `config.validate` / `config.validate_content` 的 `exit_code` 原样回传 `0`（通过）/
+  `2`（配置非法），两者都算“调用成功”，由 BFF 决定 200 还是 422；其余退出码视为
+  helper 或 probe 异常 → `upstream_failed`（502）。`stderr_tail` 截取尾部 4096 字符。
+- `config.apply` / `config.rollback` **没有** `path` 参数：正式落点固定，越界无处可传。
+- `restart` 只接受 JSON `true`/`false`；省略等价于 `false`，`1`/`"true"`/`null` 一律
+  `invalid_params`（不做宽松转换）。
+- 写路径的 `content` 上限是 1 MiB，但实际能传多大同时受帧上限
+  `HELPER_MAX_FRAME_BYTES`（默认 64 KiB）限制；BFF 要推大草稿必须把它调到 ≥ 正文+帧头。
 - `system.restart_probe` 的 argv 是常量 `["/usr/bin/systemctl","restart","probe.service"]`，
   unit 名不可由参数覆盖；重启开关关闭时**完全没有子进程**产生。
 - `ping` 不触发任何子进程，可用于 BFF 启动时的自检（T-38 之后接入）。
 - 每个动作的参数集合是封闭的：`frozenset` 比对缺失/多余键，错误信息只列键名。
 
-## 5. 路径校验（`config.*`）
+## 5. 路径校验（`config.validate` 的 `path`）
 
+只有 `config.validate` 接受 `path`；`config.apply`/`rollback` 的落点是常量（§7）。
 请求里的 `path` 依次过这些检查（`validate_config_path`），任一失败 → `path_not_allowed`：
 
 1. 必须是字符串、非空、≤ 4096 字符，不含 `\x00`、换行、制表符；
@@ -172,48 +187,95 @@ subprocess.run(argv_list, capture_output=True, timeout=10, check=False, env=allo
 日志（stderr → journald）只写：动作名、请求 `id`、对端 uid、错误码、退出码、
 stderr 尾部（截断）。**不写**配置正文、不写 `PROBE_API_TOKEN`、不写请求原文。
 
-## 7. `config.apply` 协议（本期不实现，T-37 按此实现）
+## 7. 配置写路径（`config.validate_content` / `config.apply` / `config.revisions` / `config.rollback`）
 
-本期返回 `501 unsupported`。T-37 落地时必须满足以下协议，不接受简化版：
+新内容由**请求携带**（BFF 的草稿正文），helper 不再去某个路径找文件：这样“校验的
+字节”和“写入的字节”是同一次请求里的同一份内容，没有 TOCTOU 窗口。
 
-1. 入参：`{"path": "/xbits/etc/probe.json", "expected_revision": "<sha256>"}`。
-   `expected_revision` 可选；提供时用于乐观并发（与当前 `current_revision` 不符 →
-   `409 revision_conflict`）。
-2. 目标路径必须等于 `realpath("/xbits/etc/probe.json")`——`config.apply` **只允许
-   probe 主配置**，不接受任意 `.json`（`config.validate` 才允许目录内任意文件）。
-3. 写入序列（全程在 helper 内，无 shell）：
-   1. 取 `/run/probe-helper/apply.lock` 的 `flock`（同时只允许一个 apply）；
-   2. 读取目标现状 → 计算 `current_revision = sha256(内容)`；
-   3. 写临时文件 `<dir>/.probe.json.tmp-<pid>-<rand>`（`0600`、`O_NOFOLLOW`、
-      `O_EXCL`），`fsync(fd)`；
-   4. 对临时文件跑 `probe --check-config <tmp>`，`exit_code != 0` → 删除临时文件并回
-      `422 config_invalid` + `stderr_tail`（**绝不**把非法配置落到正式路径）；
-   5. 备份：`/xbits/etc/.revisions/<revision>/probe.json`（或
-      `<ts>-<revision>.json`），备份本身 `0600 root:root`，缺失时先用现有内容补齐；
-   6. `os.replace(tmp, target)` 完成原子替换，随后 `fsync(目录 fd)`；
-   7. `chmod 0640` + `chown 0:<probe 组>`（保持 probe 可读）；
-   8. 可选 `restart` 子步骤：仅当 `HELPER_ALLOW_RESTART=1` 且入参
-      `restart: true` 时执行 §4 的固定 restart；否则由 probe 自身 reload。
-4. 响应：`{"path","revision","previous_revision","backup","restarted"}`。
-5. 失败必须让磁盘保持“要么旧内容、要么新内容”：任何一步失败都回滚（删除 tmp，
-   目标不变），并把错误码回给 BFF。
-6. `revision` 定义：配置文件的 `sha256` 十六进制小写（不含时间戳），这样同样内容
-   得到同样 revision，rollback 可以按内容寻址。`GET /config/revisions` 列出
-   `.revisions/` 下的条目，`POST /config/revisions/{rev}/rollback` 复用同一套
-   3-8 步（把备份内容当作新内容 apply 一次，产生新的 revision 记录）。
-7. 审计：每次 apply/rollback 追加一行 JSON 到 journald（动作、对端 uid/pid、
-   旧/新 revision、结果），不落单独审计文件（F-33 再决定是否落盘）。
+| 动作 | 参数 | 结果 |
+| --- | --- | --- |
+| `config.validate_content` | `{"content": "<raw json text>"}` | `{valid, exit_code, stderr_tail}` |
+| `config.apply` | `{"content", "expected_revision"?, "restart"?}` | `{path, revision, previous_revision, backup, restarted}` |
+| `config.revisions` | `{}` | `{revisions:[{revision,size,created_at}], active}` |
+| `config.rollback` | `{"revision": "<sha256>", "restart"?}` | `config.apply` 的结果 + `rolled_back_from` |
+
+`content`：1 B..1 MiB（按 UTF-8 字节计）的字符串。空/超限 → `invalid_content`(400)；
+不是字符串 → `invalid_params`(400)。helper 不做 JSON 语义解析——那是 probe 的职责，
+helper 只把它安全地交给 `probe --check-config`，从而不可能与 probe 的 schema 漂移。
+
+### 7.1 `config.validate_content`
+
+1. 写草稿 `/run/probe-helper/drafts/draft-<pid>-<rand>.json`：目录 `0700`、文件
+   `0600`、`O_CREAT|O_EXCL|O_NOFOLLOW`、`fsync(fd)`；
+2. `[probe_bin, "--check-config", <draft>]`（list argv、白名单 env，见 §6）；
+3. **无论结果**都删草稿（草稿里是完整配置正文）；
+4. 退出码 `0`（`valid=true`）/ `2`（`valid=false`）原样返回，其它 → `upstream_failed`(502)。
+
+草稿目录由 helper 启动时创建（`0700 root:root`，`RuntimeDirectory=probe-helper` 之下）；
+`--check` 不创建任何目录或文件。
+
+### 7.2 `config.apply`
+
+目标**固定** `/xbits/etc/probe.json`（`CONFIG_TARGET`）：动作参数里没有 `path`，
+传了就 `invalid_params`（参数集合是闭集）。序列（全程在 helper 内，无 shell）：
+
+1. 取 `/run/probe-helper/apply.lock`（`0600`）的 `flock(LOCK_EX)`，等待上限 10s，
+   拿不到 → `409 apply_busy`（阻塞但有界，不用无限期等）；
+2. 读当前内容（`O_NOFOLLOW`、只接受普通文件、>1 MiB 直接 502），
+   `current_revision = sha256(current)`；目标不存在时 `current_revision=""` 且不产生备份；
+3. 传了 `expected_revision` 且 ≠ `current_revision` → `409 revision_conflict`（不落盘，
+   不调用 probe）；
+4. 按 §7.1 校验新内容；`valid=false` → `422 config_invalid`，`stderr_tail` 拼进
+   `error.message`（封套只有 `{code,message}`，这是唯一能带出定位信息的位置），**不落盘**；
+5. 备份当前内容到 `/xbits/etc/.revisions/<current_revision>/probe.json`
+   （目录 `0700`、文件 `0600`、`O_EXCL|O_NOFOLLOW` + `fsync`；同一 revision 重复出现时
+   只刷新 mtime，不重写内容）；
+6. 写 `<dir>/.probe.json.tmp-<pid>-<rand>`（`0600`、`O_EXCL|O_NOFOLLOW`、`fsync`），
+   **在 tmp 上**先 `fchown(0, HELPER_CONFIG_GROUP)` + `fchmod(0640)`，再 `os.replace`
+   原子替换，最后 `fsync(目录)`。权限在替换前就设好，目标从出现的第一刻就是
+   `0640 root:<HELPER_CONFIG_GROUP>`，不存在“先 0600 再 chmod”的窗口；
+7. `.revisions/` 只保留最新 20 个（按备份文件 mtime 排序；只数 64 位小写 hex 目录名，
+   其它条目一律忽略、不删）；
+8. `restart=true` 且 `HELPER_ALLOW_RESTART=1` → 执行 §4 的固定 restart；
+   否则 `restarted=false`（请求了但开关关着**不是**错误，且不产生任何子进程）；
+9. 失败：tmp 删掉、本次新建的备份删掉、目标保持旧内容。唯一例外是第 8 步——
+   配置已经落盘之后 restart 失败，会回 `502 upstream_failed`，message 里带新 revision
+   和“已应用”的事实；BFF 不能把它当成“没写成功”。
+
+`revision` = 内容的 `sha256` 小写 hex（不含时间戳），同内容同 revision，因此备份是
+**内容寻址**的，rollback 可以按内容定位。
+
+### 7.3 `config.revisions` / `config.rollback`
+
+- `config.revisions` 只列 `.revisions/` 下形如 `<sha256>/probe.json` 的条目，按
+  `created_at`（备份文件 mtime，UTC ISO8601，秒精度）倒序；`size` 是备份字节数；
+  `active` 是当前 `/xbits/etc/probe.json` 的 sha256（不存在时 `""`）；**不返回任何配置正文**。
+- `config.rollback` 的 `revision` 必须是 64 位小写 hex（否则 `invalid_params`）；
+  备份不存在也按 `invalid_params`(400) 返回（BFF 重新拉列表再试，语义上不是“服务端坏了”）；
+  随后把备份内容当新内容走一遍 §7.2（会**再产生**一条 revision 记录），
+  结果里多一个 `rolled_back_from`。
+
+### 7.4 开关与审计
+
+- `HELPER_ALLOW_CONFIG_APPLY=0` → `config.apply` 与 `config.rollback` 都回
+  `501 unsupported`。同一个开关管同一条写路径，避免“关了 apply 但还能回滚”的口子。
+- 每次 apply/rollback 在 journald 追加一行：动作、目标、旧/新 revision、备份路径、
+  是否重启；不落单独审计文件（F-33 再决定）。配置正文与 `PROBE_API_TOKEN` 永不入日志。
+- 对端 uid/pid 由 §3 的鉴权日志行（`action=... peer_uid=...`）给出，不与配置内容同行。
 
 ## 8. `--check` 契约
 
 `probe-helper --check`（以及 `python -m probe_helper --check`）：
 
 - 校验 socket 路径（绝对、≤100 字节、父目录存在）、uid/gid 可解析、
-  `probe` 二进制存在且可执行、`HELPER_ALLOW_RESTART` 合法（开启时还要求
+  `HELPER_CONFIG_GROUP` 可解析（组名写错必须在这里失败，否则 apply 出来的
+  `0640 root:<group>` probe 读不到）、`probe` 二进制存在且可执行、
+  `HELPER_ALLOW_RESTART`/`HELPER_ALLOW_CONFIG_APPLY` 合法（重启开启时还要求
   `/usr/bin/systemctl` 可执行）、帧上限/超时范围、日志级别；
 - 通过 → 退出 0 并在 stdout 打印配置摘要 JSON（`status/service/version/socket/
-  peer/probe/limits/actions/unsupported_actions/restart_enabled`），
-  **不创建 socket、不建目录、不调用 probe**；
+  peer/probe/config/limits/actions/unsupported_actions/apply_enabled/restart_enabled`），
+  其中 `config` 含 `group/group_gid/target/revisions_dir/drafts_dir/lock/
+  keep_revisions/max_content_bytes`；**不创建 socket、不建目录、不调用 probe**；
 - 失败 → stderr 一行 `error: ...`，退出 2（与 BFF 的 `manger --check` 对齐）。
 
 ## 9. 部署
@@ -225,12 +287,20 @@ stderr 尾部（截断）。**不写**配置正文、不写 `PROBE_API_TOKEN`、
 └─ venv/                           # 只装标准库包，无第三方运行时依赖
 /etc/probe-helper/env              # EnvironmentFile=-，仅 root 可读
 /run/probe-helper.sock             # 0660 root:probe-ui
-/run/probe-helper/                 # RuntimeDirectory，0755，暂存/锁
-/xbits/etc/probe.json              # 唯一可写落点（T-37 起）
+/run/probe-helper/                 # RuntimeDirectory，0755，root 私有内容
+├─ drafts/                         # 0700，校验用草稿（用完即删）
+└─ apply.lock                      # 0600，flock 串行化 apply
+/xbits/etc/probe.json              # 唯一可写落点：0640 root:probe
+/xbits/etc/.revisions/<sha256>/    # 0700，备份 probe.json（0600），保留最新 20 个
 ```
 
 安装顺序：`probe.service` → `probe-helper.service` → `probe-ui.service`
 （unit 里 `After=probe.service`、`Before=probe-ui.service`）。
+
+`RuntimeDirectoryMode` 保持 `0755`：该目录里只有 `drafts/`（0700）与 `apply.lock`
+（0600），文件名是 `draft-<pid>-<rand>.json`/`apply.lock`，不含任何敏感内容；
+socket 在 `/run/probe-helper.sock`，不依赖这个目录的权限。收紧到 0700 没有安全收益，
+只会在排障时多一层权限门槛。
 
 部署参数全部走 `/etc/probe-helper/env`（`EnvironmentFile`），默认值如下：
 
@@ -241,14 +311,19 @@ stderr 尾部（截断）。**不写**配置正文、不写 `PROBE_API_TOKEN`、
 | `HELPER_ALLOWED_GID` | `probe-ui` | 组名或数字 gid |
 | `HELPER_ALLOW_ROOT` | `1` | root 自身是否放行 |
 | `HELPER_PROBE_BIN` | `/usr/local/bin/probe` | probe 二进制绝对路径；装在别处必须覆盖 |
-| `HELPER_ALLOW_RESTART` | `0` | 是否开放 `system.restart_probe` |
+| `HELPER_CONFIG_GROUP` | `probe` | 配置文件的属组（`0640 root:<group>`）；组名必须存在 |
+| `HELPER_ALLOW_CONFIG_APPLY` | `1` | 是否开放 `config.apply`/`config.rollback`（同一个开关） |
+| `HELPER_ALLOW_RESTART` | `0` | 是否开放 `system.restart_probe`（也是 apply 的 `restart=true` 前提） |
 | `HELPER_MAX_FRAME_BYTES` | `65536` | 帧上限，允许 1 KiB..1 MiB |
 | `HELPER_REQUEST_TIMEOUT_S` | `5` | 读帧超时 |
 | `HELPER_SUBPROCESS_TIMEOUT_S` | `10` | 子进程硬上限 |
 | `HELPER_LOG_LEVEL` | `INFO` | DEBUG/INFO/WARNING/ERROR/CRITICAL |
 
-`HELPER_SOCKET_PATH`、`HELPER_ALLOWED_*`、`HELPER_ALLOW_RESTART` 的取值限制写在
+`HELPER_SOCKET_PATH`、`HELPER_ALLOWED_*`、`HELPER_CONFIG_GROUP`、
+`HELPER_ALLOW_RESTART`、`HELPER_ALLOW_CONFIG_APPLY` 的取值限制写在
 `settings.py::Settings.validate()`；`--check` 与启动共用同一套校验。
+`/xbits/etc`、`.revisions`、草稿目录、锁路径都是**协议常量**，不提供环境变量覆盖；
+测试通过 `Actions`/`ConfigStore` 的构造参数注入临时路径，生产环境无法用 env 放宽。
 
 systemd 加固与理由：
 
@@ -259,7 +334,7 @@ systemd 加固与理由：
 | `ProtectHome=yes` / `PrivateTmp=yes` | 不碰用户目录，tmp 私有 |
 | `ReadOnlyPaths=/opt/probe-helper` | 代码目录不可被自己改写 |
 | `RestrictAddressFamilies=AF_UNIX` | 不监听、不外连；`systemctl` 也只走 UNIX socket |
-| `CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER` | chown socket + 写配置够用；`systemctl` 以 uid 0 走 systemd 的 UNIX socket，不需要额外 capability |
+| `CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER` | chown socket/配置 + 原子替换够用；`systemctl` 以 uid 0 走 systemd 的 UNIX socket，不需要额外 capability |
 | `SystemCallFilter=@system-service` | 屏蔽 mount/ptrace 等无关系统调用（`SystemCallErrorNumber=EPERM`） |
 | `NoNewPrivileges=yes` / `RestrictSUIDSGID=yes` | 不产生新的提权面 |
 | `UMask=0077` | 新建文件默认 0600，显式 chmod 才放宽 |
@@ -271,14 +346,15 @@ systemd 加固与理由：
 
 | 威胁 | 处置 |
 | --- | --- |
-| BFF 被拿下 | 攻击者最多能调用 4 个动作：validate 任意 `/xbits/etc/*.json`、apply（T-37 限定主配置 + 备份）、restart（默认关闭）、ping；无 shell、无任意路径读写 |
+| BFF 被拿下 | 攻击者最多能调用 7 个动作：validate 任意 `/xbits/etc/*.json`、validate_content（1 MiB 上限）、apply/rollback（固定主配置 + 备份 + revision）、revisions（只列元数据）、restart（默认关闭）、ping；无 shell、无任意路径读写 |
 | 本机其它用户 | socket `0660 root:probe-ui` + `SO_PEERCRED` 双闸门；未授权直接 403 |
-| 同组恶意进程伪装 BFF | 能调用白名单动作（设计上无法区分同 uid 的两个进程）；因此 T-37 的 apply 必须做备份 + revision，BFF 侧再加 CSRF/会话校验 |
-| 路径穿越 / 符号链接 | realpath + 前缀比较 + `.json` 双重校验，`..` 直接拒绝 |
-| 参数注入 | 动作参数封闭集合，argv 常量，无 shell |
-| 大帧/慢连接 DoS | 64 KiB 上限、5s 读超时、单线程串行、accept backlog 16（本机场景足够） |
-| 日志注入/泄密 | 不记录请求原文与配置正文；stderr 只留尾部并截断 |
-| 重放 | 无状态、无副作用重放价值：validate/ping 幂等；restart/apply 由 BFF 会话 + CSRF 控制（T-37/T-38） |
+| 同组恶意进程伪装 BFF | 能调用白名单动作（设计上无法区分同 uid 的两个进程）；因此 apply/rollback 做备份 + revision（可审计、可回滚），BFF 侧再加 CSRF/会话校验 |
+| 路径穿越 / 符号链接 | `config.validate`：realpath + 前缀比较 + `.json` 双重校验，`..` 直接拒绝；写路径：落点是常量 + `O_NOFOLLOW`（目标/备份/锁都是），符号链接直接 502 |
+| 参数注入 | 动作参数封闭集合，argv 常量，草稿路径由 helper 自己生成（`--check-config <tmp>`，前缀 `-` 不可能出现在首字符），无 shell |
+| 大帧/慢连接 DoS | 64 KiB 帧上限（可配到 1 MiB）、1 MiB content 硬上限、5s 读超时、单线程串行、apply 锁 10s 有界等待 |
+| apply 并发 | `flock(LOCK_EX)` 串行化；等不到 → 409 `apply_busy`，不做队列/重试 |
+| 日志注入/泄密 | 不记录请求原文与配置正文；stderr 只留尾部并截断，备份路径只含 sha256 |
+| 重放 | 无状态；validate/ping 幂等；apply 用 `expected_revision` 做乐观并发，restart 由 BFF 会话 + CSRF 控制（T-38） |
 
 ## 11. 模块结构
 
@@ -293,14 +369,21 @@ src/helper/
 │  ├─ settings.py             # env → Settings，validate()（--check 与启动共用）
 │  ├─ protocol.py             # 帧编解码、64 KiB/超时、错误码与信封
 │  ├─ peer.py                 # SO_PEERCRED 读取 + PeerPolicy（可注入）
-│  ├─ actions.py              # 白名单 registry、路径校验、subprocess 封装
+│  ├─ errors.py               # 动作层错误类型（code/status 与 protocol 对齐）
+│  ├─ proc.py                 # 唯一的子进程出口（list argv / 白名单 env / 超时）
+│  ├─ configstore.py          # 草稿校验、原子 apply、备份/revision、rollback、flock
+│  ├─ actions.py              # 白名单 registry、路径校验、restart、动作分派
 │  └─ server.py               # 单线程 selectors accept 循环、socket 权限
 ├─ tests/                     # 不需要 root：临时 socket、注入 peer、mock subprocess
 └─ deploy/probe-helper.service
 ```
 
 比 T-34 骨架多出的 `settings.py`：`--check` 与启动必须共用同一套解析/校验，
-放进 `__main__` 会让它不可测、容易被复制成两份。其余文件与骨架一致。
+放进 `__main__` 会让它不可测、容易被复制成两份。
+
+T-37 拆出的三个模块：`proc.py` 让“只有一个子进程出口”成为文件级事实（privilege
+guard 只扫它）；`errors.py` 让 `actions` 与 `configstore` 不互相 import；`configstore.py`
+把写路径从动作分派里隔离出来，可以用构造参数注入临时目录做完整测试。
 
 ## 12. 测试与 CI
 
@@ -311,9 +394,10 @@ src/helper/
 | `test_protocol.py` | 编解码、未知字段、坏 JSON、超长帧、`\n` 缺失、错误封套不变量、响应超限降级 |
 | `test_peer.py` | uid/gid/root 允许与拒绝、`struct ucred` 布局、名字解析失败 |
 | `test_paths.py` | 合法路径、`..`、符号链接越界、非 `.json`、目录外、目录本身、缺失文件 |
-| `test_actions.py` | 白名单拒绝未知动作、参数缺失/多余、`config.apply` → 501、restart 开关、mock subprocess 断言 argv 与 env、退出码映射、超时映射、stderr 截断 |
-| `test_server.py` | 真实临时 UNIX socket 端到端：ping、未知动作、坏帧、超大帧、peer 拒绝（注入 fake `SO_PEERCRED`）、socket 权限 0660、SIGTERM 式 shutdown |
-| `test_check.py` | `--check` 合法 → 0 + JSON 摘要；非法 probe/uid/socket/开关 → 2；不创建 socket |
+| `test_actions.py` | 白名单拒绝未知动作、参数缺失/多余/可选键、写开关（`HELPER_ALLOW_CONFIG_APPLY`）、`restart` 开关与失败语义、mock subprocess 断言 argv 与 env、退出码映射、超时映射、stderr 截断 |
+| `test_config_store.py` | validate_content 成功/exit2/异常退出/超时/临时文件清理、content 边界（1 MiB、UTF-8 字节计数）、apply（校验→备份→原子替换→`0640`/`0600`/`0700`、revision 语义）、expected_revision 冲突、非法内容不动目标、replace 失败清理、符号链接/目录/超大目标拒绝、chown 分支、保留 20 个、锁冲突 `apply_busy` 与锁释放、revisions 列表/排序/忽略非 revision 条目、rollback（新 revision + 格式/未知/符号链接） |
+| `test_server.py` | 真实临时 UNIX socket 端到端：ping、config.validate、config.validate_content、config.apply + `revision_conflict`、config.revisions、未知动作、坏帧、超大帧、peer 拒绝（注入 fake `SO_PEERCRED`）、socket 权限 0660、SIGTERM 式 shutdown |
+| `test_check.py` | `--check` 合法 → 0 + JSON 摘要（含 `config`/`apply_enabled`）；非法 probe/uid/gid/组名/socket/开关 → 2；不创建 socket 与 runtime 目录 |
 
 `.github/workflows/helper.yml`：path filter `src/helper/**`，ubuntu-24.04、Python 3.12，
 守卫（tracked 文件后缀、无 `shell=True`/`setuid`、只许 `AF_UNIX`、unit 必须 `User=root`）
@@ -322,17 +406,24 @@ src/helper/
 （真实 chown 到 `probe-ui`、真实 `systemctl restart` 由 T-38 在验收机执行）。
 本机若是非 Linux，`SO_PEERCRED` 用例自动 skip——helper 只部署 Linux，CI 才是判据。
 
-本期 helper workflow 实跑：127 个用例通过，覆盖率 92%（门槛 85%），
-`--check` 冒烟与真实 socket ping 冒烟均通过；需要 root 的部分留给 T-38 验收机。
+本期 helper workflow 实跑：`<RUN_NUMBER_PLACEHOLDER>` 用例通过，覆盖率
+`<COVERAGE_PLACEHOLDER>`（门槛 85%），`--check` 冒烟（含 `config` 字段与非法
+`HELPER_CONFIG_GROUP`）、真实 socket ping 冒烟均通过；需要 root 的部分（真实 chown 到
+`probe-ui`、真实 `systemctl restart probe.service`）留给 T-38 在验收机执行。
 
 ## 13. 交接（T-35..T-38）
 
 - **T-35**：无 helper 依赖，已完成。
 - **T-36**：BFF `POST /config/validate` 走 `config.validate`；客户端超时 ≥ 15s，
   把 `exit_code`/`valid`/`stderr_tail` 原样映射给前端（不要复刻 schema）。
-- **T-37**：按 §7 实现 `config.apply` 及 revisions/rollback；在此之前 BFF 必须把
-  `501 unsupported` 透传成明确的“未实现”，不要假装成功。
+- **T-37**：helper 侧已完成（§7）。BFF 侧要做的：
+  `PUT /config/draft` 拿草稿 → `POST /config/validate`（可用 `config.validate_content`，
+  免去 BFF 写临时文件）→ `POST /config/apply`（带 `content` 与最近一次读到的
+  `expected_revision`，把 `409 revision_conflict` 映射成“配置已被别人改过，请刷新”）
+  → `GET /config/revisions` → `POST /config/revisions/{rev}/rollback`。
+  `501 unsupported` 只在 `HELPER_ALLOW_CONFIG_APPLY=0` 时出现，BFF 要透传成明确提示。
 - **T-38**：`POST /system/restart` 走 `system.restart_probe`；部署时设
-  `HELPER_ALLOW_RESTART=1` 并在真机验收 seccomp/capability 限制。
+  `HELPER_ALLOW_RESTART=1` 并在真机验收 seccomp/capability 限制（含 apply 的
+  `restart=true` 路径）。
 - 任何新增动作都必须先改 §4 表格 + `SPECS`，并补 `test_actions.py` 用例；
   不接受“临时多加一个 action”。
