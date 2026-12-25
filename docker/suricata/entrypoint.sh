@@ -4,7 +4,9 @@
 # 职责：
 #   1. 启动前校验目录/权限，并执行 `suricata -T --init-errors-fatal`；配置/规则
 #      错误或 0 条规则时拒绝启动（绝不静默空跑）。
-#   2. 以 `-r <dir> --pcap-file-continuous` 消费 probe spool 交接目录。
+#   2. 以 `-r <dir> --pcap-file-continuous -l <log-dir>` 消费 probe spool 交接目录。
+#      非 root 运行时 Suricata 处于 USER mode，会无视 yaml 的 default-log-dir 并强制
+#      改为 "."（只读 rootfs 下不可写 → 启动即退出），因此必须显式传 -l。
 #   3. 转发 SIGTERM/SIGINT（优雅停机）与 SIGUSR2（规则重载）到 Suricata 子进程。
 #   4. tail suricata.log：把 `Failed to init pcap file ..., skipping` 的文件移入
 #      <pcap-dir>/quarantine/ 并写审计，避免坏文件在每个 poll 周期反复失败。
@@ -77,7 +79,7 @@ preflight() {
 
     log "preflight: config=${CONFIG} pcap_dir=${PCAP_DIR} socket=${SOCKET_PATH}"
 
-    suricata -T -c "${CONFIG}" --init-errors-fatal >"${PREFLIGHT_LOG}" 2>&1
+    suricata -T -c "${CONFIG}" --init-errors-fatal -l "${LOG_DIR}" >"${PREFLIGHT_LOG}" 2>&1
     local status=$?
     # 把预检输出透传到容器日志，便于无挂卷时诊断。
     cat "${PREFLIGHT_LOG}" >&2 2>/dev/null || true
@@ -192,7 +194,7 @@ run() {
     trap on_usr2 USR2
 
     rm -f -- "${PID_FILE}" 2>/dev/null || true
-    suricata -c "${CONFIG}" -r "${PCAP_DIR}" --pcap-file-continuous \
+    suricata -c "${CONFIG}" -r "${PCAP_DIR}" --pcap-file-continuous -l "${LOG_DIR}" \
         --init-errors-fatal --pidfile "${PID_FILE}" &
     sur_pid=$!
     log "started: pid=${sur_pid} pcap_dir=${PCAP_DIR} config=${CONFIG}"

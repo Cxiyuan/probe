@@ -11,6 +11,8 @@
 # 允许修改的点用 OPS 标注；改动后必须重跑 suricata-image / suricata-e2e。
 
 default-log-dir: /var/log/probe-suricata/
+# 注意：非 root（USER mode）下 Suricata 会忽略上面的 default-log-dir 并强制改为
+# "."，所以 entrypoint 启动时显式传 `-l <LOG_DIR>`；此处仅用于系统模式/文档一致性。
 
 # OPS: HOME_NET 必须部署时按被监测网段调整；默认 RFC1918 只是占位默认值。
 # EXTERNAL_NET 取 !$HOME_NET，与 ET Open 规则语义一致。
@@ -116,3 +118,6 @@ rule-files:
 
 classification-file: /opt/probe-suricata/classification.config
 reference-config-file: /opt/probe-suricata/reference.config
+# 不配置时 Suricata 会读编译期默认 /etc/suricata/threshold.config（基础镜像里
+# root-only，非 root 运行时报 Permission denied 警告）；固定到镜像内空文件。
+threshold-file: /opt/probe-suricata/threshold.config

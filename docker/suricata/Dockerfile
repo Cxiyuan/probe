@@ -35,6 +35,7 @@ RUN set -eux; \
     suricata -V
 
 COPY docker/suricata/suricata.yaml /opt/probe-suricata/suricata.yaml
+COPY docker/suricata/threshold.config /opt/probe-suricata/threshold.config
 COPY docker/suricata/rules/probe.rules /opt/probe-suricata/rules/probe.rules
 COPY docker/suricata/rules/ET-OPEN-LICENSE /opt/probe-suricata/rules/ET-OPEN-LICENSE
 COPY docker/suricata/entrypoint.sh /opt/probe-suricata/entrypoint.sh

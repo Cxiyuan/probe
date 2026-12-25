@@ -23,7 +23,15 @@ capture → FEAT-01 流级筛选副本 → pcap spool（FEAT-02）
 - 只输出 alert：EVE 唯一 output 是 `eve-log`，唯一 `types` 是 `alert`；不落全量日志，
   不开 fast/http-log/tls-log/pcap-log。
 - 目录消费：entrypoint 固定 `suricata -c <config> -r <PCAP_DIR> --pcap-file-continuous
-  --init-errors-fatal --pidfile <RUN_DIR>/suricata.pid`。
+  -l <LOG_DIR> --init-errors-fatal --pidfile <RUN_DIR>/suricata.pid`。
+- 非 root（USER mode）下 Suricata 的 `SetupUserMode()` 会**无视 yaml 的
+  `default-log-dir` 并把日志目录强制改为 `.`**；只读 rootfs 下 cwd 不可写，运行期直接
+  `E: The logging directory "." ... is not writable` 退出（`-T` 预检不触发该校验，所以
+  只有真正启动才暴露，CI 首轮即因此失败）。因此 entrypoint 对 `-T` 与运行期都显式传
+  `-l "${LOG_DIR}"`。
+- 未显式配置 `threshold-file` 时 Suricata 读编译期默认 `/etc/suricata/threshold.config`
+  （基础镜像内 root-only），非 root 每次启动都报 `Permission denied` 警告；本镜像把
+  `threshold-file` 固定到内置空文件 `/opt/probe-suricata/threshold.config`。
 
 ## 2. 固定输入（禁止浮动 tag）
 

@@ -37,12 +37,14 @@ import pcaps  # noqa: E402
 
 RULE_SID = 2049400
 QUARANTINE_MAX = 256
-# Default runmode is autofp: alert writes block the detect threads once each
-# connection's receive buffer fills (SO_RCVBUF=2048 on every accepted socket),
-# then the unbounded packet queues absorb what the 4096-packet pool allows and
-# the receive thread stalls. 1000 files (7 frames each) exceed the pool, so
-# "Processed file" plateaus below the total while the reader is paused.
-BULK_FILES = 1000
+# Default runmode is autofp: each detect thread has its own EVE connection and
+# alert writes block once that connection's kernel buffer fills (SO_RCVBUF=2048
+# on every accepted socket). The unbounded packet queues absorb what the
+# 4096-packet pool allows and the receive thread stalls. 2000 files (7 frames,
+# ~1 KB of EVE per file) exceed both the socket buffers and the packet pool by
+# a wide margin, so "Processed file" must plateau well below the total while
+# the reader is paused.
+BULK_FILES = 2000
 CONTAINER_NAME = "probe-suricata-e2e"
 SERVER_NAME = "probe-suricata-e2e-server"
 
@@ -150,12 +152,25 @@ def next_segment_name() -> str:
 def place_ready(
     ready: Path, name: str, write, gid: int = 10001, mode: int = 0o640
 ) -> Path:
-    path = ready / name
-    write(path)
-    os.chown(path, 0, gid)
-    os.chmod(path, mode)
+    """Mirror the probe spool handoff: stage outside ready/, then hard-link in.
+
+    Suricata treats every top-level regular file as a pcap (dotfiles included)
+    and does not wait for writers, so a file must never become visible in the
+    scan directory before it is complete, has its final mtime, and has its
+    final permissions — exactly what spool's fsync→close→rename→link sequence
+    guarantees.
+    """
+    staging = ready.parent / "staging"
+    staging.mkdir(exist_ok=True)
+    tmp = staging / name
+    write(tmp)
+    os.chown(tmp, 0, gid)
+    os.chmod(tmp, mode)
     mtime = next_mtime_ns()
-    os.utime(path, ns=(mtime, mtime))
+    os.utime(tmp, ns=(mtime, mtime))
+    path = ready / name
+    os.link(tmp, path)
+    os.unlink(tmp)
     return path
 
 
@@ -172,13 +187,24 @@ def place_alert(ready: Path, client_port: int) -> Path:
 # ---------------------------------------------------------------------------
 
 class EveServer:
-    """AF_UNIX stream server that records NDJSON lines.
+    """AF_UNIX stream server that records NDJSON lines from every connection.
 
-    `pause()` stops reading while keeping the connection open, which creates
-    backpressure on Suricata's offline unix_stream writes. AF_UNIX stream flow
-    control is receiver-side, so SO_RCVBUF is applied to every accepted socket
-    (the listener option alone is not reliably inherited), making the block
-    point independent of the number of detect threads/connections.
+    Suricata's default pcap-file runmode is autofp: each detect thread owns its
+    own EVE unix_stream connection (up to one per CPU), so the connector
+    stand-in must accept and drain several concurrent connections — exactly
+    what probe-connector's EveConnection vector does. A single-accept server
+    would leave all but one detect thread blocked writing into an unaccepted
+    socket.
+
+    `pause()` stops reading on every connection while keeping them open, which
+    creates backpressure on Suricata's offline unix_stream writes. AF_UNIX
+    stream flow control is receiver-side, so SO_RCVBUF is applied to every
+    accepted socket (the listener option alone is not reliably inherited),
+    making the block point independent of the number of detect threads.
+
+    Note: an output context that never connected retries at write time, and a
+    failed send is retried after reconnect; events written while no reader
+    exists are dropped (logged as connect/reconnect warnings).
     """
 
     def __init__(self, socket_path: Path, out_path: Path, rcvbuf: int = 0):
@@ -188,16 +214,19 @@ class EveServer:
         self._events: list[dict] = []
         self._invalid: list[str] = []
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._paused = threading.Event()
         self._paused.set()
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._listener: socket.socket | None = None
-        self._conn: socket.socket | None = None
-        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._conns: list[socket.socket] = []
+        self._conns_lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
 
     def start(self, timeout: float = 5.0) -> None:
-        self._thread.start()
+        self._accept_thread.start()
         wait_until(self._ready.is_set, timeout, f"EVE server listening on {self.socket_path}")
 
     def pause(self) -> None:
@@ -219,7 +248,10 @@ class EveServer:
 
     def stop(self) -> None:
         self._stop.set()
-        for sock in (self._conn, self._listener):
+        with self._conns_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for sock in (self._listener, *conns):
             if sock is not None:
                 try:
                     sock.close()
@@ -229,11 +261,12 @@ class EveServer:
             self.socket_path.unlink()
         except OSError:
             pass
-        self._thread.join(timeout=5.0)
+        self._accept_thread.join(timeout=5.0)
+        for thread in self._threads:
+            thread.join(timeout=5.0)
 
-    def _serve(self) -> None:
+    def _accept_loop(self) -> None:
         listener = None
-        conn = None
         try:
             try:
                 self.socket_path.unlink()
@@ -244,61 +277,33 @@ class EveServer:
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self.rcvbuf)
             listener.bind(str(self.socket_path))
             os.chmod(self.socket_path, 0o666)
-            listener.listen(4)
+            listener.listen(16)
             listener.settimeout(0.2)
             self._listener = listener
             self._ready.set()
-            buffer = b""
             while not self._stop.is_set():
-                if conn is None:
-                    try:
-                        conn, _ = listener.accept()
-                    except socket.timeout:
-                        continue
-                    except OSError:
-                        break
-                    conn.setblocking(False)
-                    if self.rcvbuf:
-                        try:
-                            conn.setsockopt(
-                                socket.SOL_SOCKET, socket.SO_RCVBUF, self.rcvbuf)
-                        except OSError:
-                            pass
-                    self._conn = conn
-                    buffer = b""
-                if not self._paused.is_set():
-                    time.sleep(0.05)
-                    continue
                 try:
-                    readable, _, _ = select.select([conn], [], [], 0.2)
-                except (OSError, ValueError):
-                    conn = self._drop(conn)
-                    continue
-                if not readable:
-                    continue
-                try:
-                    data = conn.recv(65536)
-                except BlockingIOError:
+                    conn, _ = listener.accept()
+                except socket.timeout:
                     continue
                 except OSError:
-                    conn = self._drop(conn)
-                    continue
-                if not data:
-                    conn = self._drop(conn)
-                    continue
-                buffer += data
-                while b"\n" in buffer:
-                    line, buffer = buffer.split(b"\n", 1)
-                    if line.strip():
-                        self._record(line)
+                    break
+                conn.setblocking(False)
+                if self.rcvbuf:
+                    try:
+                        conn.setsockopt(
+                            socket.SOL_SOCKET, socket.SO_RCVBUF, self.rcvbuf)
+                    except OSError:
+                        pass
+                with self._conns_lock:
+                    self._conns.append(conn)
+                thread = threading.Thread(
+                    target=self._reader, args=(conn,), daemon=True)
+                self._threads.append(thread)
+                thread.start()
         except Exception:  # pragma: no cover - surfaced through thread state
             self._invalid.append(traceback.format_exc())
         finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
             if listener is not None:
                 try:
                     listener.close()
@@ -306,13 +311,40 @@ class EveServer:
                     pass
             self._ready.set()
 
-    def _drop(self, conn):
+    def _reader(self, conn: socket.socket) -> None:
+        buffer = b""
         try:
-            conn.close()
-        except OSError:
-            pass
-        self._conn = None
-        return None
+            while not self._stop.is_set():
+                if not self._paused.is_set():
+                    time.sleep(0.05)
+                    continue
+                try:
+                    readable, _, _ = select.select([conn], [], [], 0.2)
+                except (OSError, ValueError):
+                    break
+                if not readable:
+                    continue
+                try:
+                    data = conn.recv(65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                buffer += data
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    if line.strip():
+                        self._record(line)
+        finally:
+            with self._conns_lock:
+                if conn in self._conns:
+                    self._conns.remove(conn)
+            try:
+                conn.close()
+            except OSError:
+                pass
 
     def _record(self, line: bytes) -> None:
         text = line.decode("utf-8", errors="replace")
@@ -324,8 +356,9 @@ class EveServer:
             return
         with self._lock:
             self._events.append(event)
-        with open(self.out_path, "ab") as output:
-            output.write(line + b"\n")
+        with self._write_lock:
+            with open(self.out_path, "ab") as output:
+                output.write(line + b"\n")
 
 
 # ---------------------------------------------------------------------------
@@ -395,6 +428,12 @@ class E2E:
 
     # -- container --------------------------------------------------------
     def start_container(self) -> None:
+        # 重启阶段必须先删掉上一次运行的日志，否则 wait_log 可能命中旧内容。
+        for stale in (self.suricata_log, self.log_dir / "preflight.log"):
+            try:
+                stale.unlink()
+            except FileNotFoundError:
+                pass
         sh([
             "docker", "run", "-d", "--name", CONTAINER_NAME,
             "--read-only",
@@ -514,9 +553,10 @@ class E2E:
         self.start_container()
         self.assert_alive("E1 startup")
         self.wait_processed(a1.name)
-        text = read_text(self.suricata_log)
-        if "Error connecting to socket" not in text:
-            raise AssertionError("expected unix_stream connect warning in suricata.log")
+        # 无读者时输出线程连接失败并持续重试；该 WARN 在文件处理前/后都可能落盘，
+        # 因此显式等待而不是立刻读日志。
+        wait_log(self.suricata_log, "Error connecting to socket", 15,
+                 "unix_stream connect warning without a reader")
         self.results["phases"]["E1"]["processed_without_reader"] = True
         self.results["phases"]["E1"]["connect_warning"] = True
         self.assert_alive("E1 processing")
@@ -548,7 +588,7 @@ class E2E:
         self.assert_all_alert_only()
 
     def phase_e3_slow_reader(self) -> None:
-        log(f"phase E3: paused reader + SO_RCVBUF=8K, {BULK_FILES} alert files")
+        log(f"phase E3: paused reader + SO_RCVBUF=2048, {BULK_FILES} alert files")
         if self.server is None:
             raise RuntimeError("EVE server missing")
         baseline = processed_count(self.suricata_log)
