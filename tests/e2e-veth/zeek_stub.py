@@ -80,7 +80,19 @@ def read_frames(args: argparse.Namespace) -> None:
                     candidate = socket.socket(
                         socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL)
                     )
-                    candidate.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+                    # The harness pushes up to 1600 frames at a time and this
+                    # stand-in parses/writes them in Python, so give the socket
+                    # a receive buffer that absorbs scheduling jitter instead
+                    # of dropping frames in the kernel. SO_RCVBUFFORCE bypasses
+                    # rmem_max; the process runs as root in the harness netns.
+                    force = getattr(socket, "SO_RCVBUFFORCE", None)
+                    if force is not None:
+                        try:
+                            candidate.setsockopt(socket.SOL_SOCKET, force, 4 << 20)
+                        except OSError:
+                            candidate.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+                    else:
+                        candidate.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
                     candidate.bind((args.iface, 0))
                     candidate.settimeout(0.2)
                 except OSError:

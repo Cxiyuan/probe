@@ -200,6 +200,9 @@ jobs:
         with:
           name: e2e-veth-harness-artifacts
           path: .ci-e2e-veth/
+          # .ci-e2e-veth 以点开头；upload-artifact v4 默认跳过隐藏路径，
+          # 不打开该开关会导致诊断/summary 永远上传不上去（只有 warn）。
+          include-hidden-files: true
           if-no-files-found: warn
       - name: Cleanup netns/tmpfs/processes
         if: always()

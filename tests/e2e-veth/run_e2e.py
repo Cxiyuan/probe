@@ -902,6 +902,12 @@ class Env:
                         ["mount"], ["ip", "rule"], ["ip", "route"]):
             result = run_cmd(command)
             lines.append(f"$ {' '.join(command)}\n{result.stdout}{result.stderr}")
+        peer_stats = run_cmd(["ip", "netns", "exec", self.netns,
+                              "ip", "-s", "link", "show", self.zeek_in])
+        lines.append(f"$ ip -n {self.netns} -s link show {self.zeek_in}\n"
+                     f"{peer_stats.stdout}{peer_stats.stderr}")
+        for records_path in (self.zeek_frames, self.suricata_frames):
+            lines.append(f"records {records_path}: {len(read_jsonl(records_path))}")
         for directory in sorted(self.run_dir.glob("**/spool")):
             if directory.is_dir():
                 lines.append(f"spool {directory}:")
@@ -976,7 +982,16 @@ def wait_frame_keys(path: Path, low: int, high: int, expected: set[tuple[int, in
         found = frame_keys(path, low, high)
         return found if found == expected else None
 
-    return wait_for(description, attempt, timeout=timeout)
+    try:
+        return wait_for(description, attempt, timeout=timeout)
+    except Failure as exc:
+        found = frame_keys(path, low, high)
+        missing = sorted(expected - found)[:8]
+        extra = sorted(found - expected)[:8]
+        raise Failure(
+            f"{exc}; observed={len(found)} expected={len(expected)} "
+            f"missing={missing} extra={extra}"
+        ) from None
 
 
 def complete_segments(directory: Path) -> list[str]:
@@ -1914,7 +1929,10 @@ def scenario_eviction(env: Env) -> None:
     base = probe.stats()
     frames = [build_udp_frame(CLIENT_IP, SERVER_IP, CLIENT_SPORT, SERVER_PORT, 9000 + index,
                               f"evict:{index:04d}", payload_size=700) for index in range(1600)]
-    env.send(frames, pacing_s=0.0005)
+    # The stand-in Zeek consumer parses/writes every frame in Python; keep the
+    # injection rate below its throughput so a scheduling hiccup cannot drop
+    # frames in the kernel packet socket and turn the fan-out assertion flaky.
+    env.send(frames, pacing_s=0.002)
 
     def attempt() -> dict | None:
         stats = probe.stats()["spool"]
