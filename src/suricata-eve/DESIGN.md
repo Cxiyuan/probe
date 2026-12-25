@@ -1,6 +1,7 @@
 # FEAT-03 WP4：Suricata 8.0.8 sidecar（spool → EVE alert → connector UDS）
 
-> 状态：v1 实现说明（分支 `feat/suricata-sidecar`，issue #69）。
+> 状态：v1 实现说明（分支 `feat/suricata-sidecar`，issue #69）；2026-12-26 补
+> E5–E8（SPK-02，issue #63，分支 `spike/suricata-eve-outputs`）实测，生产默认未改。
 > 关系：输入目录契约见 `src/modules/spool/DESIGN.md` §9；EVE 消费方契约见
 > `src/connector/DESIGN.md` §3（SPK-02）；架构决策见 ADR-0001 D1/D2/D13。
 > 约束：所有构建/测试走 GitHub Actions，本地不编译；**本文只写实测或源码可证的结论**，
@@ -160,13 +161,17 @@ docker run -d --name probe-suricata \
   `last_processed`，会重放 ready 中所有文件（at-least-once）**。connector v1 不去重，
   下游需幂等。
 
-## 6. 实测矩阵（E1–E4）
+## 6. 实测矩阵（E1–E8）
 
 实测环境：GitHub Actions `ubuntu-24.04`，真实 `probe-suricata:ci` 容器（8.0.8），
 `docker/suricata/tests/e2e.py` 生成 pcap 并用 AF_UNIX server 代替 connector。
-每次运行的数值写入 artifact `measurements.json`；下表“实测”列取自 CI 运行
+每次运行的数值写入 artifact `measurements.json`。E1–E4 取自 CI 运行
 [51783491140](https://github.com/Cxiyuan/probe/actions/runs/51783491140)（提交
-`90175d6`，全部 job 绿，`suricata-e2e` PASSED）。
+`90175d6`，全部 job 绿，`suricata-e2e` PASSED）；E5–E8 取自
+[51814485178](https://github.com/Cxiyuan/probe/actions/runs/51814485178)（提交
+`62da5a7`，workflow `suricata-eve-outputs` 绿，job 58 s：镜像构建 7 s、实验 46 s），
+由 `docker/suricata/tests/eve_outputs.py` 驱动，容器参数与生产一致（1 CPU、只读
+rootfs、uid 10001、`--network none`；E8 另加 64 KiB tmpfs）。
 
 | 编号 | 场景 | 结论（实测） |
 | --- | --- | --- |
@@ -177,11 +182,66 @@ docker run -d --name probe-suricata \
 | Q | 坏 pcap（InitPcapFile 失败） | 文件被移入 `quarantine/` 并写 `quarantine.log` 审计；后续 d1 正常告警，容器存活。 |
 | R | 容器重启重放 | SIGTERM 退出码 **0**（stop 1.40 s）；2005 个 ready 文件全部重放，每 flow 恰好 +1（共 2005 条），无读者期间的 c1 恢复；重放前后同一 flow 的 `flow_id` 零重叠（§5 随机 hash_rand）；2007 条 alert 只有 **854** 个不同 `pcap_filename`（随调度波动）。 |
 | U | SIGUSR2 规则重载 | 转发到 Suricata 后日志出现 `rule reload complete`，容器存活，后续 f1 正常告警。 |
+| E5 | 同一进程双 EVE 输出（`unix_stream` + regular file） | **支持**。30 条 alert：UDS 30/30、文件 30/30，按 client port 各恰好一次；两输出 `flow_id` 一致；`-T` PASS；无 UDS 重连/丢弃告警；无额外 EVE 文件（仅 `eve-alert.json`）；文件 0644、属主 10001:10001；30 条在 1.0 s 内 drain。 |
+| E6 | 运行期换输出（改挂载配置 + SIGUSR2） | **不支持热切换**。SIGUSR2 只做规则重载（`rule reload complete`），输出不变：a2 仍走 UDS、`eve-hot-file.json` 未出现；停止（exit 0，0.96 s）后以 file-only 配置重启，a3 只进文件、UDS 无 → 换输出必须重启。旁证：`-r` 模式 unix-command 可用（socket 建立；`version`=8.0.8 RELEASE、`running-mode`=autofp、`capture-mode`=PCAP_FILE；镜像自带 `suricatasc`，`suricatasc -c version <socket>` 返回 `{"message":"8.0.8 RELEASE","return":"OK"}`）。 |
+| E7 | 文件 EVE 轮转（`rotate-interval`、外部 mover、reopen） | `rotate-interval: 2s` 只是**同文件名 append 重开**：无 mover 时 2 s 后 inode 不变、无新文件；外部 `rename` 成 `.1` 后下一次写入新建同名文件（新 inode），旧文件保留；`filemode: "0640"` 生效；`tail -F` 跟随 rename，3/3 端口各一次；`reopen-log-files`（返回 OK）与**直接发给 Suricata 进程**的 SIGHUP 都在下次写入重开。Suricata 不做自动命名/保留/删除；8.0.8 无按大小轮转。 |
+| E7c | 给容器 PID1 发 SIGHUP | entrypoint 只转发 TERM/INT/USR2；HUP 未转发、PID1 忽略，容器继续运行 → 轮转不要依赖 `docker kill -s HUP`。 |
+| E8 | 文件 EVE 写满 64 KiB tmpfs | 101 条 alert：文件侧接受 50 条后满（65536 B，含 1 条半行），首个 ENOSPC 记 1 条 `Error … No space left on device error while writing to …`，关闭汇总 `There were 51 output errors`；UDS 101/101 全收到，检测继续（ENOSPC 后新 alert 2.0 s 内送达），退出码 0。**文件侧丢事件，UDS/检测不受影响**。 |
 
 源码级依据（8.0.8，`src/util-logopenfile.c`）：offline/pcap 模式下 Unix socket 写
 **不带 `MSG_DONTWAIT`**（阻塞写），live 模式才非阻塞；连接失败时
 `Error connecting to socket "…" … (will keep trying)`，重连最小间隔 500 ms；连接
 不存在期间的事件计入 `dropped`。这正是 E1/E2/E3 的预期与“无缓存”降级的依据。
+
+### 6.1 E5–E8 可复现配置与边界
+
+双输出配置（E5；把第二个 `- eve-log` 项追加到现有 `outputs:` 序列，默认镜像**不含**）：
+
+```yaml
+outputs:
+  - eve-log:                      # 生产默认：唯一输出
+      enabled: yes
+      filetype: unix_stream
+      filename: /run/probe/suricata-eve.sock
+      pcap-file: true
+      community-id: true
+      community-id-seed: 0
+      types:
+        - alert
+  - eve-log:                      # 可选/实测项；默认关闭
+      enabled: yes
+      filetype: regular
+      filename: /var/log/probe-suricata/eve/eve-alert.json
+      pcap-file: true
+      community-id: true
+      community-id-seed: 0
+      types:
+        - alert
+      # filemode: "0640"           # E7 验证
+      # rotate-interval: 1h        # 只重开同名文件；需外部 mover 改名
+```
+
+生成的完整配置、EVE 文件与容器日志在运行 51814485178 的 artifact
+`suricata-eve-outputs-artifacts`（`out/e5…e8/`）；`measurements.json` 记录每个相位的
+数值。
+
+边界（实测 + 8.0.8 源码）：
+
+- `-T` 预检会初始化输出（`RunModeInitializeOutputs`）：双输出配置下预检就会创建空
+  EVE 文件并尝试连 UDS；E5 的 `output device … initialized` 行分别来自预检进程
+  与运行进程，不是重复输出。
+- 两个 EVE 输出各自独立序列化/写盘；事件内容与 `flow_id` 一致（E5）。文件写失败
+  不回压检测、不影响 UDS（E8），因此文件侧只能是 best-effort。
+- `rotate-interval` 只接受时间量（`s`/`m`/`h`/`d`/`w` 后缀或纯数字秒；size 单位会被
+  `SCParseTimeSizeString` 判为非法并 `FatalError`）；到期 `SCConfLogReopen` 重开
+  **同一路径**（append），不 rename、不 delete。外部 mover 必须在重开窗口前改名，
+  否则会继续写同一文件；命名与保留策略归 mover（E7）。
+- 轮转触发优先级：外部 SIGHUP 或 `reopen-log-files` 立即标记重开，实际重开发生在
+  下一条 EVE 写入；`rotate-interval` 到期同理（E7/E7b）。
+- 权限：EVE 文件 0640（显式 `filemode`）或默认 0644，属主/组 10001:10001；Suricata
+  以 10001 写入正常。CI 的宿主侧 `setpriv --reuid=10001` 读取被 GitHub runner
+  家目录的路径穿越权限挡住（EACCES），**宿主/旁车 tailer 的权限路径未验证**，部署
+  须保证父目录可穿越且组匹配。
 
 ## 7. 支持 / 不支持 / 未验证
 
@@ -193,26 +253,82 @@ docker run -d --name probe-suricata \
 - SIGTERM 优雅退出（退出码 0）、SIGUSR2 规则热重载；
 - 配置/规则错误与 0 规则拒绝启动（退出码 2）；
 - 坏 pcap 隔离并继续处理后续文件；
-- 重启重放（at-least-once）。
+- 重启重放（at-least-once）；
+- 同一进程多 EVE 输出并存（`unix_stream` + regular file，E5）：两输出各收到同样
+  事件，文件写不影响 UDS；
+- 文件 EVE 的时间轮转重开 + 外部 mover + `tail -F` 跟随（E7）；
+- 离线 `-r` 模式 unix-command 与镜像自带 `suricatasc`（E6）；
+- 文件盘满时检测与 UDS 继续，文件侧丢弃并留下错误日志（E8）。
 
 不支持 / 未实现（不得写进验收）：
 
 - connector 崩溃期间的 alert 缓存：**未实现**。当前是无缓存路径，connector 不可用时
-  事件被丢弃；这是明确降级（ADR D 方案），不是 file/relay 缓存。
-- 多 EVE 输出（UDS + file 并存）、运行时热切 file、EVE 落盘轮转（E5–E8）：未实现，
-  也未实测；本镜像配置固定为单一 UDS 输出。
+  事件被丢弃；这是明确降级（ADR D 方案），不是 file/relay 缓存。E5–E8 只评估了
+  Suricata 侧可用于缓存的部件，**不等于已交付缓存**，取舍见 §7.1。
+- 运行期热切换 EVE 输出：**不支持**；配置只在启动时解析，SIGUSR2 仅重载规则，
+  换输出必须重启容器（E6）。
+- 文件 EVE 的自动命名/保留/删除、按大小轮转：**不支持**；`rotate-interval` 只重开
+  同一路径，命名/保留/删除必须由外部 mover 负责，8.0.8 无 size 轮转（E7）。
+- 容器 PID1 不转发 SIGHUP（entrypoint 只转发 TERM/INT/USR2）；轮转不要用
+  `docker kill -s HUP`，应使用 `reopen-log-files`、`rotate-interval`，或把信号直接
+  发给 Suricata 进程（E7b/E7c）。
+- 生产默认仍为单一 UDS 输出；文件输出只存在于测试配置，**未进镜像**
+  `docker/suricata/suricata.yaml`。
 - `pcap-file.delete-when-done`：不使用；文件生命周期归 spool。
 - inline/IPS/阻断、Suricata 作为 Engine、probe 进程内嵌 Suricata：不做。
 
 未验证（留待后续 WP 或部署验证）：
 
 - 真实 1 Gbps/高 PPS、长时间运行的吞吐/丢包/内存上限（本 WP 只做功能与背压实测）；
+- 双输出在多 detect 线程/高 PPS 下的写入开销与锁竞争（E5–E8 容器固定 1 CPU，只
+  证明功能与单线程行为）；
+- 宿主/旁车以 uid 10001 读取 0640 EVE 文件的权限路径（E7 的 `setpriv` 检查被
+  GitHub runner 家目录遍历权限挡住，未得到干净结论）；
+- 真实 logrotate/外部 mover 的长时间轮转、保留，以及轮转过程中满盘的行为；
+- 外部 tailer 的 offset/checkpoint、重启重放和轮转下的去重/exactly-once（属后续
+  缓存 WP，本 WP 只验证 `tail -F` 能跟到每条事件）；
 - SELinux/AppArmor 标签、非 10001 uid 的部署组合；
 - 慢读超过 socket 缓冲 + packet pool 后的精确丢弃位置与比例（E3 只证明会阻塞并恢复，
   不给出生产丢包率）；
 - 多租户/`suricata-update` 规则在线更新；
 - Kafka 不可达时“不进入 alert 缓存”的端到端验证属于 connector/FEAT-04 范围，本
   WP 未测。
+
+### 7.1 connector 崩溃期 alert 缓存：取舍建议（本 WP 不实现）
+
+当前是无缓存路径（E1/E2：connector 不在/被杀期间事件丢弃且不补发）。若后续要补
+缓存，只能是独立 WP；基于 E5–E8 的取舍：
+
+| 选项 | 结论 | 风险 / 前提 |
+| --- | --- | --- |
+| A. 双输出：UDS 为主 + regular file 常开（默认关闭） | 技术上可行（E5），推荐作为将来缓存的第一选型 | 文件侧 best-effort：满盘丢文件事件（E8：101 条只落 50 条）；轮转需外部 mover + 保留（E7）；tailer 需 offset/checkpoint，否则重启/轮转重复或漏读；双写开销未在高 PPS/多线程验证；文件含全部 alert，磁盘预算与权限需治理 |
+| B. 只落文件 + 外部 tail 作为唯一通路 | 不作为 v1 替代 | 改动 connector 契约与部署拓扑；tail 增加延迟；满盘直接丢（E8 证明无背压）；仍需 mover/retention/checkpoint |
+| C. 中继进程（UDS → 有界内存/磁盘 → Kafka） | **未实现、未测**，本 WP 不给结论 | 组件最多；需 ack/重放/容量治理与独立故障域 |
+| D. 接受丢失（现状，ADR 降级） | 保持 v1 默认 | 停机窗口 alert 丢失；E1/E2 已量化，运维需知 |
+
+建议：v1 保持 D；若未来立项做缓存，优先 A——文件输出**默认关闭**、独立卷、
+外部 mover + 明确 retention、文件侧语义写死为 best-effort（满盘即丢并告警），
+tailer 必须带 checkpoint 并接受 at-least-once。不要把运行期热切换（E6）或 PID1
+SIGHUP（E7c）当作缓存/轮转机制。文件输出的 `output_errors` 目前只在
+`suricata.log`（首错 + 关闭汇总），无指标，启用前需补监控（属 FEAT-06b 之外的
+独立改动）。
+
+可选、默认关闭的配置模板（仅作将来设计的输入，**不得**直接进生产默认；把第二项
+追加到现有 `outputs:`）：
+
+```yaml
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: /var/log/probe-suricata/eve/eve-alert.json
+      pcap-file: true
+      community-id: true
+      community-id-seed: 0
+      types:
+        - alert
+      filemode: "0640"
+      rotate-interval: 1h     # 只重开同名文件；外部 mover 负责改名/保留
+```
 
 ## 8. 失败语义（部署必须知道）
 
@@ -221,6 +337,10 @@ docker run -d --name probe-suricata \
 | connector 未启动 | 启动成功，告警写入失败并丢 | 正常 spool/handoff | 启动窗口的 alert 丢失（无缓存） |
 | connector 被杀 | 继续消费，下次写失败后重连 | 不受影响 | 停机期间 alert 丢失；不补发 |
 | connector 读得慢 | offline 阻塞写，反压到检测/读取线程 | spool 保留窗口/淘汰照常 | 延迟上升，不伪造丢弃计数 |
+| 文件 EVE 所在文件系统满（仅启用文件输出时） | 该输出上下文首个 ENOSPC 记 1 条 `Error … error while writing to …` 并计数，后续写入丢弃；UDS 与检测继续；关闭时汇总 `There were N output errors` | spool 不受影响 | 文件侧 alert 丢失（E8：64 KiB tmpfs，101 条中文件落 50 条、含 1 条半行；UDS 101/101；退出码 0） |
+| 运行期修改 EVE 输出配置（SIGUSR2） | 不重读 YAML，只重载规则 | — | 输出不变；换输出必须重启容器（E6） |
+| 文件轮转（外部 rename + 重开） | `rotate-interval`/SIGHUP/`reopen-log-files` 只重开同一路径（append），不 rename/delete | 外部 mover 负责命名与保留 | 不 rename 就始终写同一文件；rename 后下一条写入创建新文件，旧文件保留（E7） |
+| 给容器 PID1 发 SIGHUP | entrypoint 不转发，PID1 忽略 | — | 不触发轮转；容器继续运行（E7c） |
 | 坏 pcap | `Failed to init pcap file …, skipping`，继续下一个 | spool 段仍在（保留/淘汰不变） | entrypoint 移入 quarantine，审计 |
 | 规则/配置错误 | `-T` 非零或规则数 0 | — | entrypoint 退出 2，容器不空跑 |
 | 启动时 handoff 目录不可用/跨盘/非目录/不可写 | — | spool `unavailable`（start 失败），capture 继续 | 明确错误日志，不静默生成无人消费的副本；修复配置/挂载后需重启 probe 才重建 handoff |
@@ -254,6 +374,13 @@ docker run -d --name probe-suricata \
   唯一的 5 元组（client port）断言 E1–E4、quarantine、重启重放、SIGUSR2 的投递/
   去重/重放各一次（不用 pcap_filename，见 §5）；重启断言 SIGTERM exit 0 且同一
   flow 重放前后 `flow_id` 零重叠；输出 `measurements.json` 与容器日志 artifact。
+- `suricata-eve-outputs`（GitHub Actions，真实容器，阻断，`paths:
+  docker/suricata/**` + 本 workflow）：构建 `probe-suricata:ci` 后以 root 运行
+  `docker/suricata/tests/eve_outputs.py`，在每相位独立的 config/日志/EVE/容器中跑
+  E5（双输出）、E6（热切换/重启/unix-command/`suricatasc`）、E7/E7b/E7c
+  （`rotate-interval`、外部 mover、`reopen-log-files`、SIGHUP、`tail -F`、PID1
+  HUP）、E8（64 KiB tmpfs 写满）；artifact 含 `measurements.json`、生成的配置、
+  EVE 文件与容器日志。运行 51814485178：job 58 s（镜像 7 s + 实验 46 s），绿。
 - `connector-e2e`：覆盖 2 条并发 EVE UDS 连接同时写入（Suricata autofp 每 detect
   线程一条连接）；autofp 下 ncpus-1 条的生产并发规模未单独压测。
 - probe 单测（`tests/unit/spool/spool_test.cpp`）：handoff 可见性/权限/mtime 单调/
@@ -267,3 +394,5 @@ docker run -d --name probe-suricata \
    校验和、GPL sid 许可合规）。
 3. 慢读超过 socket 缓冲后的丢弃位置/比例需要压测；当前只证明“会阻塞、恢复后不丢
    已缓冲事件”。
+4. 若采用 §7.1 选项 A：tailer 的 offset/checkpoint 与轮转/重放语义、文件卷预算与
+   retention、多 detect 线程下的写入开销，需要独立 WP 设计与实测；本 WP 不实现缓存。
