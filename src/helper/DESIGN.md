@@ -406,10 +406,11 @@ guard 只扫它）；`errors.py` 让 `actions` 与 `configstore` 不互相 impor
 （真实 chown 到 `probe-ui`、真实 `systemctl restart` 由 T-38 在验收机执行）。
 本机若是非 Linux，`SO_PEERCRED` 用例自动 skip——helper 只部署 Linux，CI 才是判据。
 
-本期 helper workflow 实跑：`<RUN_NUMBER_PLACEHOLDER>` 用例通过，覆盖率
-`<COVERAGE_PLACEHOLDER>`（门槛 85%），`--check` 冒烟（含 `config` 字段与非法
-`HELPER_CONFIG_GROUP`）、真实 socket ping 冒烟均通过；需要 root 的部分（真实 chown 到
-`probe-ui`、真实 `systemctl restart probe.service`）留给 T-38 在验收机执行。
+本期 helper workflow 实跑（PR #87，run 51747604389）：**208 个用例通过，覆盖率
+91.47%**（门槛 85%），ruff/mypy/compileall、`--check` 冒烟（含 `config` 字段与非法
+`HELPER_CONFIG_GROUP` 反向断言）、真实 socket ping 冒烟均通过；需要 root 的部分
+（真实 chown 到 `probe` 组、真实 `systemctl restart probe.service`）留给 T-38 在
+验收机执行。
 
 ## 13. 交接（T-35..T-38）
 
