@@ -15,6 +15,7 @@ from manger import CONTRACT, PHASE, __version__
 from manger.errors import ApiError
 from manger.routes.deps import AppState, get_state, require_csrf
 from manger.sampler import parse_window
+from manger.schemas import OverviewResponse
 from manger.sysinfo import collect_system_state
 from manger.upstream import forward, safe_get
 
@@ -38,7 +39,7 @@ def _cache_is_fresh(state: AppState, since_ms: int) -> bool:
     return 0 <= age_ms <= ttl_ms
 
 
-@router.get("/overview")
+@router.get("/overview", response_model=OverviewResponse)
 async def overview(request: Request, since_ms: int | None = None) -> dict[str, Any]:
     state = get_state(request)
     if since_ms is not None and since_ms < 0:

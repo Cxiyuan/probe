@@ -38,6 +38,13 @@ from manger.helper_client import (
     HelperUnavailable,
 )
 from manger.routes.deps import AppState, get_state, require_csrf
+from manger.schemas import (
+    ApplyResponse,
+    DraftResponse,
+    RevisionsResponse,
+    RollbackResponse,
+    ValidateResponse,
+)
 from manger.store import DEFAULT_KEEP_DRAFTS, DraftRow
 from manger.upstream import forward
 
@@ -236,7 +243,7 @@ async def effective_config(request: Request) -> dict[str, Any]:
     return await forward(state.probe, "GET", "/api/v1/config/effective")
 
 
-@router.put("/config/draft")
+@router.put("/config/draft", response_model=DraftResponse)
 async def save_draft(request: Request, body: DraftBody) -> dict[str, Any]:
     state = get_state(request)
     normalized, revision, size = normalize_draft(body.content)
@@ -251,7 +258,7 @@ async def save_draft(request: Request, body: DraftBody) -> dict[str, Any]:
     return _draft_payload(row)
 
 
-@router.get("/config/draft")
+@router.get("/config/draft", response_model=DraftResponse)
 async def read_draft(request: Request) -> dict[str, Any]:
     row = get_state(request).store.latest_draft()
     if row is None:
@@ -259,7 +266,7 @@ async def read_draft(request: Request) -> dict[str, Any]:
     return _draft_payload(row)
 
 
-@router.post("/config/validate")
+@router.post("/config/validate", response_model=ValidateResponse)
 async def validate_config(request: Request, body: ValidateBody) -> dict[str, Any]:
     state = get_state(request)
     if (body.content is None) == (body.revision is None):
@@ -294,7 +301,7 @@ async def validate_config(request: Request, body: ValidateBody) -> dict[str, Any
     }
 
 
-@router.post("/config/apply")
+@router.post("/config/apply", response_model=ApplyResponse)
 async def apply_config(request: Request, body: ApplyBody) -> dict[str, Any]:
     state = get_state(request)
     row = state.store.get_draft(body.revision)
@@ -318,13 +325,13 @@ async def apply_config(request: Request, body: ApplyBody) -> dict[str, Any]:
     return result
 
 
-@router.get("/config/revisions")
+@router.get("/config/revisions", response_model=RevisionsResponse)
 async def list_revisions(request: Request) -> dict[str, Any]:
     state = get_state(request)
     return await _call_helper(state, "config.revisions", {})
 
 
-@router.post("/config/revisions/{revision}/rollback")
+@router.post("/config/revisions/{revision}/rollback", response_model=RollbackResponse)
 async def rollback_config(
     request: Request,
     revision: str,

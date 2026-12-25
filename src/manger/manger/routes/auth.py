@@ -23,6 +23,7 @@ from manger.routes.deps import (
     reset_failure,
     verify_password_guarded,
 )
+from manger.schemas import SessionResponse
 from manger.security import new_token, token_fingerprint, tokens_equal
 from manger.store import SessionRow
 
@@ -83,7 +84,7 @@ def session_payload(state: AppState, row: SessionRow) -> dict[str, Any]:
     }
 
 
-@router.post("/login")
+@router.post("/login", response_model=SessionResponse)
 async def login(request: Request, response: Response, body: LoginBody) -> dict[str, Any]:
     state = get_state(request)
     ip = client_ip(request)
@@ -106,7 +107,7 @@ async def login(request: Request, response: Response, body: LoginBody) -> dict[s
     return session_payload(state, issued.row)
 
 
-@router.post("/bootstrap")
+@router.post("/bootstrap", response_model=SessionResponse)
 async def bootstrap(request: Request, response: Response, body: BootstrapBody) -> dict[str, Any]:
     state = get_state(request)
     if state.store.password_hash() is not None:
@@ -129,7 +130,7 @@ async def bootstrap(request: Request, response: Response, body: BootstrapBody) -
     return session_payload(state, issued.row)
 
 
-@router.post("/logout")
+@router.post("/logout", response_model=SessionResponse)
 async def logout(
     request: Request,
     response: Response,
@@ -141,7 +142,7 @@ async def logout(
     return {"authenticated": False, "username": None, "csrf_token": None, "expires_at": None}
 
 
-@router.get("/session")
+@router.get("/session", response_model=SessionResponse)
 async def session_info(request: Request) -> dict[str, Any]:
     state = get_state(request)
     row = lookup_session(request, state)
