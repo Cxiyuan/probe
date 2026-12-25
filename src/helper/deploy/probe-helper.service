@@ -1,0 +1,53 @@
+[Unit]
+Description=probe privileged helper (fixed action whitelist over AF_UNIX)
+Documentation=file:/opt/probe-helper/DESIGN.md
+# probe 先起，helper 才能执行 --check-config / restart；helper 是 BFF 的前置。
+After=network.target probe.service
+Wants=probe.service
+Before=probe-ui.service
+
+[Service]
+Type=simple
+# 只此一个进程以 root 运行：BFF 永远不是 root（见 src/manger/deploy/probe-ui.service）。
+User=root
+Group=root
+WorkingDirectory=/opt/probe-helper
+ExecStart=/opt/probe-helper/venv/bin/probe-helper
+EnvironmentFile=-/etc/probe-helper/env
+# RuntimeDirectory 提供 /run/probe-helper（0755）给临时文件/后续 revision 暂存；
+# 契约里的 socket 路径是 /run/probe-helper.sock，由进程自己创建并 chmod/chown。
+RuntimeDirectory=probe-helper
+RuntimeDirectoryMode=0755
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+# 加固：只写 /xbits/etc（配置）与 /run（socket），其余系统目录只读。
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# systemctl 通过 systemd 的 UNIX socket 以 root 身份提交作业，不需要额外 capability；
+# chown socket 需要 CAP_CHOWN，后续原子写配置需要 CAP_DAC_OVERRIDE。
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ReadWritePaths=/xbits/etc /run
+ReadOnlyPaths=/opt/probe-helper
+
+[Install]
+WantedBy=multi-user.target

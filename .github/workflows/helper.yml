@@ -1,0 +1,163 @@
+name: helper
+
+# 只覆盖特权 helper（src/helper）。C++ 数据面（ci.yml）与 BFF（manger.yml）
+# 各自独立：helper 红不阻塞它们，反之亦然。
+on:
+  push:
+    paths:
+      - 'src/helper/**'
+      - '.github/workflows/helper.yml'
+  pull_request:
+    paths:
+      - 'src/helper/**'
+      - '.github/workflows/helper.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: helper-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  helper-ci:
+    name: helper-ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: src/helper
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Arch guard (linux/amd64)
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+
+      - name: Repo hygiene (helper)
+        working-directory: .
+        run: |
+          set -euo pipefail
+          tracked="$(git ls-files src/helper)"
+          test -n "${tracked}"
+          bad="$(printf '%s\n' "${tracked}" | grep -vE '\.(py|md|toml|txt|service)$' || true)"
+          if [ -n "${bad}" ]; then
+            echo "unexpected tracked files under src/helper:" >&2
+            echo "${bad}" >&2
+            exit 1
+          fi
+          if printf '%s\n' "${tracked}" | grep -qE '__pycache__|\.venv/|\.pyc$|^src/helper/(build|dist)/'; then
+            echo "build artifacts must not be tracked" >&2
+            exit 1
+          fi
+
+      - name: Privilege guard
+        working-directory: .
+        run: |
+          set -euo pipefail
+          # helper 是仓库里唯一以 root 运行的进程（BFF 侧的守卫要求相反），
+          # 但即便如此也不允许 shell、setuid 降权调用、preexec 钩子。
+          patterns='shell[[:space:]]*=[[:space:]]*True|os\.set(uid|gid|euid|egid)|/etc/sudoers|preexec_fn'
+          if grep -RnE --include='*.py' "${patterns}" src/helper/probe_helper; then
+            echo "shell/setuid/preexec primitives are not allowed in the helper" >&2
+            exit 1
+          fi
+          # 不监听端口：helper 只允许 AF_UNIX。
+          if grep -RnE --include='*.py' 'AF_INET[6]?|SOCK_DGRAM|bind\(.*0\.0\.0\.0' src/helper/probe_helper; then
+            echo "the helper must not open network sockets" >&2
+            exit 1
+          fi
+          grep -q '^User=root$' src/helper/deploy/probe-helper.service
+          grep -q '^RuntimeDirectory=probe-helper$' src/helper/deploy/probe-helper.service
+          grep -q '^RestrictAddressFamilies=AF_UNIX$' src/helper/deploy/probe-helper.service
+          grep -q '^ProtectSystem=strict$' src/helper/deploy/probe-helper.service
+          echo "privilege guard passed"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: src/helper/requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Ruff
+        run: python -m ruff check .
+
+      - name: Mypy
+        run: python -m mypy
+
+      - name: Compile check
+        run: python -m compileall -q probe_helper tests
+
+      - name: Config smoke (--check must not create the socket)
+        run: |
+          set -euo pipefail
+          printf '#!/bin/sh\nexit 0\n' > "${RUNNER_TEMP}/probe-stub"
+          chmod +x "${RUNNER_TEMP}/probe-stub"
+          export HELPER_SOCKET_PATH="${RUNNER_TEMP}/helper.sock"
+          export HELPER_ALLOWED_UID="$(id -u)"
+          export HELPER_ALLOWED_GID="$(id -g)"
+          export HELPER_PROBE_BIN="${RUNNER_TEMP}/probe-stub"
+          python -m probe_helper --check > "${RUNNER_TEMP}/helper-check.json"
+          jq -e --arg uid "$(id -u)" '.status == "ok"
+                 and .socket.mode == "0660"
+                 and .peer.allowed_uid == ($uid | tonumber)
+                 and .actions == ["config.validate", "config.apply", "system.restart_probe", "ping"]
+                 and .unsupported_actions == ["config.apply"]
+                 and .restart_enabled == false' "${RUNNER_TEMP}/helper-check.json" >/dev/null
+          test ! -e "${HELPER_SOCKET_PATH}"
+          if HELPER_SOCKET_PATH="relative.sock" python -m probe_helper --check; then
+            echo "a relative socket path must be rejected" >&2
+            exit 1
+          fi
+          echo "config smoke passed"
+
+      - name: Socket smoke (serve + ping, no root required)
+        run: |
+          set -euo pipefail
+          export HELPER_SOCKET_PATH="${RUNNER_TEMP}/helper.sock"
+          export HELPER_ALLOWED_UID="$(id -u)"
+          export HELPER_ALLOWED_GID="$(id -g)"
+          export HELPER_PROBE_BIN="${RUNNER_TEMP}/probe-stub"
+          python -m probe_helper &
+          helper_pid=$!
+          for _ in $(seq 1 50); do
+            if [ -S "${HELPER_SOCKET_PATH}" ]; then break; fi
+            sleep 0.1
+          done
+          test -S "${HELPER_SOCKET_PATH}"
+          test "$(stat -c '%a' "${HELPER_SOCKET_PATH}")" = "660"
+          python - "${HELPER_SOCKET_PATH}" <<'PY'
+          import json
+          import socket
+          import sys
+
+          path = sys.argv[1]
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+              conn.settimeout(5)
+              conn.connect(path)
+              conn.sendall(b'{"id":"smoke","action":"ping"}\n')
+              payload = json.loads(conn.recv(4096))
+          assert payload["id"] == "smoke", payload
+          assert payload["ok"] is True, payload
+          assert payload["error"] is None, payload
+          assert payload["result"]["pong"] is True, payload
+          print("ping ok", payload["result"]["version"])
+          PY
+          kill -TERM "${helper_pid}"
+          wait "${helper_pid}" || true
+          test ! -e "${HELPER_SOCKET_PATH}"
+          echo "socket smoke passed"
+
+      - name: Pytest
+        run: |
+          python -m pytest --cov=probe_helper --cov-report=term-missing --cov-fail-under=85
