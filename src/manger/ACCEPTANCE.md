@@ -13,11 +13,13 @@
 ## 当前实测（随 CI 更新）
 
 - `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
-- 272 个测试通过，总覆盖率 91%（门禁 65%）；新代码 `routes/config.py` 100%、
-  `manger/static_ui.py` 100%、`helper_client.py` 95%、`store.py` 98%。
-- 证据：run 51755525764（push）与 run 51755533034（pull_request），head `4bcb6c0`，
-  2026-12-25，含 W7 加固 T-69（AC-83/AC-84）。上一批：run 51751891031 / 51751896658
-  （配置写路径 T-36..T-38）、51606170874（T.2 P0 加固）、51605069854（鉴权边界）。
+- 291 个测试通过，总覆盖率 93%（门禁 65%）；新代码 `routes/logs.py` 100%、
+  `manger/journal_stream.py` 94%，`routes/config.py` 与 `manger/static_ui.py` 仍为 100%，
+  `helper_client.py` 95%、`store.py` 98%。
+- 证据：run 51765843532（push）与 run 51765848596（pull_request），head `4d47c3a`，
+  2026-12-25，含 W8 日志 SSE T-3A（AC-85/AC-86）。上一批：run 51755525764 / 51755533034
+  （W7 加固 T-69）、51751891031 / 51751896658（配置写路径 T-36..T-38）、
+  51606170874（T.2 P0 加固）、51605069854（鉴权边界）。
 
 ## A. 配置与进程
 

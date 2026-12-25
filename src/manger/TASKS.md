@@ -136,6 +136,8 @@
       `journal.parse_record_line` / `entry_matches_level`；journalctl 起不来在开始流之前
       503，运行中非 0 退出补 `event: error`，客户端断开按 `request.is_disconnected()`
       收尾。`capabilities` 增加 `logs_stream`。AC-85/AC-86。
+      291 个测试、总覆盖率 93%（`journal_stream.py` 94%、`routes/logs.py` 100%），
+      run 51765843532（push）/ 51765848596（PR），head `4d47c3a`，PR #92。
 - [x] T-69（W7 加固，PR #88 追加）：
       1. 静态入口先归一化路径再判 API 前缀（`manger/static_ui.py::is_api_path`）：
          `/API/x`、`/./api/x`、`//api/x` 以前会落进 SPA 返回 `index.html`，现在一律
