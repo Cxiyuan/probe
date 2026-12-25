@@ -41,7 +41,7 @@ jobs:
           test -f ui/package.json
           test -f ui/package-lock.json
           test -f ui/components.json
-          if git ls-files ui | grep -E 'node_modules/|(^|/)dist/|\.tsbuildinfo$|^ui/(test-results|playwright-report)/'; then
+          if git ls-files ui | grep -E 'node_modules/|(^|/)dist/|\.tsbuildinfo$|^ui/(test-results|playwright-report)(-real)?/'; then
             echo "build artifacts must not be tracked" >&2
             exit 1
           fi
@@ -171,3 +171,104 @@ jobs:
           set -euo pipefail
           git ls-files --error-unmatch ui/src/api/schema.d.ts >/dev/null
           git diff --exit-code ui/src/api/schema.d.ts
+
+  # 真实 BFF 冒烟（blocking）：临时库 + 真实 Cookie/CSRF/错误封套，SPA 由 BFF
+  # 从 ui/dist 托管。与 ui-ci 的 MSW 用例互补：这里一条请求都不 mock，
+  # 覆盖 ui-ci 摸不到的 BFF 契约（登录 Cookie、CSRF 写、503 helper_unavailable）。
+  ui-real-bff:
+    name: ui-real-bff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      # BFF 首次启动用它建库里的管理员口令，Playwright 用同一个值登录；
+      # 两处必须同值，否则登录 401、用例全红。
+      MANGER_ADMIN_PASSWORD: ci-admin-password-2026
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Arch guard (linux/amd64)
+        run: test "$(uname -m)" = "x86_64"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: src/manger/requirements-dev.txt
+
+      - name: Install BFF dependencies
+        working-directory: src/manger
+        run: pip install -r requirements-dev.txt
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        run: npm ci
+
+      # 必须是构建产物：BFF 只读 MANGER_UI_DIR，不认源码目录。
+      - name: Build SPA
+        run: npm run build
+
+      - name: Start real BFF (MANGER_UI_DIR=ui/dist)
+        working-directory: src/manger
+        env:
+          MANGER_DB_PATH: ${{ runner.temp }}/real-bff.db
+          MANGER_PORT: '8080'
+          MANGER_ENABLE_SAMPLER: '0'
+          MANGER_UI_DIR: ${{ github.workspace }}/ui/dist
+        run: |
+          set -euo pipefail
+          nohup python -m manger >"${RUNNER_TEMP}/real-bff.log" 2>&1 &
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/api/ui/v1/healthz >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "bff did not become ready" >&2
+            cat "${RUNNER_TEMP}/real-bff.log" >&2
+            exit 1
+          fi
+          echo "bff ready"
+          # SPA 托管自检：MANGER_UI_DIR 指错或构建缺失时这里立刻失败，
+          # 而不是让 Playwright 只收到 404 的 JSON 封套。
+          curl -fsS http://127.0.0.1:8080/ | grep -q 'id="root"'
+          echo "spa served from ui/dist"
+
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+
+      - name: E2E (real BFF, no mocks)
+        run: npx playwright test -c playwright.real.config.ts
+
+      - name: Upload Playwright report (real BFF)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-real
+          path: |
+            ui/playwright-report-real/**
+            ui/test-results-real/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload BFF log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-bff-log
+          path: ${{ runner.temp }}/real-bff.log
+          if-no-files-found: ignore
+          retention-days: 7

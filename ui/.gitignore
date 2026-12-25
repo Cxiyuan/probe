@@ -28,3 +28,6 @@ dist-ssr
 /playwright-report
 /blob-report
 /playwright/.cache
+# 真实 BFF 的 e2e（playwright.real.config.ts）产物单独落盘。
+/test-results-real
+/playwright-report-real
