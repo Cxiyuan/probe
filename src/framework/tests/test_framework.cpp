@@ -543,6 +543,8 @@ void test_default_paths_and_root() {
     CHECK(defaults.api.connector_state.enabled);
     CHECK(defaults.api.connector_state.state_file == "/run/probe/egress/connector-state.json");
     CHECK(defaults.api.connector_state.stale_ms == 5000);
+    CHECK(defaults.api.connector_state.control_business);
+    CHECK(!defaults.api.suricata.enabled);
 
     std::string output;
     std::string error;
@@ -565,6 +567,8 @@ void test_default_paths_and_root() {
     CHECK(parsed.at("connector_state").at("state_file") ==
           "/run/probe/egress/connector-state.json");
     CHECK(parsed.at("connector_state").at("stale_ms") == 5000);
+    CHECK(parsed.at("connector_state").at("control_business") == true);
+    CHECK(parsed.at("suricata").at("enabled") == false);
     // 默认 JSON 不能多出 token 字段：runtime-verification 做全量默认配置相等断言。
     CHECK(!parsed.at("api").contains("token"));
 }
@@ -1231,6 +1235,8 @@ void test_connector_state_config() {
     CHECK(config.api.connector_state.enabled);
     CHECK(config.api.connector_state.state_file == "/run/probe/egress/connector-state.json");
     CHECK(config.api.connector_state.stale_ms == 5000);
+    CHECK(config.api.connector_state.control_business);
+    CHECK(!config.api.suricata.enabled);
 
     CHECK(load("probe-connector-state-ok.json",
                R"json({"capture":{"interface":"any"},"connector_state":{"enabled":true,"state_file":"/tmp/probe-state.json","stale_ms":1500}})json",
@@ -1238,6 +1244,46 @@ void test_connector_state_config() {
     CHECK(config.api.connector_state.enabled);
     CHECK(config.api.connector_state.state_file == "/tmp/probe-state.json");
     CHECK(config.api.connector_state.stale_ms == 1500);
+    CHECK(config.api.connector_state.control_business);  // 缺省 true
+
+    // FEAT-06b：control_business 可关闭；类型必须为 bool。
+    CHECK(load("probe-connector-state-control-business.json",
+               R"json({"capture":{"interface":"any"},"connector_state":{"enabled":true,"control_business":false}})json",
+               config, error));
+    CHECK(!config.api.connector_state.control_business);
+    CHECK(!load("probe-connector-state-control-business-bad.json",
+                R"json({"connector_state":{"control_business":"no"}})json", config, error));
+    CHECK(!error.empty());
+
+    // 顶层 suricata 段（FEAT-06b）：只允许 enabled；默认 false；坏类型/未知键拒绝。
+    CHECK(load("probe-suricata-defaults.json",
+               R"json({"capture":{"interface":"any"}})json", config, error));
+    CHECK(!config.api.suricata.enabled);
+    CHECK(load("probe-suricata-on.json",
+               R"json({"capture":{"interface":"any"},"spool":{"handoff_enabled":true},"suricata":{"enabled":true}})json",
+               config, error));
+    CHECK(config.api.suricata.enabled);
+    CHECK(config.spool.handoff_enabled);
+    CHECK(!load("probe-suricata-unknown-key.json",
+                R"json({"suricata":{"enabled":true,"container":"suricata"}})json", config,
+                error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-suricata-bad-type.json",
+                R"json({"suricata":{"enabled":"yes"}})json", config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-suricata-not-object.json", R"json({"suricata":true})json", config,
+                error));
+    CHECK(!error.empty());
+
+    // suricata.enabled=true + handoff 关闭是允许的：/api/v1/health 报
+    // modules.suricata.state=misconfigured，--check-config 不得因组合而失败。
+    const auto suricata_misconfigured = write_temp_config(
+        "probe-suricata-misconfigured.json",
+        R"json({"capture":{"interface":"any"},"suricata":{"enabled":true}})json");
+    error.clear();
+    CHECK(probe::check_config_file(suricata_misconfigured.string(), error));
+    CHECK(error.empty());
+    std::filesystem::remove(suricata_misconfigured);
 
     // 关闭观测时不要求 state_file（空字符串允许）。
     CHECK(load("probe-connector-state-disabled.json",
@@ -1297,12 +1343,16 @@ void test_connector_state_config() {
     serialized.api.connector_state.enabled = false;
     serialized.api.connector_state.state_file = "/tmp/serialized-state.json";
     serialized.api.connector_state.stale_ms = 2500;
+    serialized.api.connector_state.control_business = false;
+    serialized.api.suricata.enabled = true;
     std::string output;
     CHECK(probe::config_to_json(serialized, output, error));
     const auto parsed = nlohmann::json::parse(output);
     CHECK(parsed.at("connector_state").at("enabled") == false);
     CHECK(parsed.at("connector_state").at("state_file") == "/tmp/serialized-state.json");
     CHECK(parsed.at("connector_state").at("stale_ms") == 2500);
+    CHECK(parsed.at("connector_state").at("control_business") == false);
+    CHECK(parsed.at("suricata").at("enabled") == true);
 
     std::filesystem::remove_all(data_dir, ec);
 }

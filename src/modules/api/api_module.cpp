@@ -3,15 +3,10 @@
 // 路由自己分派：每个 HTTP 方法注册一条 ".*" 兜底路由，再在 route() 里按路径判定，
 // 这样"未知路由 404 / 已知路由方法不支持 405 + Allow"由我们给出确定性行为。
 
-#include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <cstdint>
-#include <cstring>
 #include <exception>
-#include <fstream>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -19,17 +14,16 @@
 #include <utility>
 #include <vector>
 
-#include <fcntl.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #include "httplib.h"
 #include "nlohmann/json.hpp"
 #include "probe/api.hpp"
+#include "probe/connector_state.hpp"
 #include "probe/dispatch.hpp"
 #include "probe/rule.hpp"
 #include "probe/stats.hpp"
+#include "probe/text.hpp"
 #include "probe/types.hpp"
 #include "probe/version.hpp"
 
@@ -40,6 +34,8 @@ using Json = nlohmann::json;
 
 constexpr const char* kJsonContentType = "application/json";
 constexpr const char* kLoopbackHost = "127.0.0.1";
+constexpr std::size_t kMaxReasonBytes = 200;
+constexpr std::size_t kMaxDetailBytes = 512;
 
 int http_status_for(OpStatus status) {
     switch (status) {
@@ -106,6 +102,22 @@ Json engine_status_to_json(Engine engine, const EngineStatus& status) {
     return item;
 }
 
+// spool.handoff（FEAT-03 侧车交接）计数：/api/v1/stats.spool.handoff 与
+// /api/v1/health.modules.spool.handoff 使用同一形状，只报告 probe 侧可见的
+// 硬链接结果，不代表 Suricata 容器/EVE 状态。
+Json handoff_to_json(const SpoolGauges& spool) {
+    Json out;
+    out["enabled"] = spool.handoff_enabled;
+    out["dir"] = spool.handoff_dir;
+    out["linked_segments"] = spool.handoff_linked_segments;
+    out["pending_links"] = spool.handoff_pending_links;
+    out["errors"] = spool.handoff_errors;
+    out["last_error"] = spool.handoff_last_error.empty()
+                            ? Json(nullptr)
+                            : Json(sanitize_utf8(spool.handoff_last_error, kMaxDetailBytes));
+    return out;
+}
+
 // spool 指标（FEAT-02）。淘汰/丢弃按原因分开命名，不与 egress cache 的审计混用。
 Json spool_to_json(const SpoolGauges& spool) {
     Json out;
@@ -132,6 +144,7 @@ Json spool_to_json(const SpoolGauges& spool) {
     out["budget_warnings"] = spool.budget_warnings;
     out["startup"] = Json{{"partials_removed", spool.startup_partials_removed},
                           {"files_skipped", spool.startup_files_skipped}};
+    out["handoff"] = handoff_to_json(spool);
     out["used_bytes"] = spool.used_bytes;
     out["max_bytes"] = spool.max_bytes;
     out["watermark_bytes"] = spool.watermark_bytes;
@@ -148,36 +161,13 @@ Json spool_to_json(const SpoolGauges& spool) {
     return out;
 }
 
-// ---- connector 控制状态观测（FEAT-06a / contract-v1.5.0） ----
+// ---- connector 控制状态观测（FEAT-06a / 06b） ----
 //
-// connector 每 1s 原子写一行 JSON（state/epoch/pid/boot_id/updated_monotonic_ms/
-// reason）。health/stats 只读该文件，并在缺失/非法/过期时降级为
-// unavailable/unknown；任何读取错误都不得让 API 失败。Kafka 状态只从 connector
-// 控制状态派生，不代表真实 broker 探活（06b 才做故障停业务动作）。
-constexpr std::size_t kMaxConnectorStateBytes = 8192;
-constexpr std::size_t kMaxConnectorStateNesting = 32;
-constexpr std::size_t kMaxReasonBytes = 200;
-constexpr std::size_t kMaxDetailBytes = 512;
+// 观测实现已抽到 framework 的 probe/connector_state.{hpp,cpp}，business 控制器
+// 与 API 共用同一份“NUL/非法 UTF-8/8192/嵌套深度/FIFO/过期”判定，避免两套口径。
+// API 侧只保留审计节流所需的最小工具；任何读取错误都不得让 API 失败。Kafka 状态
+// 只从 connector 控制状态派生，不代表真实 broker 探活（真实探活不在 v1）。
 constexpr std::int64_t kConnectorAuditIntervalMs = 30000;
-
-std::string trim_whitespace(const std::string& text) {
-    const auto first = text.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) {
-        return {};
-    }
-    const auto last = text.find_last_not_of(" \t\r\n");
-    return text.substr(first, last - first + 1);
-}
-
-std::string read_boot_id_file() {
-    std::ifstream input("/proc/sys/kernel/random/boot_id");
-    if (!input) {
-        return {};
-    }
-    std::string line;
-    std::getline(input, line);
-    return trim_whitespace(line);
-}
 
 std::int64_t clock_ms(clockid_t clock_id) {
     struct timespec now {};
@@ -186,377 +176,6 @@ std::int64_t clock_ms(clockid_t clock_id) {
     }
     return static_cast<std::int64_t>(now.tv_sec) * 1000 +
            static_cast<std::int64_t>(now.tv_nsec) / 1000000;
-}
-
-// 状态文本进 JSON 前统一脱敏：控制字符变空格、非法 UTF-8 变 '?'、按字节限长，
-// 且只在完整 UTF-8 码点边界截断（避免 nlohmann::json::dump 因半截码点抛异常）。
-// UTF-8 校验按 Unicode 表 3-7：拒绝 overlong、surrogate、>U+10FFFF 与截断序列；
-// 否则 detail/reason 里的非 UTF-8 字节会让 strict dump 抛 type_error.316。
-std::string sanitize_utf8(const std::string& text, std::size_t max_bytes) {
-    std::string out;
-    out.reserve(std::min(text.size(), max_bytes));
-    std::size_t index = 0;
-    while (index < text.size() && out.size() < max_bytes) {
-        const unsigned char byte = static_cast<unsigned char>(text[index]);
-        if (byte < 0x20 || byte == 0x7f) {
-            if (out.empty() || out.back() != ' ') {
-                out.push_back(' ');
-            }
-            ++index;
-            continue;
-        }
-        if (byte < 0x80) {
-            out.push_back(static_cast<char>(byte));
-            ++index;
-            continue;
-        }
-        std::size_t length = 0;
-        if (byte >= 0xc2 && byte <= 0xdf) {
-            length = 2;
-        } else if (byte >= 0xe0 && byte <= 0xef) {
-            length = 3;
-        } else if (byte >= 0xf0 && byte <= 0xf4) {
-            length = 4;
-        }
-        bool valid = length != 0 && index + length <= text.size();
-        if (valid) {
-            for (std::size_t offset = 1; offset < length; ++offset) {
-                if ((static_cast<unsigned char>(text[index + offset]) & 0xc0) != 0x80) {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        if (valid && length >= 3) {
-            const unsigned char second = static_cast<unsigned char>(text[index + 1]);
-            if (length == 3) {
-                if (byte == 0xe0 && second < 0xa0) {  // overlong
-                    valid = false;
-                } else if (byte == 0xed && second > 0x9f) {  // surrogate U+D800..DFFF
-                    valid = false;
-                }
-            } else {
-                if (byte == 0xf0 && second < 0x90) {  // overlong
-                    valid = false;
-                } else if (byte == 0xf4 && second > 0x8f) {  // > U+10FFFF
-                    valid = false;
-                }
-            }
-        }
-        if (!valid) {
-            out.push_back('?');
-            ++index;
-            continue;
-        }
-        if (out.size() + length > max_bytes) {
-            break;
-        }
-        out.append(text, index, length);
-        index += length;
-    }
-    return out;
-}
-
-enum class FileReadStatus {
-    kOk,
-    kMissing,
-    kReadError,
-    kNotRegular,
-    kTooLarge,
-};
-
-// 有界读取：只接受普通文件，大小上限 8 KiB，O_NONBLOCK 避免路径被换成 FIFO 时
-// 阻塞 API 线程。文件在 fstat 后仍可能增长，read 循环继续按上限截断。
-FileReadStatus read_bounded_regular_file(const std::string& path, std::string& content,
-                                         std::string& error) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) {
-        const int saved = errno;
-        if (saved == ENOENT) {
-            return FileReadStatus::kMissing;
-        }
-        error = std::string("open: ") + std::strerror(saved);
-        return FileReadStatus::kReadError;
-    }
-    struct stat info {};
-    if (::fstat(fd, &info) != 0) {
-        const int saved = errno;
-        (void)::close(fd);
-        error = std::string("fstat: ") + std::strerror(saved);
-        return FileReadStatus::kReadError;
-    }
-    if (!S_ISREG(info.st_mode)) {
-        (void)::close(fd);
-        return FileReadStatus::kNotRegular;
-    }
-    if (info.st_size < 0 ||
-        static_cast<std::uint64_t>(info.st_size) > kMaxConnectorStateBytes) {
-        (void)::close(fd);
-        return FileReadStatus::kTooLarge;
-    }
-    std::string data;
-    data.reserve(static_cast<std::size_t>(info.st_size));
-    char buffer[4096];
-    while (true) {
-        const ssize_t read_bytes = ::read(fd, buffer, sizeof(buffer));
-        if (read_bytes > 0) {
-            data.append(buffer, static_cast<std::size_t>(read_bytes));
-            if (data.size() > kMaxConnectorStateBytes) {
-                (void)::close(fd);
-                return FileReadStatus::kTooLarge;
-            }
-            continue;
-        }
-        if (read_bytes == 0) {
-            break;
-        }
-        const int saved = errno;
-        if (saved == EINTR) {
-            continue;
-        }
-        (void)::close(fd);
-        error = std::string("read: ") + std::strerror(saved);
-        return FileReadStatus::kReadError;
-    }
-    if (::close(fd) != 0) {
-        error = std::string("close: ") + std::strerror(errno);
-        return FileReadStatus::kReadError;
-    }
-    content = std::move(data);
-    return FileReadStatus::kOk;
-}
-
-// 解析前的低成本护栏：nlohmann 没有嵌套深度上限，8 KiB 的深嵌套数组可能耗尽栈。
-bool json_nesting_within_limit(const std::string& text, std::size_t limit) {
-    std::size_t depth = 0;
-    bool in_string = false;
-    bool escaped = false;
-    for (const char character : text) {
-        if (in_string) {
-            if (escaped) {
-                escaped = false;
-            } else if (character == '\\') {
-                escaped = true;
-            } else if (character == '"') {
-                in_string = false;
-            }
-            continue;
-        }
-        if (character == '"') {
-            in_string = true;
-        } else if (character == '{' || character == '[') {
-            if (depth >= limit) {
-                return false;
-            }
-            ++depth;
-        } else if (character == '}' || character == ']') {
-            if (depth > 0) {
-                --depth;
-            }
-        }
-    }
-    return true;
-}
-
-bool json_u64_field(const Json& object, const char* key, std::uint64_t& out) {
-    if (!object.contains(key)) {
-        return false;
-    }
-    const Json& value = object.at(key);
-    if (value.is_number_unsigned()) {
-        out = value.get<std::uint64_t>();
-        return true;
-    }
-    if (value.is_number_integer()) {
-        const std::int64_t signed_value = value.get<std::int64_t>();
-        if (signed_value < 0) {
-            return false;
-        }
-        out = static_cast<std::uint64_t>(signed_value);
-        return true;
-    }
-    return false;
-}
-
-bool json_string_field(const Json& object, const char* key, std::string& out) {
-    if (!object.contains(key)) {
-        return false;
-    }
-    const Json& value = object.at(key);
-    if (!value.is_string()) {
-        return false;
-    }
-    out = value.get<std::string>();
-    return true;
-}
-
-struct ConnectorObservation {
-    // 字段顺序按 clang-analyzer-optin.performance.Padding 的最优布局排列
-    // （大字段/字符串在前，bool/enum 聚在尾部），避免结构体填充。
-    std::uint64_t epoch = 0;
-    std::int64_t pid = 0;
-    std::int64_t updated_at_ms = 0;
-    std::int64_t age_ms = 0;
-    std::string state = "unknown";  // A / C / unknown / unavailable
-    std::string reason;
-    std::string last_state;  // 文件里报告过的 A/C（即使已 stale/不可信）
-    std::string detail;
-    std::string audit;
-    bool enabled = false;
-    bool stale = true;
-    bool has_epoch = false;
-    bool has_pid = false;
-    bool has_updated_at = false;
-    bool has_age = false;
-    bool has_reason = false;
-    LogLevel audit_level = LogLevel::kDebug;
-};
-
-ConnectorObservation observe_connector_state(const ConnectorStateConfig& config) {
-    ConnectorObservation observation;
-    observation.enabled = config.enabled;
-    if (!config.enabled) {
-        observation.detail =
-            "connector state observation is disabled (connector_state.enabled=false)";
-        return observation;
-    }
-
-    auto degrade = [&observation](std::string next_state, std::string detail, bool warn) {
-        observation.state = std::move(next_state);
-        observation.detail = std::move(detail);
-        if (warn) {
-            observation.audit_level = LogLevel::kWarn;
-            observation.audit = observation.detail;
-        }
-        return observation;
-    };
-
-    std::string text;
-    std::string read_error;
-    const FileReadStatus read_status =
-        read_bounded_regular_file(config.state_file, text, read_error);
-    switch (read_status) {
-        case FileReadStatus::kMissing:
-            return degrade("unavailable",
-                           "connector state file not found: " + config.state_file, false);
-        case FileReadStatus::kReadError:
-            return degrade("unavailable",
-                           "cannot read connector state file: " + read_error, true);
-        case FileReadStatus::kNotRegular:
-            return degrade("unavailable",
-                           "connector state path is not a regular file: " + config.state_file,
-                           true);
-        case FileReadStatus::kTooLarge:
-            return degrade("unknown",
-                           "connector state file exceeds 8192 bytes: " + config.state_file, true);
-        case FileReadStatus::kOk:
-            break;
-    }
-
-    // vendored nlohmann 把 raw NUL 当作 end_of_input：若不做前置拒绝，
-    // “合法 JSON + NUL + 垃圾字节”会被 strict 解析当作完整文档接受。
-    if (text.find('\0') != std::string::npos) {
-        return degrade("unknown", "connector state file contains NUL bytes", true);
-    }
-    if (!json_nesting_within_limit(text, kMaxConnectorStateNesting)) {
-        return degrade("unknown", "connector state file nesting exceeds 32 levels", true);
-    }
-    Json document;
-    try {
-        document = Json::parse(text, nullptr, false);
-    } catch (const std::exception&) {
-        return degrade("unknown", "connector state file could not be parsed", true);
-    }
-    if (document.is_discarded() || !document.is_object()) {
-        return degrade("unknown", "connector state file is not a valid JSON object", true);
-    }
-
-    std::string reported_state;
-    std::string boot_id;
-    std::string reason;
-    std::uint64_t epoch = 0;
-    std::uint64_t pid = 0;
-    std::uint64_t updated_monotonic_ms = 0;
-    if (!json_string_field(document, "state", reported_state) ||
-        (reported_state != "A" && reported_state != "C")) {
-        return degrade("unknown", "connector state file has an invalid state (expected A or C)",
-                       true);
-    }
-    if (!json_u64_field(document, "epoch", epoch)) {
-        return degrade("unknown", "connector state file has a missing or invalid epoch", true);
-    }
-    if (!json_u64_field(document, "pid", pid) || pid == 0 ||
-        pid > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-        return degrade("unknown", "connector state file has a missing or invalid pid", true);
-    }
-    if (!json_string_field(document, "boot_id", boot_id) || boot_id.empty()) {
-        return degrade("unknown", "connector state file has a missing or invalid boot_id", true);
-    }
-    if (!json_u64_field(document, "updated_monotonic_ms", updated_monotonic_ms) ||
-        updated_monotonic_ms == 0) {
-        return degrade("unknown",
-                       "connector state file has a missing or invalid updated_monotonic_ms",
-                       true);
-    }
-    if (!json_string_field(document, "reason", reason)) {
-        return degrade("unknown", "connector state file has a missing or invalid reason", true);
-    }
-
-    observation.last_state = reported_state;
-    observation.has_epoch = true;
-    observation.epoch = epoch;
-    observation.has_pid = true;
-    observation.pid = static_cast<std::int64_t>(pid);
-    observation.has_reason = true;
-    observation.reason = sanitize_utf8(reason, kMaxReasonBytes);
-
-    const std::string local_boot = read_boot_id_file();
-    if (local_boot.empty()) {
-        return degrade("unknown",
-                       "cannot read local boot id; connector state freshness is unverifiable",
-                       true);
-    }
-    if (boot_id != local_boot) {
-        return degrade("unknown",
-                       "connector state boot_id does not match the running kernel; "
-                       "stale state ignored",
-                       true);
-    }
-    if (updated_monotonic_ms >
-        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-        return degrade("unknown",
-                       "connector state updated_monotonic_ms is out of range", true);
-    }
-    const std::int64_t now_monotonic = clock_ms(CLOCK_MONOTONIC);
-    const std::int64_t now_real = clock_ms(CLOCK_REALTIME);
-    if (now_monotonic <= 0 || now_real <= 0) {
-        return degrade("unknown",
-                       "monotonic clock is unavailable; connector state freshness is "
-                       "unverifiable",
-                       true);
-    }
-    const std::int64_t updated_monotonic =
-        static_cast<std::int64_t>(updated_monotonic_ms);
-    if (updated_monotonic > now_monotonic) {
-        return degrade("unknown",
-                       "connector state updated_monotonic_ms is in the future; state ignored",
-                       true);
-    }
-    const std::int64_t age_ms = now_monotonic - updated_monotonic;
-    observation.has_age = true;
-    observation.age_ms = age_ms;
-    observation.has_updated_at = true;
-    observation.updated_at_ms = now_real - age_ms;
-    if (age_ms > static_cast<std::int64_t>(config.stale_ms)) {
-        return degrade("unknown",
-                       "connector state is stale: age_ms=" + std::to_string(age_ms) +
-                           ", stale_ms=" + std::to_string(config.stale_ms),
-                       true);
-    }
-    observation.state = reported_state;
-    observation.stale = false;
-    observation.detail = "connector state file is fresh";
-    return observation;
 }
 
 Json connector_to_json(const ConnectorObservation& observation) {
@@ -595,6 +214,72 @@ Json kafka_to_json(const ConnectorObservation& observation) {
     out["detail"] =
         "derived from connector control state (A=available/C=unavailable); "
         "not a live Kafka broker probe";
+    return out;
+}
+
+// 业务控制状态（FEAT-06b）：health 与 stats 顶层使用同一形状。state 是 probe
+// 自身的业务状态机；reason 只在因 connector fresh C 停业务时为 kafka_unavailable。
+Json business_to_json(const BusinessStatus& status) {
+    Json out;
+    out["state"] = business_state_name(status.state);
+    out["reason"] = status.reason.empty() ? Json(nullptr)
+                                          : Json(sanitize_utf8(status.reason, kMaxReasonBytes));
+    out["since_ms"] = status.since_ms;
+    out["control_enabled"] = status.control_enabled;
+    out["last_error"] = status.last_error.empty()
+                            ? Json(nullptr)
+                            : Json(sanitize_utf8(status.last_error, kMaxDetailBytes));
+    return out;
+}
+
+// modules.suricata（FEAT-06b）：只报告 probe 可观测事实（配置开关、spool
+// handoff 统计、业务启停）。probe 不管理容器、不读 EVE，container 固定
+// not_observed；state 是“喂给侧车的数据通路”状态，不是进程存活探针。
+Json suricata_to_json(const StatsSnapshot& snapshot, bool enabled) {
+    const BusinessStatus& business = snapshot.business;
+    const SpoolGauges& spool = snapshot.spool;
+    Json handoff = handoff_to_json(spool);
+    std::string state;
+    std::string detail;
+    if (!enabled) {
+        state = "disabled";
+        detail = "suricata.enabled=false; sidecar not declared";
+    } else if (!spool.handoff_enabled) {
+        state = "misconfigured";
+        detail = "suricata.enabled=true but spool.handoff_enabled=false; no pcap feed";
+    } else if (business.state == BusinessState::kStopped ||
+               business.state == BusinessState::kStopping) {
+        state = "stopped";
+        detail = business.reason == "kafka_unavailable"
+                     ? "business stopped because Kafka is unavailable (connector state C); "
+                       "feed paused, container is not managed by probe"
+                     : "business stopped; feed paused, container is not managed by probe";
+    } else if (business.state == BusinessState::kStarting) {
+        state = "starting";
+        detail = "business is starting; handoff feed not flowing yet";
+    } else if (spool.state == SpoolState::kStarting) {
+        state = "starting";
+        detail = "spool is starting; handoff feed not flowing yet";
+    } else if (!spool.enabled || !spool.running || spool.state == SpoolState::kUnavailable) {
+        state = "degraded";
+        detail = "spool is not running; handoff feed unavailable";
+    } else if (spool_state_degraded(spool.state)) {
+        state = "degraded";
+        detail = std::string("spool is degraded (") + spool_state_name(spool.state) +
+                 "); handoff feed may lag";
+    } else if (spool.handoff_errors > 0) {
+        state = "degraded";
+        detail = "handoff link errors observed; see handoff.last_error";
+    } else {
+        state = "active";
+        detail = "handoff feed running; container health is not observed by probe";
+    }
+    Json out;
+    out["enabled"] = enabled;
+    out["state"] = state;
+    out["handoff"] = std::move(handoff);
+    out["container"] = "not_observed";
+    out["detail"] = detail;
     return out;
 }
 
@@ -1041,11 +726,14 @@ private:
         body["version"] = PROBE_VERSION;
         body["contract"] = kContractVersion;
         body["uptime_ms"] = snapshot.uptime_ms;
+        // FEAT-06b：业务状态机（与 /api/v1/stats 同形状）。Kafka C 期间 API
+        // 仍 200，仅把状态标为 stopped。
+        body["business"] = business_to_json(snapshot.business);
         // spool 降级不影响 capture 可用性，单独暴露状态供运维/健康聚合使用。
         body["spool"] = Json{
             {"state", spool_state_name(snapshot.spool.state)},
             {"degraded", snapshot.spool.enabled && spool_state_degraded(snapshot.spool.state)}};
-        // v1.5.0 加法：各模块状态/计数；suricata 由 FEAT-03/06b 接入，06a 不伪造。
+        // v1.5.0 加法：各模块状态/计数；suricata 只含 probe 可观测事实。
         body["modules"] = modules_to_json(snapshot);
         write_json(response, 200, body);
     }
@@ -1074,7 +762,7 @@ private:
         audit_connector_observation(connector);
 
         Json capture;
-        capture["state"] = "running";
+        capture["state"] = capture_runtime_state_name(snapshot.business.capture_state);
         capture["interface"] = config_.capture_interface;
         capture["captured"] = counter_to_json(snapshot.captured);
         capture["matched"] = counter_to_json(snapshot.matched);
@@ -1084,7 +772,8 @@ private:
         capture["all_down_drops"] = counter_to_json(snapshot.all_down_drops);
 
         Json flow = flow_to_json(snapshot.flow);
-        flow["state"] = "running";
+        // flow 只在 capture 交付帧时工作；业务 stop 后没有输入，状态跟随业务状态机。
+        flow["state"] = business_state_name(snapshot.business.state);
 
         Json zeek;
         zeek["state"] = engine_state_name(zeek_status.state);
@@ -1104,6 +793,7 @@ private:
         // 模块 spool 是完整快照（与 /api/v1/stats 的 spool 字段一致）。
         modules["spool"] = spool_to_json(snapshot.spool);
         modules["zeek"] = std::move(zeek);
+        modules["suricata"] = suricata_to_json(snapshot, config_.suricata.enabled);
         modules["connector"] = connector_to_json(connector);
         modules["kafka"] = kafka_to_json(connector);
         return modules;
@@ -1384,6 +1074,7 @@ private:
         const StatsSnapshot snapshot = stats_.snapshot();
         Json body;
         body["uptime_ms"] = snapshot.uptime_ms;
+        body["business"] = business_to_json(snapshot.business);
         body["captured"] = counter_to_json(snapshot.captured);
         body["matched"] = counter_to_json(snapshot.matched);
         body["filtered_out"] = counter_to_json(snapshot.filtered_out);

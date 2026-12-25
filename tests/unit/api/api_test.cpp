@@ -308,7 +308,8 @@ struct Fixture {
 
     bool start_api(std::size_t max_body_bytes = 4096, std::string token = {},
                    std::string effective_config = {},
-                   probe::ConnectorStateConfig connector_state = {}) {
+                   probe::ConnectorStateConfig connector_state = {},
+                   bool suricata_enabled = false) {
         // 测试默认使用 /tmp 下的独立状态文件，避免依赖宿主机的 /run/probe。
         if (connector_state.state_file == probe::ConnectorStateConfig{}.state_file) {
             connector_state.state_file = temp_connector_state_path();
@@ -321,6 +322,7 @@ struct Fixture {
         config.effective_config_json = std::move(effective_config);
         config.capture_interface = "any";
         config.connector_state = std::move(connector_state);
+        config.suricata.enabled = suricata_enabled;
         for (int candidate = 18200; candidate < 18400; ++candidate) {
             config.port = static_cast<std::uint16_t>(candidate);
             std::unique_ptr<probe::IApiServer> server =
@@ -402,7 +404,7 @@ void test_health_and_unknown_routes(Fixture& fixture) {
     CHECK_TRUE(body.contains("contract"));
     CHECK_EQ(body["contract"].get<std::string>(), std::string(probe::kContractVersion));
     CHECK_TRUE(body.contains("uptime_ms"));
-    // v1.5.0 加法：modules 覆盖各模块；suricata 由 06b 接入，不在 06a 伪造。
+    // v1.5.0 加法：modules 覆盖各模块；suricata 由 06b 接入，只报告 probe 可观测事实。
     CHECK_TRUE(body.contains("modules"));
     CHECK_TRUE(body["modules"].contains("capture"));
     CHECK_TRUE(body["modules"].contains("flow"));
@@ -410,7 +412,19 @@ void test_health_and_unknown_routes(Fixture& fixture) {
     CHECK_TRUE(body["modules"].contains("zeek"));
     CHECK_TRUE(body["modules"].contains("connector"));
     CHECK_TRUE(body["modules"].contains("kafka"));
-    CHECK_FALSE(body["modules"].contains("suricata"));
+    CHECK_TRUE(body["modules"].contains("suricata"));
+    CHECK_FALSE(body["modules"]["suricata"]["enabled"].get<bool>());
+    CHECK_EQ(body["modules"]["suricata"]["state"].get<std::string>(),
+             std::string("disabled"));
+    CHECK_EQ(body["modules"]["suricata"]["container"].get<std::string>(),
+             std::string("not_observed"));
+    CHECK_FALSE(body["modules"]["suricata"]["handoff"]["enabled"].get<bool>());
+    // FEAT-06b：顶层 business 与 stats 同形状；默认快照（测试未发布）为 stopped。
+    CHECK_TRUE(body.contains("business"));
+    CHECK_EQ(body["business"]["state"].get<std::string>(), std::string("stopped"));
+    CHECK_TRUE(body["business"]["reason"].is_null());
+    CHECK_TRUE(body["business"]["last_error"].is_null());
+    CHECK_FALSE(body["business"]["control_enabled"].get<bool>());
     // spool 降级不改变 capture 可用性，但必须能从健康接口解释。
     CHECK_TRUE(body.contains("spool"));
     CHECK_EQ(body["spool"]["state"].get<std::string>(), std::string("disabled"));
@@ -465,6 +479,16 @@ void test_health_modules_and_connector_state(Fixture& fixture) {
     snapshot.spool.queue_bytes = 64;
     snapshot.spool.queue_drops = 2;
     snapshot.spool.degraded_drops = 3;
+    snapshot.spool.handoff_enabled = true;
+    snapshot.spool.handoff_dir = "/xbits/data/spool-ready";
+    snapshot.spool.handoff_linked_segments = 3;
+    snapshot.spool.handoff_pending_links = 1;
+    snapshot.spool.handoff_errors = 2;
+    snapshot.spool.handoff_last_error = "handoff link failed: EACCES";
+    snapshot.business.state = probe::BusinessState::kRunning;
+    snapshot.business.capture_state = probe::CaptureRuntimeState::kRunning;
+    snapshot.business.since_ms = 1700000000123;
+    snapshot.business.control_enabled = true;
     fixture.stats.snapshot_data = snapshot;
 
     std::error_code ec;
@@ -480,6 +504,12 @@ void test_health_modules_and_connector_state(Fixture& fixture) {
     CHECK_EQ(body["modules"]["capture"]["interface"].get<std::string>(), std::string("any"));
     CHECK_EQ(body["modules"]["capture"]["captured"]["packets"].get<int>(), 7);
     CHECK_EQ(body["modules"]["flow"]["state"].get<std::string>(), std::string("running"));
+    CHECK_EQ(body["business"]["state"].get<std::string>(), std::string("running"));
+    CHECK_EQ(body["business"]["since_ms"].get<std::int64_t>(),
+             static_cast<std::int64_t>(1700000000123));
+    CHECK_TRUE(body["business"]["control_enabled"].get<bool>());
+    CHECK_TRUE(body["business"]["reason"].is_null());
+    CHECK_TRUE(body["business"]["last_error"].is_null());
     CHECK_EQ(body["modules"]["flow"]["new_flows"].get<int>(), 6);
     CHECK_EQ(body["modules"]["flow"]["active_flows"].get<int>(), 2);
     CHECK_EQ(body["modules"]["flow"]["deny_cache_entries"].get<int>(), 3);
@@ -489,6 +519,20 @@ void test_health_modules_and_connector_state(Fixture& fixture) {
     CHECK_EQ(body["modules"]["spool"]["max_bytes"].get<int>(), 2048);
     CHECK_EQ(body["modules"]["spool"]["queue_drops"].get<int>(), 2);
     CHECK_EQ(body["modules"]["spool"]["degraded_drops"].get<int>(), 3);
+    CHECK_TRUE(body["modules"]["spool"]["handoff"]["enabled"].get<bool>());
+    CHECK_EQ(body["modules"]["spool"]["handoff"]["dir"].get<std::string>(),
+             std::string("/xbits/data/spool-ready"));
+    CHECK_EQ(body["modules"]["spool"]["handoff"]["linked_segments"].get<int>(), 3);
+    CHECK_EQ(body["modules"]["spool"]["handoff"]["pending_links"].get<int>(), 1);
+    CHECK_EQ(body["modules"]["spool"]["handoff"]["errors"].get<int>(), 2);
+    CHECK_EQ(body["modules"]["spool"]["handoff"]["last_error"].get<std::string>(),
+             std::string("handoff link failed: EACCES"));
+    // suricata.enabled=false（本 fixture）：disabled，但 handoff 计数照常可见。
+    CHECK_EQ(body["modules"]["suricata"]["state"].get<std::string>(),
+             std::string("disabled"));
+    CHECK_EQ(body["modules"]["suricata"]["handoff"]["linked_segments"].get<int>(), 3);
+    CHECK_EQ(body["modules"]["suricata"]["container"].get<std::string>(),
+             std::string("not_observed"));
     CHECK_EQ(body["modules"]["zeek"]["state"].get<std::string>(), std::string("available"));
     CHECK_EQ(body["modules"]["zeek"]["local_veth"].get<std::string>(), std::string("zeek-out"));
     CHECK_EQ(body["modules"]["zeek"]["peer_veth"].get<std::string>(), std::string("zeek-in"));
@@ -735,6 +779,89 @@ void test_health_modules_and_connector_state(Fixture& fixture) {
     CHECK_EQ(stats_body["connector"]["state"].get<std::string>(), std::string("unavailable"));
     CHECK_TRUE(stats_body["connector"]["stale"].get<bool>());
     CHECK_EQ(stats_body["kafka"]["state"].get<std::string>(), std::string("unknown"));
+}
+
+// FEAT-06b：modules.suricata 只由 config.suricata.enabled + spool handoff 统计 +
+// 业务状态派生；container 固定 not_observed（probe 不管容器/EVE）。
+void test_suricata_health_states() {
+    Fixture fixture;
+    if (!fixture.start_api(4096, "", "", {}, true)) {
+        return;
+    }
+    const auto suricata_state = [&fixture](const probe::StatsSnapshot& snapshot) {
+        fixture.stats.snapshot_data = snapshot;
+        const Response health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        const Json body = parse_body(health);
+        return body["modules"]["suricata"];
+    };
+
+    // 启用但 handoff 关闭：misconfigured（可见、不崩），handoff.enabled=false。
+    probe::StatsSnapshot snapshot;
+    Json suricata = suricata_state(snapshot);
+    CHECK_TRUE(suricata["enabled"].get<bool>());
+    CHECK_EQ(suricata["state"].get<std::string>(), std::string("misconfigured"));
+    CHECK_FALSE(suricata["handoff"]["enabled"].get<bool>());
+    CHECK_TRUE(suricata["detail"].get<std::string>().find("handoff") != std::string::npos);
+    CHECK_EQ(suricata["container"].get<std::string>(), std::string("not_observed"));
+
+    // handoff 开启 + 业务 stopped（Kafka C）：stopped，detail 指明 Kafka 原因。
+    snapshot.spool.enabled = true;
+    snapshot.spool.state = probe::SpoolState::kStopped;
+    snapshot.spool.handoff_enabled = true;
+    snapshot.spool.handoff_dir = "/xbits/data/spool-ready";
+    snapshot.business.state = probe::BusinessState::kStopped;
+    snapshot.business.capture_state = probe::CaptureRuntimeState::kStopped;
+    snapshot.business.reason = "kafka_unavailable";
+    suricata = suricata_state(snapshot);
+    CHECK_EQ(suricata["state"].get<std::string>(), std::string("stopped"));
+    CHECK_TRUE(suricata["detail"].get<std::string>().find("Kafka") != std::string::npos);
+
+    // 恢复中：starting。
+    snapshot.business.state = probe::BusinessState::kStarting;
+    snapshot.business.reason.clear();
+    suricata = suricata_state(snapshot);
+    CHECK_EQ(suricata["state"].get<std::string>(), std::string("starting"));
+
+    // 正常运行：active。
+    snapshot.business.state = probe::BusinessState::kRunning;
+    snapshot.business.capture_state = probe::CaptureRuntimeState::kRunning;
+    snapshot.spool.running = true;
+    snapshot.spool.state = probe::SpoolState::kNormal;
+    snapshot.spool.handoff_linked_segments = 2;
+    snapshot.spool.handoff_pending_links = 1;
+    suricata = suricata_state(snapshot);
+    CHECK_EQ(suricata["state"].get<std::string>(), std::string("active"));
+    CHECK_EQ(suricata["handoff"]["linked_segments"].get<int>(), 2);
+    CHECK_EQ(suricata["handoff"]["pending_links"].get<int>(), 1);
+
+    // spool disk_low → degraded。
+    snapshot.spool.state = probe::SpoolState::kDiskLow;
+    suricata = suricata_state(snapshot);
+    CHECK_EQ(suricata["state"].get<std::string>(), std::string("degraded"));
+
+    // handoff 链接错误 → degraded，并回显 last_error。
+    snapshot.spool.state = probe::SpoolState::kNormal;
+    snapshot.spool.handoff_errors = 3;
+    snapshot.spool.handoff_last_error = "handoff link failed: EACCES";
+    suricata = suricata_state(snapshot);
+    CHECK_EQ(suricata["state"].get<std::string>(), std::string("degraded"));
+    CHECK_EQ(suricata["handoff"]["errors"].get<int>(), 3);
+    CHECK_EQ(suricata["handoff"]["last_error"].get<std::string>(),
+             std::string("handoff link failed: EACCES"));
+
+    // 业务 running 但 spool 意外停住 → degraded（feed 不可用）。
+    snapshot.spool.handoff_errors = 0;
+    snapshot.spool.handoff_last_error.clear();
+    snapshot.spool.running = false;
+    snapshot.spool.state = probe::SpoolState::kStopped;
+    suricata = suricata_state(snapshot);
+    CHECK_EQ(suricata["state"].get<std::string>(), std::string("degraded"));
+
+    // spool unavailable → degraded。
+    snapshot.spool.state = probe::SpoolState::kUnavailable;
+    suricata = suricata_state(snapshot);
+    CHECK_EQ(suricata["state"].get<std::string>(), std::string("degraded"));
 }
 
 void test_connector_state_disabled() {
@@ -1048,6 +1175,16 @@ void test_engines_and_stats(Fixture& fixture) {
     snapshot.spool.watermark_bytes = 2097152;
     snapshot.spool.oldest_segment_started_ms = 1700000000000;
     snapshot.spool.current_segment_started_ms = 1700000300000;
+    snapshot.spool.handoff_enabled = true;
+    snapshot.spool.handoff_dir = "/xbits/data/spool-ready";
+    snapshot.spool.handoff_linked_segments = 4;
+    snapshot.spool.handoff_pending_links = 0;
+    snapshot.spool.handoff_errors = 1;
+    snapshot.spool.handoff_last_error = "cannot remove handoff link: ENOENT";
+    snapshot.business.state = probe::BusinessState::kRunning;
+    snapshot.business.capture_state = probe::CaptureRuntimeState::kRunning;
+    snapshot.business.since_ms = 1700000000999;
+    snapshot.business.control_enabled = true;
     fixture.stats.snapshot_data = snapshot;
 
     const Response stats = request(fixture, "GET", "/api/v1/stats");
@@ -1079,6 +1216,16 @@ void test_engines_and_stats(Fixture& fixture) {
     CHECK_EQ(stats_body["spool"]["watermark_bytes"].get<int>(), 2097152);
     CHECK_EQ(stats_body["spool"]["oldest_segment_started_ms"].get<std::int64_t>(),
              static_cast<std::int64_t>(1700000000000));
+    CHECK_EQ(stats_body["business"]["state"].get<std::string>(), std::string("running"));
+    CHECK_EQ(stats_body["business"]["since_ms"].get<std::int64_t>(),
+             static_cast<std::int64_t>(1700000000999));
+    CHECK_TRUE(stats_body["business"]["control_enabled"].get<bool>());
+    CHECK_TRUE(stats_body["spool"]["handoff"]["enabled"].get<bool>());
+    CHECK_EQ(stats_body["spool"]["handoff"]["linked_segments"].get<int>(), 4);
+    CHECK_EQ(stats_body["spool"]["handoff"]["pending_links"].get<int>(), 0);
+    CHECK_EQ(stats_body["spool"]["handoff"]["errors"].get<int>(), 1);
+    CHECK_EQ(stats_body["spool"]["handoff"]["last_error"].get<std::string>(),
+             std::string("cannot remove handoff link: ENOENT"));
 }
 
 void test_config_effective() {
@@ -1250,6 +1397,7 @@ int main() {
         }
     }
     test_payload_too_large();
+    test_suricata_health_states();
     {
         Fixture fixture;
         if (fixture.start_api()) {

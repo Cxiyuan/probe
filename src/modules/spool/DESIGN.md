@@ -151,7 +151,12 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
   `disk_recovered_events`、`budget_warnings`；
 - 当前值：`used_bytes`、`max_bytes`、`watermark_bytes`、`segment_bytes`、`retention_ms`、
   `segment_count`、`current_segment_bytes`、`current_segment_started_ms`、
-  `oldest_segment_started_ms`、`queue_depth`、`queue_bytes`、`free_bytes`、`min_free_bytes`。
+  `oldest_segment_started_ms`、`queue_depth`、`queue_bytes`、`free_bytes`、`min_free_bytes`；
+- handoff（FEAT-03，FEAT-06b 暴露）：`spool.handoff.{enabled,dir,linked_segments,
+  pending_links,errors,last_error}`。`linked_segments`/`pending_links` 只统计当前
+  完整段（淘汰后同步下降）；`errors` 是进程启动以来的累计值（只增不减）；
+  `last_error` 为最近一条链接/删除/扫描错误（API 侧按 512 B 脱敏）。
+  `health.modules.spool.handoff` 与 `stats.spool.handoff` 同形状。
 
 `GET /api/v1/health` 新增 `spool.{state,degraded}`：spool 降级不改变 capture 可用性，
 但必须能从健康接口解释“为什么没有副本”。
@@ -177,7 +182,9 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
   FEAT-03 handoff：完成段在 ready 可见（硬链接/0640/group/mtime 稳定）、`.part`
   永不可见、同一 wall clock 下完成的段 mtime 严格递增、保留淘汰同时删除 ready
   链接、启动对账（补链/清残留/quarantine 跳过/未知文件保留）、链接失败周期重试、
-  默认关闭不创建 ready 目录、目录不可用/跨文件系统启动失败。
+  默认关闭不创建 ready 目录、目录不可用/跨文件系统启动失败、handoff gauge
+  （linked/pending/errors/last_error 随链接失败与补链更新、淘汰后归零）、
+  同一实例 stop→start 重启对账不重复登记段/不重复累计 `used_bytes`。
   测试用注入时钟/容量/故障，不依赖真实大磁盘；只读目录用例在 root 下自动跳过。
 - 配置测试：默认值、范围校验、`segment_bytes ≤ max_bytes`、未知键拒绝、
   `config_to_json` 全量默认 JSON 断言。
@@ -232,7 +239,7 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
 - 已知限制（淘汰可能持续推迟）：若 ready 链接删除持续失败（EACCES/EIO/只读等），
   `evict_segments` 每轮直接返回并下个恢复周期重试，**淘汰（含 retention 与预算）
   持续推迟**；`used_bytes` 保持真实计入（未释放），因此盘占用可能持续超过
-  retention/预算。该失败只体现在 `handoff_errors` 计数与 30 s 限频 WARN，没有独立
-  gauge/API 字段；FEAT-06b 按“只增字段”补 gauge 后再暴露。
+  retention/预算。该失败体现在 `spool.handoff.errors`/`last_error`（FEAT-06b
+  已暴露）与 30 s 限频 WARN；健康接口据此把 `modules.suricata` 标为 `degraded`。
 - 未验证：跨盘/网络文件系统（硬链接不支持，启动即失败是预期）；SELinux 标签；
   非 10001 gid 的容器组合。

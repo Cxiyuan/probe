@@ -1271,6 +1271,58 @@ void test_startup_recovery() {
     remove_temp_dir(directory);
 }
 
+// FEAT-06b：业务停/恢复会在同一 Spool 实例上再次 start()。重启对账必须基于
+// 目录重新登记段，不能在既有 segments_ 上重复追加（否则 segment_count/used_bytes
+// 翻倍，预算与审计口径全部失真）。
+void test_restart_recovery_does_not_double_count() {
+    reset_test_environment();
+    probe::spool_testing::set_monotonic_clock(&fake_monotonic_clock);
+    probe::spool_testing::set_wall_clock(&fake_wall_clock);
+    const fs::path directory = make_temp_dir("restart-recovery");
+    probe::SpoolConfig config = base_config(directory);
+    config.segment_bytes = kMinSegmentBytes;
+    config.max_bytes = 1024 * 1024;
+
+    Fixture fixture;
+    if (!start_spool(fixture, config)) {
+        remove_temp_dir(directory);
+        return;
+    }
+    std::vector<std::uint8_t> frame = make_frame(40000, 41);
+    fixture.spool->submit(view_of(frame));
+    fixture.spool->submit(view_of(frame));
+    CHECK_TRUE(wait_for([&fixture]() {
+        const probe::SpoolGauges gauges = fixture.stats.spool();
+        return gauges.segments_completed == 1 && gauges.queue_depth == 0;
+    }));
+    fixture.spool->stop();
+
+    const probe::SpoolGauges first = fixture.stats.spool();
+    const std::uint64_t expected_used =
+        expected_segment_bytes(2, 40000) + expected_segment_bytes(1, 40000);
+    CHECK_EQ(first.state, probe::SpoolState::kStopped);
+    CHECK_EQ(first.segment_count, static_cast<std::uint64_t>(2));
+    CHECK_EQ(first.used_bytes, expected_used);
+    CHECK_EQ(list_spool_segments(directory).size(), static_cast<std::size_t>(2));
+
+    // 同一实例恢复：重新扫描目录，段索引/占用不得重复累计。
+    CHECK_TRUE(fixture.spool->start().ok());
+    CHECK_TRUE(wait_for([&fixture, expected_used]() {
+        const probe::SpoolGauges current = fixture.stats.spool();
+        return current.running && current.state == probe::SpoolState::kNormal &&
+               current.segment_count == 2 && current.used_bytes == expected_used;
+    }));
+    fixture.spool->stop();
+
+    const probe::SpoolGauges second = fixture.stats.spool();
+    CHECK_EQ(second.segment_count, static_cast<std::uint64_t>(2));
+    CHECK_EQ(second.used_bytes, expected_used);
+    CHECK_EQ(second.frames_written, static_cast<std::uint64_t>(2));
+    CHECK_EQ(list_spool_segments(directory).size(), static_cast<std::size_t>(2));
+    CHECK_FALSE(second.handoff_enabled);  // 默认不启用 handoff 时 gauge 明确关闭
+    remove_temp_dir(directory);
+}
+
 void test_unavailable_directory() {
     reset_test_environment();
     const fs::path directory = make_temp_dir("unavailable");
@@ -1676,6 +1728,84 @@ void test_handoff_retention_removes_link_and_segment() {
     }));
     fixture.spool->stop();
     CHECK_EQ(list_ready_top_level(ready_dir).size(), static_cast<std::size_t>(0));
+    // FEAT-06b：淘汰后 handoff gauge 同步归零（linked/pending 只统计当前完整段）。
+    const probe::SpoolGauges gauges = fixture.stats.spool();
+    CHECK_TRUE(gauges.handoff_enabled);
+    CHECK_EQ(gauges.handoff_linked_segments, static_cast<std::uint64_t>(0));
+    CHECK_EQ(gauges.handoff_pending_links, static_cast<std::uint64_t>(0));
+    CHECK_EQ(gauges.handoff_errors, static_cast<std::uint64_t>(0));
+    remove_temp_dir(parent);
+}
+
+// FEAT-06b：handoff gauge 随链接结果更新（linked/pending/errors/last_error），
+// 不改变 FEAT-03 的链接/quarantine/重试语义。
+void test_handoff_gauges_track_links_and_failures() {
+    if (::geteuid() == 0) {
+        return;  // root 不受 0555 限制，无法制造链接失败
+    }
+    reset_test_environment();
+    probe::spool_testing::set_monotonic_clock(&fake_monotonic_clock);
+    probe::spool_testing::set_wall_clock(&fake_wall_clock);
+    const fs::path parent = make_temp_dir("handoff-gauge");
+    const fs::path spool_dir = parent / "spool";
+    const fs::path ready_dir = parent / "ready";
+    probe::SpoolConfig config = handoff_config(spool_dir, ready_dir);
+    config.segment_bytes = kMinSegmentBytes;
+    config.max_bytes = 1024 * 1024;
+
+    Fixture fixture;
+    if (!start_spool(fixture, config)) {
+        remove_temp_dir(parent);
+        return;
+    }
+    // 初始：已启用、目录可见、无段/无错误。
+    probe::SpoolGauges gauges = fixture.stats.spool();
+    CHECK_TRUE(gauges.handoff_enabled);
+    CHECK_EQ(gauges.handoff_dir, ready_dir.string());
+    CHECK_EQ(gauges.handoff_linked_segments, static_cast<std::uint64_t>(0));
+    CHECK_EQ(gauges.handoff_pending_links, static_cast<std::uint64_t>(0));
+    CHECK_EQ(gauges.handoff_errors, static_cast<std::uint64_t>(0));
+    CHECK_TRUE(gauges.handoff_last_error.empty());
+
+    // ready 目录只读：完整段链接失败 → pending=1、errors 增长、last_error 非空。
+    CHECK_EQ(::chmod(ready_dir.c_str(), 0555), 0);
+    std::vector<std::uint8_t> frame = make_frame(40000, 44);
+    fixture.spool->submit(view_of(frame));
+    fixture.spool->submit(view_of(frame));
+    CHECK_TRUE(wait_for([&fixture]() {
+        const probe::SpoolGauges current = fixture.stats.spool();
+        return current.segments_completed == 1 && current.handoff_errors >= 1 &&
+               current.handoff_pending_links == 1;
+    }));
+    gauges = fixture.stats.spool();
+    CHECK_EQ(gauges.handoff_linked_segments, static_cast<std::uint64_t>(0));
+    CHECK_EQ(gauges.handoff_pending_links, static_cast<std::uint64_t>(1));
+    CHECK_TRUE(gauges.handoff_errors >= 1);
+    CHECK_TRUE(gauges.handoff_last_error.find("handoff") != std::string::npos);
+
+    // 恢复权限 + 推进时钟：周期重试补链，pending 归零、linked=1；errors 保留累计值。
+    CHECK_EQ(::chmod(ready_dir.c_str(), 02770), 0);
+    g_mono_ms.fetch_add(1100, std::memory_order_relaxed);
+    CHECK_TRUE(wait_for([&fixture]() {
+        const probe::SpoolGauges current = fixture.stats.spool();
+        return current.handoff_pending_links == 0 && current.handoff_linked_segments == 1;
+    }));
+    const std::uint64_t errors_after_retry = fixture.stats.spool().handoff_errors;
+    CHECK_TRUE(errors_after_retry >= 1);
+
+    // 再完成一段：linked 递增，pending 归零。
+    fixture.spool->submit(view_of(frame));
+    fixture.spool->submit(view_of(frame));
+    CHECK_TRUE(wait_for([&fixture]() {
+        const probe::SpoolGauges current = fixture.stats.spool();
+        return current.segments_completed == 2 && current.handoff_linked_segments == 2;
+    }));
+    gauges = fixture.stats.spool();
+    CHECK_EQ(gauges.handoff_linked_segments, static_cast<std::uint64_t>(2));
+    CHECK_EQ(gauges.handoff_pending_links, static_cast<std::uint64_t>(0));
+    CHECK_EQ(gauges.handoff_errors, errors_after_retry);
+
+    fixture.spool->stop();
     remove_temp_dir(parent);
 }
 
@@ -2000,6 +2130,7 @@ int main() {
     test_partial_removal_failure_keeps_accounting();
     test_startup_partial_removal_failure_is_retried();
     test_startup_recovery();
+    test_restart_recovery_does_not_double_count();
     test_disk_low_pauses_without_backpressure();
     test_short_write_retries();
     test_creates_missing_directory();
@@ -2012,6 +2143,7 @@ int main() {
     test_handoff_retention_removes_link_and_segment();
     test_handoff_startup_reconciliation();
     test_handoff_link_failure_retries();
+    test_handoff_gauges_track_links_and_failures();
     test_handoff_disabled_keeps_ready_dir_absent();
     test_handoff_directory_failures();
     test_invalid_config_rejected();

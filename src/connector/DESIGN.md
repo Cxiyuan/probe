@@ -121,6 +121,21 @@ producer 抽象。v1 只验收 **mock Kafka**（issue #70），真实 Kafka 连�
   `down|unavailable|fail|false|c` 表示不可达；文件缺失视为可用。该文件仅用于
   CI/演练，**不是真实 Kafka 探活**。
 
+### 5.1 probe 侧消费边界（FEAT-06b）
+
+- probe 只读 `/run/probe/egress/connector-state.json`（shared observer，见
+  `src/framework/include/probe/connector_state.hpp`），不订阅控制 UDS、不读
+  connector 内部计数、**不复制**连续失败次数/稳定窗口等阈值。
+- A/C 判定完全归 connector：probe 只在文件 fresh 且 `state_file` 的 `boot_id`
+  与 `updated_monotonic_ms` 可信时行动；`unknown`/`unavailable`/stale 一律
+  不动作（没有 connector 部署时不得误停业务）。
+- `connector_state.control_business=false` 时 probe 只展示状态，不执行动作。
+- fresh C → probe 停 capture/Zeek 送帧/pcap spool/Suricata feed；fresh A →
+  自动恢复。probe **不 kill/重启 connector 或 Suricata 容器**，**不缓存**、
+  **不回放**；connector 的 B 缓存语义不变。
+- v1 的“Kafka 不可达”仍由 mock probe 文件模拟；真实 metadata/admin 探活和真实
+  producer 不在 v1，probe 也不得声称做了真实 broker 探活。
+
 ## 6. 有界输入与投递
 
 - 输入队列为有界 count 队列（默认 8192）。满时：Zeek 回 `BACKPRESSURE`（writer

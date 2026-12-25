@@ -5,8 +5,9 @@
 // P1 加法：GET /api/v1/config/effective（脱敏）、POST /api/v1/engines/zeek/check、
 // 可选 Bearer 鉴权（ApiConfig::token）。
 // v1.5.0 加法：GET /api/v1/health 的 modules 对象（capture/flow/spool/zeek/
-// connector/kafka 控制态）；GET /api/v1/stats 的 connector/kafka 摘要；
-// 顶层配置段 connector_state（connector 状态文件观测）。
+// connector/kafka/suricata 控制态）与顶层 business；GET /api/v1/stats 的
+// business/connector/kafka/spool.handoff 摘要；顶层配置段 connector_state
+// （connector 状态文件观测 + 业务控制）与 suricata（sidecar 启用标记）。
 
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "probe/connector_state.hpp"
 #include "probe/dispatch.hpp"
 #include "probe/rule.hpp"
 #include "probe/stats.hpp"
@@ -21,19 +23,11 @@
 
 namespace probe {
 
-// 健康/统计端点对 connector 控制状态（A/C）的观测配置。对应配置文件的顶层
-// connector_state 段；状态文件由 probe-connector 原子写入（SPK-04 / DESIGN §5）。
-struct ConnectorStateConfig {
-    // false 时不读取状态文件；health/stats 的 connector 报 unknown，kafka 报 unknown。
-    bool enabled = true;
-    // connector 状态文件（单行 JSON）。默认与 connector 的 control.state_file 一致。
-    std::string state_file = "/run/probe/egress/connector-state.json";
-    // 超过该时长未更新即判定 stale；旧 A/C 不得继续当作当前状态。
-    std::uint32_t stale_ms = 5000;
+// 顶层配置段 suricata（FEAT-06b）。只表示 probe 是否按“spool.handoff 是 Suricata
+// 的输入契约”来展示健康；probe 不启动/不监控外部 Suricata 容器与 EVE。
+struct SuricataConfig {
+    bool enabled = false;
 };
-
-inline constexpr std::uint32_t kMinConnectorStateStaleMs = 100;
-inline constexpr std::uint32_t kMaxConnectorStateStaleMs = 3600000;
 
 struct ApiConfig {
     // 仅允许回环地址；首版固定 127.0.0.1（配置加载时校验）。
@@ -47,8 +41,11 @@ struct ApiConfig {
     // 运行期字段：由框架在配置加载与 MTU/netns 解析完成后写入，供
     // GET /api/v1/config/effective 返回脱敏后的有效配置。配置文件不解析该字段。
     std::string effective_config_json;
-    // connector 控制状态观测配置（顶层配置段 connector_state）。
+    // connector 控制状态观测配置（顶层配置段 connector_state），同时驱动
+    // FEAT-06b 业务停/恢复（control_business）。
     ConnectorStateConfig connector_state;
+    // Suricata sidecar 启用标记（顶层配置段 suricata）；只影响健康展示。
+    SuricataConfig suricata;
     // 运行期字段：由框架填入 capture.interface，仅供健康接口展示；配置文件不解析。
     std::string capture_interface;
 };

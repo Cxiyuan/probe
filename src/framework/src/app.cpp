@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <ctime>
@@ -14,6 +15,7 @@
 #include <utility>
 
 #include <signal.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "shutdown_summary.hpp"
@@ -23,6 +25,15 @@ namespace probe {
 namespace {
 
 constexpr long kShutdownPollNs = 200L * 1000L * 1000L;
+
+std::int64_t now_epoch_ms() {
+    struct timespec now {};
+    if (::clock_gettime(CLOCK_REALTIME, &now) != 0) {
+        return 0;
+    }
+    return static_cast<std::int64_t>(now.tv_sec) * 1000 +
+           static_cast<std::int64_t>(now.tv_nsec / 1000000);
+}
 
 std::string trim_whitespace(const std::string& text) {
     const auto first = text.find_first_not_of(" \t\r\n");
@@ -207,6 +218,48 @@ bool App::initialize(std::string& error) {
                 config_.api.token.empty() ? "api: bearer token authentication disabled"
                                           : "api: bearer token authentication enabled");
 
+    // 有界 pcap spool：只保存 flow 筛选后的副本，与 capture 线程解耦。
+    // 目录/权限问题只降级 spool，绝不阻止 capture 启动。spool 的启动动作由
+    // 业务控制器驱动（fresh C 时以 stopped 启动，不产生任何 spool 写入）。
+    spool_ = create_spool(config_.spool, logger_, *stats_, error);
+    if (!spool_) {
+        error = "spool init failed: " + error;
+        return false;
+    }
+
+    // FEAT-06b：启动时先读一次 connector 状态。
+    // fresh C -> 以 stopped 启动（不建 capture、不启 spool；API/health/admin 正常）；
+    // A/unknown/unavailable/stale/未部署/control 关闭 -> 正常启动。
+    // 私有继承的基类转换必须发生在成员函数上下文；显式转换后再交给
+    // make_unique（std::make_unique 内部无法访问 App 的私有基类）。
+    business_controller_ = std::make_unique<BusinessController>(
+        config_.api.connector_state, BusinessControlOptions{}, *stats_, logger_,
+        static_cast<IBusinessActions&>(*this));
+    try {
+        business_controller_->initialize(now_epoch_ms());
+    } catch (const std::exception& ex) {
+        error = std::string("business init failed: ") + ex.what();
+        return false;
+    } catch (...) {
+        error = "business init failed: unknown exception";
+        return false;
+    }
+    const BusinessStatus business = business_controller_->status();
+    if (business.state == BusinessState::kStarting) {
+        // 启动路径上的 open/start 失败仍是致命错误（保持既有行为）；运行期恢复
+        // 失败只进入 starting 并按 retry_interval 重试，不会走到这里。
+        error = "business start failed: " +
+                (business.last_error.empty() ? std::string("unknown error")
+                                             : business.last_error);
+        return false;
+    }
+    if (business.state == BusinessState::kStopped) {
+        logger_.log(LogLevel::kInfo,
+                    "business: started with capture/spool stopped (reason=" +
+                        (business.reason.empty() ? std::string("unknown") : business.reason) +
+                        ")");
+    }
+
     api_ = create_api_server(config_.api, logger_, *rule_service_, *dispatch_, *stats_, error);
     if (!api_) {
         return false;
@@ -216,37 +269,7 @@ bool App::initialize(std::string& error) {
         error = "api start failed: " + result.message;
         return false;
     }
-
-    // 有界 pcap spool：只保存 flow 筛选后的副本，与 capture 线程解耦。
-    // 目录/权限问题只降级 spool，绝不阻止 capture 启动。
-    spool_ = create_spool(config_.spool, logger_, *stats_, error);
-    if (!spool_) {
-        error = "spool init failed: " + error;
-        return false;
-    }
-    result = spool_->start();
-    if (!result.ok()) {
-        logger_.log(LogLevel::kError,
-                    "spool start failed, capture continues: " + result.message);
-    } else if (config_.spool.enabled) {
-        logger_.log(LogLevel::kInfo, "spool: enabled at " + config_.spool.path);
-    } else {
-        logger_.log(LogLevel::kInfo, "spool: disabled by configuration");
-    }
-
-    capture_ = create_capture(config_.capture, *network_, logger_, error);
-    if (!capture_) {
-        return false;
-    }
-    result = capture_->open();
-    if (!result.ok()) {
-        error = "capture open failed: " + result.message;
-        return false;
-    }
-    capture_opened_ = true;
-
-    start_capture_thread();
-    logger_.log(LogLevel::kInfo, "capture started on interface=" + config_.capture.interface_name);
+    start_business_monitor();
     logger_.log(LogLevel::kInfo, "api listening on http://" + config_.api.host + ":" +
                                      std::to_string(config_.api.port));
     return true;
@@ -254,7 +277,6 @@ bool App::initialize(std::string& error) {
 
 void App::start_capture_thread() {
     capture_thread_ = std::thread([this]() { capture_loop(); });
-    capture_running_ = true;
 }
 
 void App::capture_loop() {
@@ -266,7 +288,10 @@ void App::capture_loop() {
         logger_.log(LogLevel::kError, "capture loop threw an unknown exception");
     }
 
-    if (!stopping_.load(std::memory_order_relaxed)) {
+    // 业务停止（connector fresh C）主动停 capture 不算意外；只有真正的收包故障
+    // 才请求整个进程退出。
+    if (!stopping_.load(std::memory_order_relaxed) &&
+        !capture_stop_expected_.load(std::memory_order_relaxed)) {
         logger_.log(LogLevel::kError, "capture loop exited unexpectedly; requesting shutdown");
         kill(getpid(), SIGTERM);
     }
@@ -354,6 +379,148 @@ void App::log_dispatch_error(const char* detail) noexcept {
     }
 }
 
+OpResult App::stop_business(std::string& error) {
+    (void)error;
+    // 与 start_business/shutdown 串行化：控制器保证动作不重入，这里再兜一层，
+    // 避免停机路径与监控线程同时操作 capture/spool。
+    std::lock_guard<std::mutex> guard(business_action_mutex_);
+    stop_capture_locked();
+    if (spool_) {
+        // 停止时 worker 会 finalize 当前段，之后的帧不再写盘；spool 重试/淘汰
+        // 语义不变。
+        spool_->stop();
+    }
+    return OpResult::success();
+}
+
+OpResult App::start_business(std::string& error) {
+    std::lock_guard<std::mutex> guard(business_action_mutex_);
+    if (spool_) {
+        const OpResult spool_result = spool_->start();
+        if (!spool_result.ok()) {
+            // 与启动路径一致：spool 失败只降级 modules.spool/健康，不阻断 capture。
+            logger_.log(LogLevel::kError,
+                        "spool start failed, capture continues: " + spool_result.message);
+        } else if (config_.spool.enabled) {
+            logger_.log(LogLevel::kInfo, "spool: enabled at " + config_.spool.path);
+        } else {
+            logger_.log(LogLevel::kInfo, "spool: disabled by configuration");
+        }
+    }
+
+    if (capture_) {
+        return OpResult::success();  // 防御性幂等：不应发生
+    }
+    // Capture::stop() 会置位内部 stop_requested_，open() 不会清除，因此恢复时
+    // 必须新建实例而不是复用旧对象。
+    capture_ = create_capture(config_.capture, *network_, logger_, error);
+    if (!capture_) {
+        if (error.empty()) {
+            error = "capture init failed";
+        }
+        return OpResult::failure(OpStatus::kInternal, error);
+    }
+    capture_stop_expected_.store(false, std::memory_order_relaxed);
+    const OpResult opened = capture_->open();
+    if (!opened.ok()) {
+        capture_.reset();
+        error = "capture open failed: " + opened.message;
+        return OpResult::failure(opened.status == OpStatus::kOk ? OpStatus::kInternal
+                                                               : opened.status,
+                                 error);
+    }
+    capture_opened_ = true;
+    try {
+        start_capture_thread();
+    } catch (const std::exception& ex) {
+        capture_->close();
+        capture_.reset();
+        capture_opened_ = false;
+        error = std::string("capture thread start failed: ") + ex.what();
+        return OpResult::failure(OpStatus::kInternal, error);
+    } catch (...) {
+        capture_->close();
+        capture_.reset();
+        capture_opened_ = false;
+        error = "capture thread start failed: unknown exception";
+        return OpResult::failure(OpStatus::kInternal, error);
+    }
+    logger_.log(LogLevel::kInfo, "capture started on interface=" + config_.capture.interface_name);
+    return OpResult::success();
+}
+
+void App::stop_capture_locked() {
+    if (capture_) {
+        // 先标记为“预期停止”，避免 capture_loop 把业务停止当成收包故障。
+        capture_stop_expected_.store(true, std::memory_order_relaxed);
+        capture_->stop();
+    }
+    if (capture_thread_.joinable()) {
+        capture_thread_.join();
+    }
+    if (capture_ && capture_opened_) {
+        capture_->close();
+    }
+    if (capture_) {
+        capture_.reset();
+        logger_.log(LogLevel::kInfo, "capture stopped");
+    }
+    capture_opened_ = false;
+}
+
+void App::start_business_monitor() {
+    if (!business_controller_ || !business_controller_->control_enabled()) {
+        return;
+    }
+    business_monitor_stop_.store(false, std::memory_order_relaxed);
+    const auto interval = std::chrono::milliseconds(business_controller_->poll_interval_ms());
+    try {
+        business_monitor_thread_ = std::thread([this, interval]() {
+            std::unique_lock<std::mutex> lock(business_monitor_mutex_);
+            while (!business_monitor_stop_.load(std::memory_order_relaxed)) {
+                business_monitor_cv_.wait_for(lock, interval, [this]() {
+                    return business_monitor_stop_.load(std::memory_order_relaxed);
+                });
+                if (business_monitor_stop_.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                lock.unlock();
+                try {
+                    business_controller_->poll(now_epoch_ms());
+                } catch (const std::exception& ex) {
+                    try {
+                        logger_.log(LogLevel::kError,
+                                    std::string("business poll failed: ") + ex.what());
+                    } catch (...) {
+                        (void)0;
+                    }
+                } catch (...) {
+                    try {
+                        logger_.log(LogLevel::kError,
+                                    "business poll failed: unknown exception");
+                    } catch (...) {
+                        (void)0;
+                    }
+                }
+                lock.lock();
+            }
+        });
+    } catch (const std::exception& ex) {
+        logger_.log(LogLevel::kError,
+                    std::string("business: cannot start monitor thread: ") + ex.what());
+    } catch (...) {
+        logger_.log(LogLevel::kError, "business: cannot start monitor thread: unknown exception");
+    }
+}
+
+void App::stop_business_monitor() {
+    business_monitor_stop_.store(true, std::memory_order_relaxed);
+    business_monitor_cv_.notify_all();
+    if (business_monitor_thread_.joinable()) {
+        business_monitor_thread_.join();
+    }
+}
+
 int App::run() {
     std::string error;
     if (!initialize(error)) {
@@ -395,19 +562,14 @@ void App::shutdown() {
     shutdown_done_ = true;
     stopping_.store(true, std::memory_order_relaxed);
 
-    if (capture_ && capture_running_) {
-        capture_->stop();
-    }
-    if (capture_thread_.joinable()) {
-        capture_thread_.join();
-    }
-    if (capture_ && capture_opened_) {
-        capture_->close();
-    }
-    capture_running_ = false;
-    capture_opened_ = false;
-    if (spool_) {
-        spool_->stop();
+    // 先停监控线程：保证之后不会再有业务动作并发操作 capture/spool。
+    stop_business_monitor();
+    {
+        std::lock_guard<std::mutex> guard(business_action_mutex_);
+        stop_capture_locked();
+        if (spool_) {
+            spool_->stop();
+        }
     }
     if (dispatch_) {
         dispatch_->stop();

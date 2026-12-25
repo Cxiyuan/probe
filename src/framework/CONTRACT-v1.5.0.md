@@ -1,6 +1,8 @@
-# probe 控制面契约 contract-v1.5.0（FEAT-06a）
+# probe 控制面契约 contract-v1.5.0（FEAT-06a / FEAT-06b）
 
-> 范围：FEAT-06a（issue #72 的配置/健康/控制契约基础切片）。
+> 范围：FEAT-06a（issue #72 的配置/健康/控制契约基础切片）与 FEAT-06b（Kafka
+> C 态停/恢复 + `modules.suricata` 健康 + 契约增补）。版本字符串仍为
+> `contract-v1.5.0`（只做加法，不升版本）。
 > 状态：additive（加法）版本；v1.4.0 的端点、字段名与类型全部保留。
 > 决策依据：ADR-0001 D8.1（控制面 contract v1.5.0/BFF 范围）、D12（probe 是传感器）、
 > D13/D8.3（Kafka egress 与故障状态）。本文件不入 `docs/`，只随 `src/` 交付。
@@ -15,38 +17,70 @@
   （`src/manger/tests/test_overview.py`、`ui/src/dev/mock.ts` 等当前写死 v1.4.0），
   需在下一次管理端变更时同步；本 PR 不修改 `src/manger/`、`ui/`。
 
-## 2. 配置：新增顶层 `connector_state` 段
+## 2. 配置：顶层 `connector_state` 与 `suricata` 段
 
 ```json
 {
   "connector_state": {
     "enabled": true,
     "state_file": "/run/probe/egress/connector-state.json",
-    "stale_ms": 5000
-  }
+    "stale_ms": 5000,
+    "control_business": true
+  },
+  "suricata": {"enabled": false}
 }
 ```
 
 | 键 | 类型 | 默认值 | 校验 |
 | --- | --- | --- | --- |
-| `enabled` | bool | `true` | 关闭时不读取状态文件，健康报 `unknown` |
-| `state_file` | string | `/run/probe/egress/connector-state.json` | 绝对路径、无控制字符、不得以 `/` 结尾、最长 4096 B；`enabled=true` 时不得为空 |
-| `stale_ms` | uint | `5000` | `[100, 3600000]` |
+| `connector_state.enabled` | bool | `true` | 关闭时不读取状态文件，健康报 `unknown`，业务控制不动作 |
+| `connector_state.state_file` | string | `/run/probe/egress/connector-state.json` | 绝对路径、无控制字符、不得以 `/` 结尾、最长 4096 B；`enabled=true` 时不得为空 |
+| `connector_state.stale_ms` | uint | `5000` | `[100, 3600000]` |
+| `connector_state.control_business` | bool | `true` | `false` 时只观测/展示 connector 状态，不执行停/恢复动作 |
+| `suricata.enabled` | bool | `false` | 表示部署中存在 Suricata sidecar、以 `spool.handoff` 为输入；probe 不启动/不监控容器 |
 
 约束：
 
-- 未知键拒绝（`connector_state` 内与根对象均沿用现有 `only_keys` 校验）。
+- 未知键拒绝（两个新段内与根对象均沿用现有 `only_keys` 校验）。
 - `--check-config` 只解析/校验，不创建目录、不读取状态文件、不建库、不要求 root。
-- `config_to_json`（`--print-config`、`GET /api/v1/config/effective`）包含该段；
+- `config_to_json`（`--print-config`、`GET /api/v1/config/effective`）包含两个新段；
   默认配置生成结果与内置默认值完全一致（CI `runtime-verification` 全量断言）。
 - **不复制** connector 的 Kafka 阈值/凭据配置（仍归 connector 的
   `probe.*`/`kafka.*`/SASL 环境变量）；probe 只观测其状态文件。
-- **不新增** Suricata 专属配置（FEAT-03/06b 负责）。
+- `suricata` 段**只允许** `enabled`；容器镜像、EVE 输出、资源限制等仍归部署
+  （FEAT-03 sidecar compose/Helm），不进入 probe 配置。
+- `suricata.enabled=true` 且 `spool.handoff_enabled=false` 是**允许**的配置组合：
+  `--check-config` 通过、进程正常启动，健康报 `modules.suricata.state=misconfigured`。
 
 ## 3. `GET /api/v1/health`（保留 + 加法）
 
 保留的顶层字段（名字/类型/语义不变）：`status`、`version`、`contract`、
 `uptime_ms`、`spool.{state,degraded}`。
+
+新增顶层 `business` 对象（与 `/api/v1/stats.business` **同形状**）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | string | probe 业务状态机：`running` / `stopping` / `stopped` / `starting` |
+| `reason` | string \| null | 停业务原因；当前只可能是 `kafka_unavailable`（fresh C 触发），否则为 null |
+| `since_ms` | number | 进入当前状态的 Unix epoch ms（同状态内的重试失败不刷新） |
+| `control_enabled` | bool | `connector_state.enabled && connector_state.control_business`；false 表示只观测、不动业务 |
+| `last_error` | string \| null | 最近一次停/恢复失败原因（脱敏，≤512 B）；恢复成功后清空 |
+
+状态机与动作边界（FEAT-06b，D8.3）：
+
+| 观测（共享状态文件判定） | 当前状态 | 动作 |
+| --- | --- | --- |
+| fresh `C` + 控制启用 | `running` / `starting` | `running→stopping→stopped`：停 capture 线程并 join/close、`spool.stop()` finalize 当前段（不 kill 外部容器、不缓存、不回放） |
+| fresh `A` + 控制启用 | `stopped` | `stopped→starting→running`：`spool.start()`（失败只降级 spool，不阻断 capture）、重建 capture 并 `open()`/启动线程 |
+| fresh `A` + 控制启用 | `starting` | 按 `retry_interval_ms`（固定 5 s，无新增配置键）重试 capture open，不忙循环 |
+| `unknown` / `unavailable` / stale | 任意 | **不动作**；stopped 保持 stopped，只有 fresh A 才恢复（无 connector 部署不得误停业务） |
+| 任意 | 控制关闭 | 只观测/展示，不动作 |
+
+启动时只读一次状态：fresh C + 控制启用 → 以 `stopped` 启动（不创建 capture、不启动
+spool、API/health/admin 正常）；其余情况正常启动。每次状态变化/失败都会更新
+`/api/v1/stats.business`，API 在 Kafka C 期间仍保持 HTTP 200。停止/恢复的审计日志
+包含原因、前后状态与恢复耗时；`spool` 恢复后重新扫描目录对账，不重复登记段。
 
 新增顶层 `modules` 对象：
 
@@ -54,7 +88,7 @@
 
 | 字段 | 说明 |
 | --- | --- |
-| `state` | 固定 `running`（端点只在 probe 进程存活时提供；06a 不含独立 capture watchdog） |
+| `state` | capture 线程真实状态：`starting` / `running` / `stopping` / `stopped`（由业务状态机在动作前后发布，不伪造） |
 | `interface` | 运行期抓包接口名（来自 `capture.interface`） |
 | `captured` / `matched` / `filtered_out` / `accepted` / `queue_drops` / `all_down_drops` | 与 `/api/v1/stats` 同名的 `{packets,bytes}` 计数 |
 
@@ -62,7 +96,7 @@
 
 | 字段 | 说明 |
 | --- | --- |
-| `state` | 固定 `running`（流分类器随进程启动） |
+| `state` | 跟随业务状态机（`running|stopping|stopped|starting`）：flow 只在 capture 交付帧时工作，业务停止后没有输入 |
 | `active_flows` / `deny_cache_entries` | 流表 / deny cache gauge |
 | `buffered_fragments` / `buffered_fragment_bytes` | 分片缓存 gauge |
 | `new_flows` / `hits` / `denied` / `deny_cache_hits` / `deny_cache_evictions` / `timeouts` / `evictions` / `capacity_drops` / `internal_errors` / `no_snapshot` / `dispatch_errors` / `malformed_frames` | 与 stats 同名计数 |
@@ -76,11 +110,25 @@
 `degraded_drops`、`write_errors`、`fsync_errors`、`evicted.*`、`startup.*` 等。
 降级/丢弃按原因分开，不与 egress cache 审计混用。
 
+新增 `handoff` 子对象（FEAT-03 侧车交接，FEAT-06b 暴露；health 与 stats 同形状）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `enabled` | bool | `spool.handoff_enabled` |
+| `dir` | string | handoff ready 目录（脱敏、≤4096 B） |
+| `linked_segments` | number | 当前完整段中已成功建立 ready 硬链接（或确认已被容器移入 quarantine）的段数 |
+| `pending_links` | number | 当前完整段中尚未链接、等待周期重试的段数 |
+| `errors` | number | 进程启动以来链接/删除/扫描失败累计次数（只增不减） |
+| `last_error` | string \| null | 最近一次 handoff 错误（脱敏，≤512 B） |
+
+`linked_segments`/`pending_links` 只统计当前完整段，淘汰后同步下降；不改变
+FEAT-02/03 的保留/预算/审计语义。
+
 ### 3.4 `modules.zeek`
 
 | 字段 | 说明 |
 | --- | --- |
-| `state` | `EngineState`（`available` / `peer_down` / `local_missing` / …） |
+| `state` | `EngineState`（`available` / `peer_down` / `local_missing` / …），语义仍是 **dispatch veth/peer 链路状态**，不代表 Zeek 进程存活；业务 stopped 期间链路探测继续，但不再有新帧送入 |
 | `local_veth` / `peer_veth` | 配置的 veth 名 |
 | `available` | `state == available` 的布尔快捷方式 |
 | `detail` / `checked_at_ms` | 最近一次 health check 的人读说明与时间（仅诊断） |
@@ -144,12 +192,46 @@
 | `source` | 固定 `connector_control_state` |
 | `detail` | 固定说明“非真实 Kafka broker 探活” |
 
-**不得**把该字段当作真实 Kafka 探活结果；真实 metadata/admin 探活、C 状态停
-capture/Zeek/Suricata/spool 的动作属于 FEAT-06b，未在本版本实现。
+**不得**把该字段当作真实 Kafka 探活结果。v1 的 Kafka 可用性判定只有一条来源：
+connector 控制状态文件（由 connector 自己的阈值/去抖决定 A/C）。真实 metadata/admin
+探活、真实 producer 与 SASL/TLS 仍**不在 v1**；本版本也**不**新增 probe 侧阈值。
 
-### 3.7 `modules.suricata`
+FEAT-06b 已交付 D8.3 的 C 态动作（动作由 probe 业务控制器执行，见第 3 节顶层
+`business`）：
 
-**06a 不返回该键**（不伪造状态）。FEAT-03/06b 接入 Suricata 状态机后再以加法加入。
+- fresh C + 控制启用 → 停 capture/Zeek 送帧/Suricata feed（`spool.stop()`）/pcap spool；
+  **不 kill 外部 Suricata 容器**、**不缓存**、**不回放**；connector/BFF/UI/health/admin
+  继续可用。
+- fresh A → 自动恢复（spool 重启、capture 重建）；恢复失败可在 health 观察到并按
+  5 s 间隔重试。
+- unknown/unavailable/stale 不动作；没有 connector 部署时不得误停业务。
+
+### 3.7 `modules.suricata`（只报告 probe 可观测事实）
+
+`suricata.enabled` 只表示“部署中存在以 `spool.handoff` 为输入的 sidecar”。probe
+**不启动/不重启/不监控容器，也不读取 EVE**：`container` 固定 `not_observed`，
+`state` 是“喂给侧车的数据通路”状态，不是 Suricata 进程存活探针。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `enabled` | bool | `suricata.enabled` |
+| `state` | string | `disabled` / `misconfigured` / `stopped` / `starting` / `degraded` / `active` |
+| `handoff` | object | 与 `modules.spool.handoff` 同形状（含 `enabled`/`dir`/`linked_segments`/`pending_links`/`errors`/`last_error`） |
+| `container` | string | 固定 `not_observed` |
+| `detail` | string | 人读说明（为什么处于该状态；不含容器推断） |
+
+状态判定（自上而下，先匹配者生效）：
+
+| 条件 | `state` |
+| --- | --- |
+| `suricata.enabled=false` | `disabled` |
+| enabled 且 `spool.handoff_enabled=false` | `misconfigured`（可见、不崩、`--check-config` 通过） |
+| 业务 `stopped`/`stopping`（Kafka C） | `stopped`（feed 暂停，容器不受 probe 管理） |
+| 业务 `starting` 或 spool `starting` | `starting` |
+| spool 未运行/`unavailable` | `degraded` |
+| spool `disk_low`/`write_error` 等降级态 | `degraded` |
+| `handoff.errors > 0` | `degraded`（附 `handoff.last_error`） |
+| 其余（业务 running + spool normal + handoff 正常） | `active` |
 
 ## 4. `GET /api/v1/stats`（保留 + 加法）
 
@@ -158,9 +240,12 @@ capture/Zeek/Suricata/spool 的动作属于 FEAT-06b，未在本版本实现。
 
 新增：
 
+- `business`：与 `health.business` **同形状**（`state`/`reason`/`since_ms`/
+  `control_enabled`/`last_error`）。
 - `connector`：与 `health.modules.connector` **同形状**的控制态摘要
   （`state`/`stale`/`epoch`/`updated_at_ms`/`age_ms`/`reason`/`detail`/`last_state`）。
 - `kafka`：与 `health.modules.kafka` 同形状的派生摘要。
+- `spool.handoff`：与 `health.modules.spool.handoff` 同形状（见 §3.3）。
 
 不把 connector 内部计数器伪造成 probe 计数；stats 只展示控制态与新鲜度。
 
@@ -175,24 +260,34 @@ capture/Zeek/Suricata/spool 的动作属于 FEAT-06b，未在本版本实现。
 - BFF/UI 需要接受 `contract-v1.5.0`（当前管理端测试/前端 mock 仍写死 v1.4.0，
   见第 1 节；本 PR 按要求不修改管理端）。
 
-## 6. 明确不在本版本（06b / 后续）
+## 6. 明确不在本版本（后续）
 
-- Suricata 容器、EVE 摄取、`modules.suricata` 状态与字段。
-- Kafka 故障 C 状态下的动作：停 capture/Zeek/Suricata/pcap spool、自动拉起、
-  真实 metadata/admin 探活、阈值配置。
-- connector 进程崩溃缓存、combined watermark、恢复去重等（SPK-04/WP5 后续）。
+- 真实 Kafka metadata/admin 探活、真实 producer、SASL/TLS：v1 只接受 connector
+  写的 mock 状态文件，**不得**声称 probe 做了真实 broker 探活。
+- Suricata 容器管理/重启、EVE 摄取计数进入 probe API、E5–E8 检测项。
+- connector 进程崩溃缓存、combined watermark、恢复去重/水位（SPK-04/WP5 后续）。
 - 平台联调、告警展示、真实 Kafka 消费验证。
 
 ## 7. 验收与证据（本 PR）
 
-- 配置：默认值、范围、未知键、旧配置启动、`--check-config` 无副作用、
+- 配置：默认值、范围、未知键、旧配置启动、`control_business`、`suricata.enabled`
+  （含 enabled+handoff 关闭的 misconfigured 组合）、`--check-config` 无副作用、
   `config_to_json` 包含新段（`src/framework/tests/test_framework.cpp`）。
 - 健康：无状态文件、合法 A/C、非法 JSON、NUL 后缀、截断多字节、raw 非法 UTF-8
   （ill-formed/overlong/surrogate/>U+10FFFF → 整份 `unknown`、`reason=null`）、
   8192/8193 边界、深嵌套、目录/FIFO、probe 生成 `detail` 含非法 UTF-8 仍 200
   且脱敏、过期 stale、超大文件、读取失败、boot_id 不匹配、reason 脱敏；端点始终
   200 且字段可解析（`tests/unit/api/api_test.cpp`）。
-- 统计：新增 `connector`/`kafka` 且旧字段不回归。
-- CI：`build-test`（单元/集成）、`runtime-verification`（真实 root 启动 +
-  状态文件 A/C/过期/非法/缺失场景断言）、`contract-tests`、`connector-e2e`、
-  `connector-image`、clang-tidy、sanitizer 等既有 job 不回归。
+- 业务状态机：启动即 fresh C、fresh A、unknown/stale 不动作、stopped 仅 fresh A
+  恢复、control 关闭不动作、capture open 失败重试与失败清理、stop 失败仍 stopped、
+  每次状态发布到 stats（`tests/unit/business/business_test.cpp`）。
+- 健康加法：`business`、`modules.capture.state`、`modules.suricata` 全状态矩阵、
+  `spool.handoff`/`modules.spool.handoff` 同形状（`tests/unit/api/api_test.cpp`）。
+- spool：handoff 链接/失败重试/淘汰后的 gauge 与重启对账不重复计数
+  （`tests/unit/spool/spool_test.cpp`）。
+- CI：`build-test`（单元/集成）、`runtime-verification`（真实 root 启动；默认配置
+  A/C 停止/恢复、停止后计数冻结、stale/非法/缺失不误恢复、fresh A 恢复收包；
+  短段配置下 fresh-C 启动停业务、fresh A 后 spool 出段且 handoff 链接、Suricata
+  health=active、再次 fresh C 停止、stopped 状态 SIGTERM 正常退出）、
+  `contract-tests`、`connector-e2e`、`connector-image`、suricata-*、clang-tidy、
+  sanitizer 等既有 job 不回归。

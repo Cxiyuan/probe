@@ -1054,7 +1054,7 @@ jobs:
           sudo rm -f /run/probe/egress/connector-state.json 2>/dev/null || true
           # 日志重定向由 runner 创建，root 进程写入；无需让 sudo 影响重定向。
           # shellcheck disable=SC2024
-          sudo timeout --signal=TERM 40s ./build/probe --api 127.0.0.1:18787 \
+          sudo timeout --signal=TERM 90s ./build/probe --api 127.0.0.1:18787 \
             >"${RUNNER_TEMP}/probe-root.log" 2>&1 &
           app_pid=$!
           health_ok=false
@@ -1080,22 +1080,35 @@ jobs:
           jq -e '.engines | length == 1 and .[0].engine == "zeek"' <<<"${engines}" >/dev/null
           jq -e '.engines | length == 1 and .[0].engine == "zeek"' <<<"${stats}" >/dev/null
           # contract-v1.5.0 加法：health.modules 覆盖各模块；此时没有 connector
-          # 状态文件，connector 必须降级为 unavailable 而不是让健康端点失败。
+          # 状态文件，connector 必须降级为 unavailable 而不是让健康端点失败；
+          # FEAT-06b：missing/unavailable 不得误停业务。
           jq -e '
             .contract == "contract-v1.5.0" and
+            .business.state == "running" and
+            .business.control_enabled == true and
+            .business.reason == null and
+            .business.last_error == null and
+            (.business.since_ms | type) == "number" and
             .modules.capture.state == "running" and
             (.modules.capture.captured.packets | type) == "number" and
             .modules.flow.state == "running" and
             (.modules.flow.active_flows | type) == "number" and
             (.modules.spool.state | type) == "string" and
+            .modules.spool.handoff.enabled == false and
             (.modules.zeek.state | type) == "string" and
             .modules.connector.state == "unavailable" and
             .modules.connector.stale == true and
             .modules.kafka.state == "unknown" and
-            (.modules | has("suricata") | not)
+            .modules.suricata.enabled == false and
+            .modules.suricata.state == "disabled" and
+            .modules.suricata.container == "not_observed"
           ' <<<"${health}" >/dev/null
-          jq -e '.connector.state == "unavailable" and .kafka.state == "unknown"' \
-            <<<"${stats}" >/dev/null
+          jq -e '
+            .connector.state == "unavailable" and .kafka.state == "unknown" and
+            .business.state == "running" and
+            .business.control_enabled == true and
+            .spool.handoff.enabled == false
+          ' <<<"${stats}" >/dev/null
           test "$(stat -c '%a' /xbits/etc)" = "755"
           test "$(stat -c '%a' /xbits/data)" = "755"
           test -f /xbits/etc/probe.json
@@ -1140,8 +1153,10 @@ jobs:
             "connector_state": {
               "enabled": true,
               "state_file": "/run/probe/egress/connector-state.json",
-              "stale_ms": 5000
+              "stale_ms": 5000,
+              "control_business": true
             },
+            "suricata": {"enabled": false},
             "spool": {
               "enabled": true,
               "path": "/xbits/data/spool",
@@ -1183,8 +1198,31 @@ jobs:
             (.modules.connector.updated_at_ms | type) == "number" and
             .modules.connector.reason == "ci_a" and
             .modules.kafka.state == "available" and
-            .modules.kafka.business == "running"
+            .modules.kafka.business == "running" and
+            .business.state == "running" and
+            .modules.capture.state == "running"
           ' <<<"${health}" >/dev/null
+
+          # stale C / 缺失状态文件不得误停业务（no false stop）。
+          stale_c_ms="$(mono_ms)"
+          stale_c_ms=$(( stale_c_ms > 60000 ? stale_c_ms - 60000 : 1 ))
+          write_connector_state C "${stale_c_ms}" "ci_stale_c"
+          sleep 0.7
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "unknown" and
+            .business.state == "running" and
+            .modules.capture.state == "running"
+          ' <<<"${health}" >/dev/null
+          sudo rm -f /run/probe/egress/connector-state.json
+          sleep 0.7
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.connector.state == "unavailable" and
+            .business.state == "running" and
+            .modules.capture.state == "running"
+          ' <<<"${health}" >/dev/null
+
           write_connector_state C "$(mono_ms)" "ci_c"
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
           jq -e '
@@ -1192,15 +1230,54 @@ jobs:
             .modules.kafka.state == "unavailable" and
             .modules.kafka.business == "stopped"
           ' <<<"${health}" >/dev/null
+
+          # FEAT-06b：fresh C 必须停业务（capture/spool 停、API 仍 200），且停止后
+          # 不再产生新帧。监控线程 500 ms 轮询一次，这里等待状态收敛。
+          stopped_health=""
+          for _ in $(seq 1 40); do
+            stopped_health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+            if jq -e '
+              .business.state == "stopped" and
+              .business.reason == "kafka_unavailable" and
+              .modules.capture.state == "stopped"
+            ' <<<"${stopped_health}" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          jq -e '
+            .business.state == "stopped" and
+            .business.reason == "kafka_unavailable" and
+            .business.control_enabled == true and
+            .business.last_error == null and
+            .modules.capture.state == "stopped" and
+            .modules.flow.state == "stopped" and
+            .modules.spool.state == "stopped"
+          ' <<<"${stopped_health}" >/dev/null
+          stopped_packets="$(jq -r '.modules.capture.captured.packets' <<<"${stopped_health}")"
+          sleep 1.2
+          for _ in $(seq 1 8); do
+            curl -fsS -o /dev/null http://127.0.0.1:18787/api/v1/health || true
+          done
+          stopped_stats="$(curl -fsS http://127.0.0.1:18787/api/v1/stats)"
+          jq -e '.business.state == "stopped" and .spool.state == "stopped"' \
+            <<<"${stopped_stats}" >/dev/null
+          test "$(jq -r '.captured.packets' <<<"${stopped_stats}")" = "${stopped_packets}"
+          grep -q 'business: running -> stopping (reason=kafka_unavailable)' \
+            "${RUNNER_TEMP}/probe-root.log"
+
           stale_updated_ms="$(mono_ms)"
           stale_updated_ms=$(( stale_updated_ms > 60000 ? stale_updated_ms - 60000 : 1 ))
           write_connector_state A "${stale_updated_ms}" "ci_stale"
+          sleep 0.7  # 留出至少一个监控轮询周期：stale A 不得恢复业务
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
           jq -e '
             .modules.connector.state == "unknown" and
             .modules.connector.stale == true and
             .modules.connector.last_state == "A" and
-            .modules.kafka.state == "unknown"
+            .modules.kafka.state == "unknown" and
+            .business.state == "stopped" and
+            .modules.capture.state == "stopped"
           ' <<<"${health}" >/dev/null
           printf 'not-json\n' | sudo tee /run/probe/egress/connector-state.json >/dev/null
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
@@ -1257,17 +1334,194 @@ jobs:
           jq -e '
             .modules.connector.state == "unavailable" and
             .modules.connector.stale == true and
-            .modules.kafka.state == "unknown"
+            .modules.kafka.state == "unknown" and
+            .business.state == "stopped" and
+            .modules.capture.state == "stopped"
           ' <<<"${health}" >/dev/null
           stats="$(curl -fsS http://127.0.0.1:18787/api/v1/stats)"
-          jq -e '.connector.state == "unavailable" and .kafka.state == "unknown"' \
-            <<<"${stats}" >/dev/null
+          jq -e '
+            .connector.state == "unavailable" and .kafka.state == "unknown" and
+            .business.state == "stopped" and .spool.state == "stopped"
+          ' <<<"${stats}" >/dev/null
           curl -fsS -o /dev/null http://127.0.0.1:18787/api/v1/health
+
+          echo "== FEAT-06b: fresh A resumes capture/spool, signal exit still works =="
+          write_connector_state A "$(mono_ms)" "ci_resume"
+          resumed_health=""
+          for _ in $(seq 1 60); do
+            resumed_health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+            if jq -e '
+              .business.state == "running" and
+              .modules.capture.state == "running"
+            ' <<<"${resumed_health}" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          jq -e '
+            .business.state == "running" and
+            .business.reason == null and
+            .business.last_error == null and
+            .modules.capture.state == "running" and
+            .modules.flow.state == "running" and
+            .modules.spool.state == "normal"
+          ' <<<"${resumed_health}" >/dev/null
+          # 恢复后必须真实收包：loopback 上的 API 请求会产生可捕获帧。
+          resumed=false
+          now_packets="${stopped_packets}"
+          for _ in $(seq 1 40); do
+            for _ in $(seq 1 4); do
+              curl -fsS -o /dev/null http://127.0.0.1:18787/api/v1/health || true
+            done
+            now_packets="$(curl -fsS http://127.0.0.1:18787/api/v1/stats |
+              jq -r '.captured.packets')"
+            if [ "${now_packets}" -gt "${stopped_packets}" ]; then
+              resumed=true
+              break
+            fi
+            sleep 0.25
+          done
+          if [ "${resumed}" != "true" ]; then
+            echo "capture did not resume after fresh A (packets=${now_packets}, baseline=${stopped_packets})" >&2
+            exit 1
+          fi
+          grep -q 'business: stopped -> starting' "${RUNNER_TEMP}/probe-root.log"
+          grep -q 'business: recovered after' "${RUNNER_TEMP}/probe-root.log"
 
           sudo kill -TERM "${app_pid}" 2>/dev/null || true
           wait "${app_pid}" 2>/dev/null || true
           sudo pkill -TERM -x probe 2>/dev/null || true
           sleep 0.5
+          sudo rm -rf /xbits
+
+          echo "== FEAT-06b: fresh-C startup + handoff/suricata feed after resume =="
+          sudo rm -rf /xbits
+          sudo mkdir -p /xbits/etc /xbits/data
+          printf '%s\n' '{
+            "api": {"port": 18793},
+            "spool": {"segment_interval_ms": 200, "handoff_enabled": true},
+            "suricata": {"enabled": true}
+          }' | sudo tee /xbits/etc/probe.json >/dev/null
+          write_connector_state C "$(mono_ms)" "startup_c"
+
+          # shellcheck disable=SC2024
+          sudo timeout --signal=TERM 90s ./build/probe \
+            >"${RUNNER_TEMP}/probe-business-c.log" 2>&1 &
+          business_pid=$!
+          startup_health=""
+          for _ in $(seq 1 60); do
+            startup_health="$(curl -fsS http://127.0.0.1:18793/api/v1/health 2>/dev/null || true)"
+            if [ -n "${startup_health}" ] && jq -e '
+              .business.state == "stopped" and
+              .modules.capture.state == "stopped"
+            ' <<<"${startup_health}" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          jq -e '
+            .business.state == "stopped" and
+            .business.reason == "kafka_unavailable" and
+            .business.last_error == null and
+            .modules.capture.state == "stopped" and
+            .modules.spool.state == "stopped" and
+            .modules.spool.handoff.enabled == true and
+            .modules.spool.handoff.linked_segments == 0 and
+            .modules.suricata.enabled == true and
+            .modules.suricata.state == "stopped" and
+            .modules.suricata.container == "not_observed"
+          ' <<<"${startup_health}" >/dev/null
+          grep -q 'business: startup observes fresh connector C' \
+            "${RUNNER_TEMP}/probe-business-c.log"
+          # 以 stopped 启动时不得创建 capture、不得写 spool/suricata feed。
+          startup_packets="$(jq -r '.modules.capture.captured.packets' <<<"${startup_health}")"
+          sleep 1.2
+          test "$(curl -fsS http://127.0.0.1:18793/api/v1/stats |
+            jq -r '.captured.packets')" = "${startup_packets}"
+          if sudo find /xbits/data/spool-ready -maxdepth 1 -name '*.pcap' \
+            -print -quit 2>/dev/null | grep -q .; then
+            echo "unexpected handoff segment while business stopped" >&2
+            exit 1
+          fi
+
+          echo "== FEAT-06b: fresh A resumes spool segments + suricata handoff =="
+          write_connector_state A "$(mono_ms)" "resume"
+          resumed_health=""
+          for _ in $(seq 1 80); do
+            resumed_health="$(curl -fsS http://127.0.0.1:18793/api/v1/health 2>/dev/null || true)"
+            if [ -n "${resumed_health}" ] && jq -e '
+              .business.state == "running" and
+              .modules.capture.state == "running" and
+              .modules.spool.state == "normal" and
+              .modules.suricata.state == "active"
+            ' <<<"${resumed_health}" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          segments_completed=0
+          handoff_linked=0
+          stats=""
+          for _ in $(seq 1 60); do
+            for _ in $(seq 1 6); do
+              curl -fsS -o /dev/null http://127.0.0.1:18793/api/v1/health || true
+            done
+            stats="$(curl -fsS http://127.0.0.1:18793/api/v1/stats)"
+            segments_completed="$(jq -r '.spool.segments_completed // 0' <<<"${stats}")"
+            handoff_linked="$(jq -r '.spool.handoff.linked_segments // 0' <<<"${stats}")"
+            if [ "${segments_completed}" -ge 1 ] && [ "${handoff_linked}" -ge 1 ]; then
+              break
+            fi
+            sleep 0.25
+          done
+          jq -e '
+            .business.state == "running" and
+            .spool.state == "normal" and
+            .spool.handoff.enabled == true and
+            (.spool.segments_completed >= 1) and
+            (.spool.handoff.linked_segments >= 1) and
+            .spool.handoff.errors == 0
+          ' <<<"${stats}" >/dev/null
+          health="$(curl -fsS http://127.0.0.1:18793/api/v1/health)"
+          jq -e '
+            .modules.capture.state == "running" and
+            .modules.suricata.state == "active" and
+            .modules.suricata.handoff.enabled == true and
+            (.modules.suricata.handoff.linked_segments >= 1) and
+            .modules.suricata.handoff.linked_segments ==
+              .modules.spool.handoff.linked_segments
+          ' <<<"${health}" >/dev/null
+          test -n "$(sudo find /xbits/data/spool-ready -maxdepth 1 -name '*.pcap' \
+            -print -quit)"
+
+          echo "== FEAT-06b: fresh C stops again; SIGTERM works while stopped =="
+          write_connector_state C "$(mono_ms)" "stop_again"
+          stopped_health=""
+          for _ in $(seq 1 40); do
+            stopped_health="$(curl -fsS http://127.0.0.1:18793/api/v1/health)"
+            if jq -e '
+              .business.state == "stopped" and
+              .modules.capture.state == "stopped" and
+              .modules.suricata.state == "stopped"
+            ' <<<"${stopped_health}" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          jq -e '
+            .business.state == "stopped" and
+            .business.reason == "kafka_unavailable" and
+            .modules.capture.state == "stopped" and
+            .modules.spool.state == "stopped" and
+            .modules.suricata.state == "stopped"
+          ' <<<"${stopped_health}" >/dev/null
+          sudo kill -TERM "${business_pid}" 2>/dev/null || true
+          wait "${business_pid}" 2>/dev/null || true
+          sudo pkill -TERM -x probe 2>/dev/null || true
+          sleep 0.5
+          grep -q 'received SIGTERM, shutting down' \
+            "${RUNNER_TEMP}/probe-business-c.log"
+          grep -q 'probe stopped' "${RUNNER_TEMP}/probe-business-c.log"
           sudo rm -rf /xbits
 
           echo "== existing default config is not overwritten =="

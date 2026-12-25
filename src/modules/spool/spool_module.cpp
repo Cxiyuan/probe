@@ -52,6 +52,7 @@
 #include <unistd.h>
 
 #include "probe/stats.hpp"
+#include "probe/text.hpp"
 #include "probe/types.hpp"
 #include "spool_testing.hpp"
 
@@ -65,6 +66,8 @@ constexpr std::size_t kPcapRecordHeaderBytes = 16;
 constexpr std::uint32_t kPcapSnaplen = 262144;  // capture.snaplen 的最大允许值
 constexpr std::uint32_t kPcapLinkTypeEthernet = 1;
 constexpr std::size_t kBatchMaxFrames = 256;
+constexpr std::size_t kMaxHandoffErrorBytes = 512;
+constexpr std::size_t kMaxHandoffPathBytes = 4096;
 constexpr std::chrono::milliseconds kWorkerWaitInterval{250};
 constexpr std::int64_t kSweepIntervalMs = 1000;
 constexpr std::int64_t kAuditLogIntervalMs = 30000;
@@ -482,6 +485,16 @@ private:
         }
 
         stop_requested_.store(false, std::memory_order_relaxed);
+        // FEAT-06b：业务从 stopped 恢复到 running 会再次调用 start()。必须清空
+        // 上一次运行的段索引/占用，再重新扫描目录对账；否则 recover_existing
+        // 会把同一批段重复登记、used_bytes 重复累计。
+        segments_.clear();
+        orphan_partials_.clear();
+        used_bytes_ = 0;
+        effective_max_bytes_ = config_.max_bytes;
+        watermark_bytes_ = 0;
+        next_sweep_ms_ = 0;
+        next_recovery_ms_ = 0;
         state_.store(SpoolState::kStarting, std::memory_order_relaxed);
         publish();
 
@@ -999,6 +1012,14 @@ private:
 
     void handoff_error(const std::string& message) noexcept {
         handoff_errors_++;
+        try {
+            // 保留最近一条错误供 /api/v1/stats 的 spool.handoff.last_error 展示
+            // （API 侧按 512 B 脱敏限长；这里只保存原文，避免在 noexcept 路径
+            // 做多余分配之外的复杂处理）。
+            last_handoff_error_ = message;
+        } catch (...) {
+            (void)0;
+        }
         if (handoff_limiter_.allow(monotonic_millis())) {
             safe_log(LogLevel::kWarn, "spool: " + message);
         }
@@ -1756,6 +1777,31 @@ private:
         gauges.oldest_segment_started_ms = segments_.empty() ? 0 : segments_.front().start_ms;
         gauges.free_bytes = last_free_bytes_;
         gauges.min_free_bytes = config_.min_free_bytes;
+        // FEAT-03 handoff gauge（FEAT-06b 暴露）。linked/pending 只统计完整段；
+        // 淘汰后段从 segments_ 移除，计数同步下降。errors 是进程启动以来的累计值。
+        gauges.handoff_enabled = config_.handoff_enabled;
+        try {
+            gauges.handoff_dir = sanitize_utf8(config_.handoff_dir, kMaxHandoffPathBytes);
+            if (config_.handoff_enabled) {
+                std::uint64_t linked = 0;
+                std::uint64_t pending = 0;
+                for (const SegmentInfo& info : segments_) {
+                    if (info.linked) {
+                        ++linked;
+                    } else {
+                        ++pending;
+                    }
+                }
+                gauges.handoff_linked_segments = linked;
+                gauges.handoff_pending_links = pending;
+                gauges.handoff_errors = handoff_errors_;
+                gauges.handoff_last_error =
+                    sanitize_utf8(last_handoff_error_, kMaxHandoffErrorBytes);
+            }
+        } catch (...) {
+            // 脱敏/拷贝失败只丢失 handoff gauge，不影响 spool 状态与计数。
+            (void)0;
+        }
         try {
             std::lock_guard<std::mutex> guard(queue_mutex_);
             gauges.queue_depth = static_cast<std::uint64_t>(queue_.size());
@@ -1834,6 +1880,7 @@ private:
     fs::path handoff_dir_;
     std::int64_t last_handoff_mtime_ns_ = 0;
     std::uint64_t handoff_errors_ = 0;
+    std::string last_handoff_error_;
     LogLimiter handoff_limiter_;
 
     std::deque<SegmentInfo> segments_;

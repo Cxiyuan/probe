@@ -239,6 +239,80 @@ void test_flow_counters() {
 
 }  // namespace
 
+// FEAT-06b：业务状态机快照由 IStats::on_business_status 发布，health/stats 共读。
+void test_business_status() {
+    NullLogger logger;
+    std::unique_ptr<probe::IStats> stats = make_stats(logger);
+    if (!stats) {
+        return;
+    }
+
+    // 未发布时的默认值：stopped（启动路径会在 API 起来前发布真实状态）。
+    probe::StatsSnapshot snapshot = stats->snapshot();
+    CHECK_TRUE(snapshot.business.state == probe::BusinessState::kStopped);
+    CHECK_TRUE(snapshot.business.capture_state == probe::CaptureRuntimeState::kStopped);
+    CHECK_FALSE(snapshot.business.control_enabled);
+    CHECK_EQ(snapshot.business.since_ms, static_cast<std::int64_t>(0));
+
+    probe::BusinessStatus status;
+    status.state = probe::BusinessState::kStopped;
+    status.capture_state = probe::CaptureRuntimeState::kStopped;
+    status.reason = "kafka_unavailable";
+    status.since_ms = 1700000000123;
+    status.control_enabled = true;
+    status.last_error = "capture open failed: boom";
+    stats->on_business_status(status);
+    snapshot = stats->snapshot();
+    CHECK_TRUE(snapshot.business.state == probe::BusinessState::kStopped);
+    CHECK_EQ(snapshot.business.reason, std::string("kafka_unavailable"));
+    CHECK_EQ(snapshot.business.since_ms, static_cast<std::int64_t>(1700000000123));
+    CHECK_TRUE(snapshot.business.control_enabled);
+    CHECK_EQ(snapshot.business.last_error, std::string("capture open failed: boom"));
+
+    // 后续发布覆盖旧值（清空 reason/last_error 由业务控制器负责）。
+    status.state = probe::BusinessState::kRunning;
+    status.capture_state = probe::CaptureRuntimeState::kRunning;
+    status.reason.clear();
+    status.last_error.clear();
+    status.since_ms = 1700000000999;
+    stats->on_business_status(status);
+    snapshot = stats->snapshot();
+    CHECK_TRUE(snapshot.business.state == probe::BusinessState::kRunning);
+    CHECK_TRUE(snapshot.business.capture_state == probe::CaptureRuntimeState::kRunning);
+    CHECK_TRUE(snapshot.business.reason.empty());
+    CHECK_TRUE(snapshot.business.last_error.empty());
+    CHECK_EQ(snapshot.business.since_ms, static_cast<std::int64_t>(1700000000999));
+}
+
+// FEAT-06b：spool.handoff gauge 由 spool 发布、stats 快照原样带出（health/stats 同源）。
+void test_spool_handoff_gauges() {
+    NullLogger logger;
+    std::unique_ptr<probe::IStats> stats = make_stats(logger);
+    if (!stats) {
+        return;
+    }
+    probe::SpoolGauges gauges;
+    gauges.enabled = true;
+    gauges.running = true;
+    gauges.state = probe::SpoolState::kNormal;
+    gauges.handoff_enabled = true;
+    gauges.handoff_dir = "/xbits/data/spool-ready";
+    gauges.handoff_linked_segments = 2;
+    gauges.handoff_pending_links = 1;
+    gauges.handoff_errors = 3;
+    gauges.handoff_last_error = "cannot create handoff link";
+    stats->on_spool_gauges(gauges);
+
+    const probe::StatsSnapshot snapshot = stats->snapshot();
+    CHECK_TRUE(snapshot.spool.handoff_enabled);
+    CHECK_EQ(snapshot.spool.handoff_dir, std::string("/xbits/data/spool-ready"));
+    CHECK_EQ(snapshot.spool.handoff_linked_segments, static_cast<std::uint64_t>(2));
+    CHECK_EQ(snapshot.spool.handoff_pending_links, static_cast<std::uint64_t>(1));
+    CHECK_EQ(snapshot.spool.handoff_errors, static_cast<std::uint64_t>(3));
+    CHECK_EQ(snapshot.spool.handoff_last_error,
+             std::string("cannot create handoff link"));
+}
+
 int main() {
     test_counters();
     test_engine_counters();
@@ -246,6 +320,8 @@ int main() {
     test_sampling_rates();
     test_concurrent_snapshot();
     test_flow_counters();
+    test_business_status();
+    test_spool_handoff_gauges();
 
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);
