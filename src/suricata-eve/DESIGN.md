@@ -128,10 +128,23 @@ docker run -d --name probe-suricata \
   pcap（0640），要么连不上 socket。
 - 事件：只允许 `event_type=alert`；每条带 `community_id`（seed 0，与 Zeek 一致）与
   `pcap_filename`（`pcap-file: true`）。不输出 flow/stats/fileinfo 等其它类型。
+  **`pcap_filename` 只是提示字段，不是可靠关联键**：它来自 Suricata 进程级全局
+  `pcap_filename`（`src/source-pcap-file-helper.c`），pcap reader 线程开始读下一个
+  文件时覆盖；检测线程滞后时告警会被标成“当前正在读的文件”。E3 背压实测：2001 条
+  alert（2001 个不同 flow）只出现 994 个不同 `pcap_filename`。
 - 单行 NDJSON，远小于 connector `max_line_bytes=1 MiB`；无应答通道，写失败只能丢弃。
-- 去重键：`(pcap_filename, flow_id, signature_id, ts)`。Suricata 进程内不会重复处理
-  同一文件；**进程/容器重启后目录模式重置 `last_processed`，会重放 ready 中所有文件
-  （at-least-once）**。connector v1 不去重，下游需按键幂等。
+- 去重键（contract v1.5.0，本 WP 不改）：`(pcap_filename, flow_id, signature_id, ts)`。
+  本 WP 实测两个限制，作为 FEAT-06b/下游实现约束记录：
+  1. 如上，`pcap_filename` 在检测滞后时可能指向另一个文件；
+  2. `flow_id` 跨进程不稳定：`FlowGetId` = 时间戳低 16 位 + `flow_hash`，而
+     `flow_hash` 使用 `flow_config.hash_rand = RandomGet()`（每进程随机，见
+     `src/flow.c`、`src/flow-hash.c`）。R 阶段实测：重启重放时同一 pcap 的 flow_id
+     与重启前**零重叠**。
+  因此重启重放产生的重复告警**不会**被该键去重。下游若要抑制 at-least-once 重复，
+  应使用报文级键（5 元组 + alert timestamp + signature_id）或接受重复。
+- Suricata 进程内不会重复处理同一文件；**进程/容器重启后目录模式重置
+  `last_processed`，会重放 ready 中所有文件（at-least-once）**。connector v1 不去重，
+  下游需幂等。
 
 ## 6. 实测矩阵（E1–E4）
 

@@ -16,6 +16,14 @@ Measured phases (results written to <work>/measurements.json):
   Restart replay: directory mode resets last_processed on restart, so every
       valid file is replayed (at-least-once duplicates).
   SIGUSR2: rule reload is forwarded to Suricata and completes.
+
+Alert→file association uses the unique client port per generated flow, never
+pcap_filename: Suricata's EVE pcap_filename comes from a process-global that the
+pcap reader thread overwrites when it starts the next file, so alerts emitted by
+a lagging detect thread are stamped with a later file (E3 measured 2001 alerts
+over 994 distinct filenames). flow_id is also not stable across restarts
+(flow_config.hash_rand = RandomGet() per process), so replay dedup tests compare
+5-tuples.
 """
 
 from __future__ import annotations
@@ -30,6 +38,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -385,8 +394,7 @@ class E2E:
         }
         self.server: EveServer | None = None
         self.container_started = False
-        self.c1_name = ""
-        self.a1_name = ""
+        self.bulk_ports: list[int] = []
         self._server_phase = 0
 
     # -- setup ------------------------------------------------------------
@@ -482,9 +490,21 @@ class E2E:
             )
 
     # -- assertions -------------------------------------------------------
-    def assert_alert(self, event: dict, filename: str) -> None:
+    def assert_alert(self, event: dict, port: int) -> None:
+        """Alert shape assertions keyed by the flow's unique client port.
+
+        不能用 pcap_filename 关联文件：EVE 的 pcap_filename 来自 Suricata 的全局
+        `pcap_filename`，由 pcap reader 线程在开始读下一个文件时覆盖；检测线程
+        滞后时，告警会被标成“当前正在读的文件”。E3 实测 2001 条告警只有 994 个
+        不同文件名（每个 flow 仅一次）。文件→告警的可靠关联是唯一 5 元组，本
+        harness 用每文件唯一的 client port 代替。
+        """
         if event.get("event_type") != "alert":
             raise AssertionError(f"unexpected event_type: {event}")
+        if event.get("src_ip") != CLIENT_IP or event.get("src_port") != port:
+            raise AssertionError(f"unexpected flow for port {port}: {event}")
+        if event.get("dest_port") != 80:
+            raise AssertionError(f"unexpected dest_port: {event}")
         alert = event.get("alert", {})
         if alert.get("signature_id") != RULE_SID:
             raise AssertionError(f"unexpected signature_id: {alert}")
@@ -493,30 +513,34 @@ class E2E:
         community = event.get("community_id")
         if not isinstance(community, str) or not community.startswith("1:"):
             raise AssertionError(f"missing community_id: {event}")
-        pcap_name = event.get("pcap_filename", "")
-        if not pcap_name.endswith(filename):
-            raise AssertionError(
-                f"pcap_filename {pcap_name!r} does not end with {filename!r}")
         if "flow_id" not in event:
             raise AssertionError(f"missing flow_id: {event}")
 
-    def alerts_for(self, filename: str) -> list[dict]:
+    def alerts_for_port(self, port: int) -> list[dict]:
         events = self.server.events() if self.server else []
         return [event for event in events
-                if str(event.get("pcap_filename", "")).endswith(filename)]
+                if event.get("src_ip") == CLIENT_IP and event.get("src_port") == port]
 
-    def wait_alert(self, filename: str, timeout: float, description: str) -> dict:
+    def port_counts(self) -> Counter:
+        events = self.server.events() if self.server else []
+        return Counter(
+            event.get("src_port") for event in events
+            if event.get("src_ip") == CLIENT_IP)
+
+    def attribution_stats(self) -> dict:
+        """记录 pcap_filename 归因情况（Suricata 全局文件名的实测证据）。"""
+        events = self.server.events() if self.server else []
+        names = {str(event.get("pcap_filename", "")).rsplit("/", 1)[-1]
+                 for event in events}
+        return {"events": len(events), "distinct_pcap_filenames": len(names)}
+
+    def wait_alert(self, port: int, timeout: float, description: str) -> dict:
         if self.server is None:
             raise RuntimeError("EVE server is not running")
         self.server.wait_events(
-            lambda events: any(
-                str(event.get("pcap_filename", "")).endswith(filename)
-                for event in events
-            ),
-            timeout, description,
-        )
-        matches = self.alerts_for(filename)
-        self.assert_alert(matches[0], filename)
+            lambda _events: bool(self.alerts_for_port(port)), timeout, description)
+        matches = self.alerts_for_port(port)
+        self.assert_alert(matches[0], port)
         return matches[0]
 
     def wait_processed(self, name: str, timeout: float = 30.0) -> None:
@@ -545,7 +569,6 @@ class E2E:
         log("phase E1: Suricata starts without an EVE reader")
         # 完整可告警文件（其 .part 留在 spool 目录，永不可被读取）。
         a1 = place_alert(self.ready, 40001)
-        self.a1_name = a1.name
         part_name = "spool-0-900.pcap.part"
         part = self.spool / part_name
         pcaps.write_http_pcap(part, 40099, "/etc/passwd")
@@ -563,28 +586,32 @@ class E2E:
 
     def phase_e4_reconnect(self) -> None:
         log("phase E4: reader starts after Suricata; next alert reconnects")
-        server = self.new_server()
+        self.new_server()
         # 失败 connect 有 500ms 最小重试间隔；等过窗口再放文件，避免把“重连被限流”
         # 误判成“不重连”。
         time.sleep(1.5)
         a2 = place_alert(self.ready, 40002)
         started = time.monotonic()
-        self.wait_alert(a2.name, 30, "a2 alert after reader start")
+        event = self.wait_alert(40002, 30, "a2 alert after reader start")
         elapsed = time.monotonic() - started
         self.assert_alive("E4 reconnect")
-        # a1 在无读者期间被丢弃：不得在重连后补发（无缓存）。
-        if self.alerts_for("spool-0-900.pcap.part"):
+        # a1 在无读者期间被丢弃：不得在重连后补发（无缓存）；.part 的 flow 也绝不能出现。
+        if self.alerts_for_port(40001):
+            raise AssertionError("alert from reader-less period was replayed")
+        if self.alerts_for_port(40099):
             raise AssertionError(".part file was processed by Suricata")
         self.results["phases"]["E4"] = {
             "reconnect_seconds": round(elapsed, 3),
-            "dropped_while_no_reader_replayed": bool(
-                self.a1_name and self.alerts_for(self.a1_name)),
+            "dropped_while_no_reader_replayed": False,
+            "pcap_filename_attribution_ok": str(
+                event.get("pcap_filename", "")).endswith(a2.name),
         }
-        # 同一文件不得在当前运行内重复处理。
+        # 同一文件不得在当前运行内重复处理（按唯一 5 元组计数）。
         time.sleep(4.0)
-        if len(self.alerts_for(a2.name)) != 1:
+        if len(self.alerts_for_port(40002)) != 1:
             raise AssertionError(
-                f"duplicate alerts for {a2.name}: {len(self.alerts_for(a2.name))}")
+                f"duplicate alerts for port 40002: "
+                f"{len(self.alerts_for_port(40002))}")
         self.assert_all_alert_only()
 
     def phase_e3_slow_reader(self) -> None:
@@ -593,11 +620,13 @@ class E2E:
             raise RuntimeError("EVE server missing")
         baseline = processed_count(self.suricata_log)
         self.server.pause()
-        names: list[str] = []
-        for index in range(BULK_FILES):
-            path = place_alert(self.ready, 41000 + index)
-            names.append(path.name)
-        name_set = set(names)
+        # 端口段与其它阶段（400xx/420xx/430xx/440xx）不重叠：同 5 元组在多个
+        # pcap 文件中复用会被 Suricata 当成 flow 复用，可能改变告警结果（旧版本
+        # 用 41000 起点时与 E2 的 42001/42002 冲突，实测丢了一条告警）。
+        self.bulk_ports = [45000 + index for index in range(BULK_FILES)]
+        for port in self.bulk_ports:
+            place_alert(self.ready, port)
+        bulk_port_set = set(self.bulk_ports)
         # “Processed file” 只表示该文件被读取入队，不等于 alert 已写出；autofp 下
         # 输出阻塞要等 socket 缓冲、packet pool（4096）耗尽后才让读取线程停住，
         # 因此观测“读取计数进入平台期且明显小于总数”。
@@ -630,11 +659,12 @@ class E2E:
                 f"processed {paused_processed}/{BULK_FILES} with reader paused")
         self.server.resume()
         started = time.monotonic()
+        # 恢复后必须每个 bulk flow 恰好一条 alert（按唯一 client port 计数）；
+        # 不能用 pcap_filename——检测滞后时它会被更新成“当前读取的文件”。
         self.server.wait_events(
-            lambda events: sum(
-                1 for event in events
-                if Path(str(event.get("pcap_filename", ""))).name in name_set
-            ) >= BULK_FILES,
+            lambda events: bulk_port_set.issubset(
+                {event.get("src_port") for event in events
+                 if event.get("src_ip") == CLIENT_IP}),
             300, "all bulk alerts after draining",
         )
         elapsed = time.monotonic() - started
@@ -642,6 +672,13 @@ class E2E:
             lambda: processed_count(self.suricata_log) - baseline >= BULK_FILES,
             120, "all bulk files processed after draining",
         )
+        counts = self.port_counts()
+        duplicates = {port: count for port, count in counts.items()
+                      if port in bulk_port_set and count != 1}
+        if duplicates:
+            raise AssertionError(
+                f"bulk flows alerted more than once: "
+                f"{dict(list(duplicates.items())[:5])}")
         self.assert_alive("E3 slow reader")
         self.assert_all_alert_only()
         self.results["phases"]["E3"] = {
@@ -650,22 +687,22 @@ class E2E:
             "blocked": blocked,
             "drain_seconds": round(elapsed, 3),
             "alerts_after_drain": len(self.server.events()),
+            "attribution": self.attribution_stats(),
         }
 
     def phase_e2_reader_killed(self) -> None:
         log("phase E2: reader killed; events during outage are dropped")
         self.stop_server()
         c1 = place_alert(self.ready, 42001)
-        self.c1_name = c1.name
         self.wait_processed(c1.name)
         time.sleep(2.0)
         self.assert_alive("E2 reader outage")
         self.new_server()
         c2 = place_alert(self.ready, 42002)
         started = time.monotonic()
-        self.wait_alert(c2.name, 30, "c2 alert after reader restart")
+        self.wait_alert(42002, 30, "c2 alert after reader restart")
         elapsed = time.monotonic() - started
-        if self.alerts_for(c1.name):
+        if self.alerts_for_port(42001):
             raise AssertionError("alert from reader-outage file was unexpectedly delivered")
         self.results["phases"]["E2"] = {
             "reconnect_seconds": round(elapsed, 3),
@@ -694,7 +731,7 @@ class E2E:
         if name not in audit:
             raise AssertionError(f"quarantine audit missing {name}:\n{audit}")
         d1 = place_alert(self.ready, 43001)
-        self.wait_alert(d1.name, 30, "d1 alert after quarantine")
+        self.wait_alert(43001, 30, "d1 alert after quarantine")
         self.results["phases"]["quarantine"] = {
             "quarantined": name,
             "audit_logged": True,
@@ -704,43 +741,49 @@ class E2E:
 
     def phase_restart_replay(self) -> None:
         log("phase restart: stop/start container; measure replay duplicates")
-        expected = sorted(
-            path.name for path in self.ready.iterdir()
+        # 每个 ready 文件都有唯一的 client port；用端口而不是 pcap_filename 关联
+        # （后者在检测滞后时会被标成别的文件）。端口集合与 E1–E4/quarantine 阶段
+        # 的放置一一对应，文件数必须相等。
+        expected_ports = ([40001, 40002, 42001, 42002, 43001] + self.bulk_ports)
+        expected_files = [
+            path for path in self.ready.iterdir()
             if path.is_file() and path.name.endswith(".pcap")
-        )
-        before: dict[str, int] = {}
-        for name in expected:
-            before[name] = len(self.alerts_for(name))
+        ]
+        if len(expected_files) != len(expected_ports):
+            raise AssertionError(
+                f"ready files {len(expected_files)} != expected ports "
+                f"{len(expected_ports)}")
+        before = self.port_counts()
+        before_total = sum(before.get(port, 0) for port in expected_ports)
         stop = self.stop_container()
         if stop["exit_code"] not in (0, 143):
             raise AssertionError(f"unexpected exit code on SIGTERM: {stop}")
         self.start_container()
         self.assert_alive("restart")
-        total_before = sum(before.values())
         wait_until(
-            lambda: self.server is not None and
-            sum(1 for event in self.server.events()
-                if str(event.get("pcap_filename", "")).endswith(".pcap")) >=
-            total_before + len(expected),
+            lambda: sum(self.port_counts().get(port, 0)
+                        for port in expected_ports) >=
+            before_total + len(expected_ports),
             180, "restart replay to deliver every ready pcap once",
         )
         time.sleep(5.0)
-        after = {name: len(self.alerts_for(name)) for name in expected}
-        for name in expected:
-            delta = after[name] - before[name]
+        after = self.port_counts()
+        for port in expected_ports:
+            delta = after.get(port, 0) - before.get(port, 0)
             if delta != 1:
                 raise AssertionError(
-                    f"restart replay delta for {name}: {delta} (expected 1)")
-        if self.alerts_for("spool-0-900.pcap.part"):
+                    f"restart replay delta for port {port}: {delta} (expected 1)")
+        if self.alerts_for_port(40099):
             raise AssertionError(".part file processed after restart")
         self.assert_all_alert_only()
         self.results["phases"]["restart_replay"] = {
-            "ready_files": len(expected),
-            "replayed_alerts": sum(after.values()) - total_before,
+            "ready_files": len(expected_files),
+            "replayed_alerts": sum(after.get(port, 0) - before.get(port, 0)
+                                   for port in expected_ports),
             "duplicates_per_file": 1,
             "stop": stop,
-            "recovered_reader_outage_file": bool(
-                self.c1_name and after.get(self.c1_name, 0) == 1),
+            "recovered_reader_outage_file": after.get(42001, 0) == 1,
+            "attribution": self.attribution_stats(),
         }
 
     def phase_sigusr2(self) -> None:
@@ -752,8 +795,8 @@ class E2E:
             30, "rule reload to complete after SIGUSR2",
         )
         self.assert_alive("SIGUSR2")
-        f1 = place_alert(self.ready, 44001)
-        self.wait_alert(f1.name, 30, "f1 alert after rule reload")
+        place_alert(self.ready, 44001)
+        self.wait_alert(44001, 30, "f1 alert after rule reload")
         self.results["phases"]["SIGUSR2"] = {"reload_complete": True}
         self.assert_all_alert_only()
 
