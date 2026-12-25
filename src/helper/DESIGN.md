@@ -37,7 +37,7 @@
 | socket 文件 | `0660 root:probe-ui`，由进程 `bind` 后立即 `chmod` + `chown` |
 | 帧 | 单请求单响应，JSON 一行，`\n` 结尾，UTF-8 |
 | 帧上限 | 64 KiB（`HELPER_MAX_FRAME_BYTES`，允许 1 KiB..1 MiB） |
-| 正文上限 | `min(1 MiB, (帧上限 - 1024 B) / 6)`；默认 64 KiB 帧 → 10752 B（§7） |
+| 正文上限 | `min(1 MiB, (帧上限 - 1024 B) × 7/8)`；默认 64 KiB 帧 → 56448 B（§7） |
 | 连接语义 | 一个连接一个请求；响应写完即关（不给流水线/长连接留状态） |
 | 读超时 | 5s（`HELPER_REQUEST_TIMEOUT_S`）：指“从 accept 到读完整帧” |
 | 动作硬上限 | 10s（`HELPER_SUBPROCESS_TIMEOUT_S`）：子进程总时长 |
@@ -84,7 +84,7 @@
 | `unknown_action` | 404 | 不在白名单 |
 | `invalid_params` | 400 | 参数缺失/多余/类型错 |
 | `invalid_params` | 400 | 参数缺失/多余/类型错；`content` 非字符串；`revision` 不是 64 位小写 hex |
-| `invalid_content` | 400 | `content` 为空 / 超过帧推导的有效上限（默认 10752 B）/ 不是合法 UTF-8 文本 |
+| `invalid_content` | 400 | `content` 为空 / 超过帧推导的有效上限（默认 56448 B）/ 不是合法 UTF-8 文本 |
 | `revision_conflict` | 409 | `expected_revision` 与当前内容不符 |
 | `config_invalid` | 422 | `probe --check-config` 拒绝新内容（`stderr_tail` 拼进 message） |
 | `apply_busy` | 409 | 15s 内拿不到 `/run/probe-helper/apply.lock` |
@@ -138,8 +138,8 @@
 - `restart` 只接受 JSON `true`/`false`；省略等价于 `false`，`1`/`"true"`/`null` 一律
   `invalid_params`（不做宽松转换）。
 - 写路径的 `content` 上限由帧上限推导：`min(1 MiB, (HELPER_MAX_FRAME_BYTES -
-  1024 B) / 6)`（6 是控制字符最坏 JSON 转义比，1024 B 是帧封套预算），默认
-  64 KiB 帧 → 10752 B。BFF 要推大草稿必须调大 `HELPER_MAX_FRAME_BYTES`；只调
+  1024 B) × 7/8)`（1024 B 是帧封套预算，1/8 留给缩进/换行/引号等正常转义），默认
+  64 KiB 帧 → 56448 B。BFF 要推大草稿必须调大 `HELPER_MAX_FRAME_BYTES`；只调
   `MAX_CONTENT_BYTES` 没有意义，有效值见 `--check` 的 `config.max_content_bytes`。
 - `system.restart_probe` 的 argv 是常量 `["/usr/bin/systemctl","restart","probe.service"]`，
   unit 名不可由参数覆盖；重启开关关闭时**完全没有子进程**产生。
@@ -204,7 +204,7 @@ stderr 尾部（截断）。**不写**配置正文、不写 `PROBE_API_TOKEN`、
 | `config.rollback` | `{"revision": "<sha256>", "restart"?}` | `config.apply` 的结果 + `rolled_back_from` |
 
 `content`：1 B..`config.max_content_bytes`（按 UTF-8 字节计；默认 64 KiB 帧时
-10752 B，即 §2 的帧推导上限）。空/超限 → `invalid_content`(400)；
+56448 B，即 §2 的帧推导上限）。空/超限 → `invalid_content`(400)；
 不是字符串 → `invalid_params`(400)。helper 不做 JSON 语义解析——那是 probe 的职责，
 helper 只把它安全地交给 `probe --check-config`，从而不可能与 probe 的 schema 漂移。
 
@@ -369,7 +369,7 @@ systemd 加固与理由：
 
 | 威胁 | 处置 |
 | --- | --- |
-| BFF 被拿下 | 攻击者最多能调用 7 个动作：validate 任意 `/xbits/etc/*.json`、validate_content（有效上限随帧上限推导，默认 10752 B）、apply/rollback（固定主配置 + 备份 + revision）、revisions（只列元数据）、restart（默认关闭）、ping；无 shell、无任意路径读写 |
+| BFF 被拿下 | 攻击者最多能调用 7 个动作：validate 任意 `/xbits/etc/*.json`、validate_content（有效上限随帧上限推导，默认 56448 B）、apply/rollback（固定主配置 + 备份 + revision）、revisions（只列元数据）、restart（默认关闭）、ping；无 shell、无任意路径读写 |
 | 本机其它用户 | socket `0660 root:probe-ui` + `SO_PEERCRED` 双闸门；未授权直接 403 |
 | 同组恶意进程伪装 BFF | 能调用白名单动作（设计上无法区分同 uid 的两个进程）；因此 apply/rollback 做备份 + revision（可审计、可回滚），BFF 侧再加 CSRF/会话校验 |
 | 路径穿越 / 符号链接 | `config.validate`：realpath + 前缀比较 + `.json` 双重校验，`..` 直接拒绝；写路径：落点是常量 + `O_NOFOLLOW`（目标/备份/锁都是），符号链接直接 502 |

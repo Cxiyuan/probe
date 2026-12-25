@@ -124,7 +124,7 @@ jobs:
                  and .config.target == "/xbits/etc/probe.json"
                  and .config.revisions_dir == "/xbits/etc/.revisions"
                  and .config.drafts_dir == "/run/probe-helper/drafts"
-                 and .config.max_content_bytes == 10752' "${RUNNER_TEMP}/helper-check.json" >/dev/null
+                 and .config.max_content_bytes == 56448' "${RUNNER_TEMP}/helper-check.json" >/dev/null
           test ! -e "${HELPER_SOCKET_PATH}"
           if HELPER_SOCKET_PATH="relative.sock" python -m probe_helper --check; then
             echo "a relative socket path must be rejected" >&2

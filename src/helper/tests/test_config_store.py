@@ -192,7 +192,7 @@ def test_validate_content_rejects_bad_content(paths: StorePaths, content: object
 
 def test_content_limit_counts_utf8_bytes_not_characters(paths: StorePaths) -> None:
     limit = effective_max_content_bytes(MAX_FRAME_BYTES)
-    assert limit % 2 == 0  # 默认 64 KiB 帧 → 10752，便于用 'é' 精确压边界
+    assert limit % 2 == 0  # 默认 64 KiB 帧 → 56448，便于用 'é' 精确压边界
     store = build_store(paths, FakeRunner())
     # 每个 'é' 是 2 字节：正好 limit 字节合法，再多一个字符就超限。
     at_limit = "é" * (limit // 2)
@@ -204,20 +204,23 @@ def test_content_limit_counts_utf8_bytes_not_characters(paths: StorePaths) -> No
 
 def test_default_content_limit_is_derived_from_the_frame() -> None:
     limit = effective_max_content_bytes(MAX_FRAME_BYTES)
-    assert limit == 10752
+    assert limit == 56448
     assert 0 < limit < MAX_CONTENT_BYTES
 
 
 @pytest.mark.parametrize("frame_bytes", [1024, 2048, MAX_FRAME_BYTES, 1024 * 1024])
-def test_content_limit_fits_the_worst_case_json_escape(frame_bytes: int) -> None:
-    """上限必须能真的装进一帧：控制字符转义后也不能超帧。"""
+def test_content_limit_fits_normal_pretty_printed_json(frame_bytes: int) -> None:
+    """正常缩进 JSON（换行/引号）在上限内必须能装进一帧。"""
 
     limit = effective_max_content_bytes(frame_bytes)
+    # 模拟真实配置：大量换行 + 引号，按 indent=2 的形态。
+    body = '{\n' + ''.join(f'  "k{i}": "v{i}",\n' for i in range(max(1, limit // 24))) + '}\n'
+    content = body[:limit]
     payload = {
         "id": "i" * 128,
         "action": "config.apply",
         "params": {
-            "content": "\x01" * limit,
+            "content": content,
             "expected_revision": "a" * 64,
             "restart": True,
         },

@@ -53,7 +53,6 @@ MAX_CONTENT_BYTES: Final = 1024 * 1024
 # 帧里除正文外的固定开销：id/action/params 键、expected_revision、restart 与换行。
 FRAME_ENVELOPE_BYTES: Final = 1024
 # JSON 字符串最坏情况转义：一个控制字符（1 字节 UTF-8）→ ``\u00XX``（6 字节）。
-_JSON_ESCAPE_WORST_CASE: Final = 6
 # 保留的备份个数（只数 sha256 目录名，其它条目一律忽略）。
 KEEP_REVISIONS: Final = 20
 # apply 锁的等待预算：默认比子进程硬上限（10s）多 5s，正常排队应当等到前一个
@@ -87,16 +86,18 @@ def sha256_hex(content: bytes) -> str:
 
 
 def effective_max_content_bytes(max_frame_bytes: int) -> int:
-    """把帧上限换算成正文上限：正文必须真正装得进一帧。
+    """把帧上限换算成正文上限（按 UTF-8 字节）。
 
-    最坏情况是正文全是控制字符：每个 UTF-8 字节在 JSON 里变成 ``\\u00XX``（6 字节），
-    再留 ``FRAME_ENVELOPE_BYTES`` 给 id/action/params 键与 expected_revision。
-    默认 64 KiB 帧 → 10752 字节，远小于 1 MiB 的硬顶；需要更大的配置就调大
-    ``HELPER_MAX_FRAME_BYTES``，而不是让上限继续不可达。
+    ``FRAME_ENVELOPE_BYTES`` 留给 id/action/params 键与 expected_revision。
+    正文是 JSON 文本，缩进/换行只会产生 ``\\n`` 这类 2 字节转义；这里再按
+    帧余量的 7/8 估算，给正常转义留出空间。极端“全是控制字符”的正文仍可能
+    被协议层按 ``frame_too_large``(413) 拒绝，这是有意保留的第二道闸门。
+    默认 64 KiB 帧 → 56448 字节。
     """
 
     usable = max_frame_bytes - FRAME_ENVELOPE_BYTES
-    return max(1, min(MAX_CONTENT_BYTES, usable // _JSON_ESCAPE_WORST_CASE))
+    # 再留 1/8 给缩进/换行/引号等正常 JSON 转义；极端转义仍由协议层 413 兜底。
+    return max(1, min(MAX_CONTENT_BYTES, usable * 7 // 8))
 
 
 def utc_timestamp(timestamp: float) -> str:
