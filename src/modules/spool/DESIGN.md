@@ -21,6 +21,7 @@
 - 格式：经典 pcap（little-endian），`LINKTYPE_ETHERNET=1`，global snaplen 262144
   （`capture.snaplen` 的允许上限）。每帧记录 16 字节 record header（墙钟秒/微秒、
   incl_len、orig_len）+ 原始二层帧；时间戳在 capture 线程入队时取 `CLOCK_REALTIME`。
+  `FrameView` 不携带原始线长，`orig_len` 与 `incl_len` 相同（均为捕获到的长度）。
 - 段名：`spool-<start_unix_ms>-<seq>.pcap`；写入中为 `.pcap.part`。轮转时
   `fsync` → `close` → `rename` 成 `.pcap`。只有完成的 `.pcap` 会被保留策略识别。
 - 轮转条件（先到者）：当前段字节数 ≥ `spool.segment_bytes`，或当前段存活时间 ≥

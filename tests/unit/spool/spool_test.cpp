@@ -257,6 +257,45 @@ std::vector<fs::path> list_segments(const fs::path& directory, const char* suffi
     return out;
 }
 
+// 只匹配 spool-<digits>-<digits>.pcap；用于排除测试自造的非法文件。
+bool is_spool_segment_name(const std::string& name) {
+    const std::string prefix = "spool-";
+    const std::string suffix = ".pcap";
+    if (name.size() <= prefix.size() + suffix.size() + 2 ||
+        name.compare(0, prefix.size(), prefix) != 0 ||
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        return false;
+    }
+    const std::size_t body_size = name.size() - prefix.size() - suffix.size();
+    const std::string body = name.substr(prefix.size(), body_size);
+    const std::size_t dash = body.find('-');
+    if (dash == std::string::npos || dash == 0 || dash + 1 >= body.size()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < body.size(); ++index) {
+        if (index == dash) {
+            continue;
+        }
+        if (body[index] < '0' || body[index] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<fs::path> list_spool_segments(const fs::path& directory) {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (const fs::directory_entry& entry : fs::directory_iterator(directory, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (is_spool_segment_name(name)) {
+            out.push_back(entry.path());
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 std::uint64_t total_file_bytes(const fs::path& directory) {
     std::uint64_t total = 0;
     std::error_code ec;
@@ -519,6 +558,7 @@ void test_write_failure_degrades_and_recovers() {
     CHECK_EQ(list_segments(directory, ".part").size(), static_cast<std::size_t>(0));
 
     probe::spool_testing::set_write_fault(0);
+    g_mono_ms.fetch_add(100, std::memory_order_relaxed);  // 越过 recovery_interval_ms
     CHECK_TRUE(wait_for([&fixture]() {
         return fixture.stats.spool().state == probe::SpoolState::kNormal;
     }));
@@ -570,6 +610,7 @@ void test_fsync_failure_discards_segment() {
     CHECK_EQ(fixture.stats.spool().segments_completed, static_cast<std::uint64_t>(0));
 
     probe::spool_testing::set_write_fault(0);
+    g_mono_ms.fetch_add(100, std::memory_order_relaxed);  // 越过 recovery_interval_ms
     CHECK_TRUE(wait_for(
         [&fixture]() { return fixture.stats.spool().state == probe::SpoolState::kNormal; }));
     fixture.spool->stop();
@@ -637,7 +678,7 @@ void test_startup_recovery() {
     }
     CHECK_TRUE(recent_before == recent_after);
 
-    const std::vector<fs::path> files = list_segments(directory, ".pcap");
+    const std::vector<fs::path> files = list_spool_segments(directory);
     CHECK_EQ(files.size(), static_cast<std::size_t>(2));
     std::vector<std::uint64_t> sequences;
     for (const fs::path& file : files) {

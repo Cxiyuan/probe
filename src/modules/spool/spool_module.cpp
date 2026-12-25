@@ -717,9 +717,18 @@ private:
         try {
             worker_loop();
         } catch (const std::exception& ex) {
-            safe_log(LogLevel::kError, std::string("spool: worker aborted: ") + ex.what());
+            try {
+                safe_log(LogLevel::kError,
+                         std::string("spool: worker aborted: ") + ex.what());
+            } catch (...) {
+                (void)0;
+            }
         } catch (...) {
-            safe_log(LogLevel::kError, "spool: worker aborted: unknown exception");
+            try {
+                safe_log(LogLevel::kError, "spool: worker aborted: unknown exception");
+            } catch (...) {
+                (void)0;
+            }
         }
         try {
             finalize_active_segment();
