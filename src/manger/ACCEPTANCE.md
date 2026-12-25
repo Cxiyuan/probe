@@ -26,6 +26,11 @@
   51606170874（T.2 P0 加固）、51605069854（鉴权边界）。
 - W18 审计（PR #104）：`routes/audit.py` 39 行 100%、新增 18 个用例函数/38 case；
   单独 CI 为 349 tests / 93.75%（run 51806612297 / 51806618800）。合并后的计数以 rebase 后 CI 为准。
+- W24 审计收紧（PR #115）：`audit_action` 改精确/受限匹配（固定路径 method+path 全等，
+  `/rules/{id}` 与 `/config/revisions/{sha}/rollback` 两条受限正则），未登记写路径
+  （多一段 / 缺 `/rollback` / 方法不对的 404/405）不落库；新增 2 个用例函数、
+  action 映射表 19→31（`test_audit.py` 25 个用例函数 / 64 case）。
+  单独 CI 为 389 tests / 94.18%（run 51831825980 / 51831906642，head `05b7ccc`）。
 
 ## A. 配置与进程
 
