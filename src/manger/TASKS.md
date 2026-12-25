@@ -202,6 +202,36 @@
       再请求 200，`active_streams` 回到 0。
       306 个测试（本轮 +6）、总覆盖率 93.21%（`routes/logs.py` 78 行为 100%），
       run 51784910053（push）/ 51784915791（PR），head `6ff34a7`，PR #102。
+- [x] T-73（W17，AC-92）：把 BFF **自有响应**全部补 `response_model`（在 T-71 的
+      `manger/schemas.py` 续写，模型 14 → 38 个），rules/logs/history/system/settings/
+      restart/healthz 共 14 个操作不再整段自由 dict：
+      1. 规则：`Rule`（`dst_port` 保留「数字或 `"any"`」联合类型）+ `RuleResponse`
+         封套（`POST /rules` 仍是 201）+ `RulesResponse`、`ExportDocument`（`schema` 键用
+         `Field(alias="schema")`，避开 `BaseModel.schema` 撞名）、`DeleteResult`
+         （`{deleted}`），以及导入的 `ImportResult`/`ImportItemResult`/`ImportItemError`；
+         导入路由用 `response_model_exclude_none=True`，试运行（只有 `count`）与真导入
+         （`created`/`failed`）共用一个模型而响应体逐字段不变。
+      2. 日志：`LogEntry`/`LogsResponse` 挂 `GET /logs`；`GET /logs/stream` 是 SSE，
+         保持只有 `text/event-stream` 的声明，不挂 JSON 模型。
+      3. 历史：`StatsSample`（逐字段镜像 `sampler.StatsSample.to_dict()`）/
+         `HistoryResponse` 挂 `GET /stats/history`。
+      4. 系统：`SystemState` + `SystemBffInfo`/`SystemProbeInfo`（`unit`/`process` 复用
+         `SystemUnit`/`SystemProcess`，可为 null 但仍是具名模型）挂 `GET /system`；
+         `GET /healthz` 用 `HealthzResponse`。
+      5. 设置：`SettingsResponse` + `SettingsBff`/`SettingsProbe`/`SettingsSecurity`/
+         `SettingsSampler`/`SettingsLogs` 与具名 `Capability` 列表挂 `GET /settings`。
+      6. 配置：`POST /system/restart` 的 helper 结果用 `RestartResponse`
+         （`unit`/`exit_code`/`stderr_tail`）；已有 config 模型不动。
+      探针透传端点（`GET /stats`、`/engines`、`/config`）**故意不建模**：深层结构由
+      probe 的 HTTP 契约定义，BFF 不复制影子 schema。
+      新增 `tests/test_openapi_models_more.py`（10 条）解析 `app.openapi()`：逐端点锁
+      模型名与必填字段、锁嵌套（settings 六段/capabilities、system 的 bff/probe/unit/
+      process、logs entries、history samples、import 逐条结果与错误）、断言 SSE 只有
+      `text/event-stream`，并反向断言三个透传端点仍是自由 dict。
+      321 个测试（本轮 +10，基线 311）、总覆盖率 93.87%（2463 行 / 151 未覆盖，
+      `--cov` 显示 94%；`manger/schemas.py` 233 行仍 100%，`routes/system.py` 21 行
+      100%），ruff/mypy/compileall/`--check` 冒烟全过，
+      run 51806111981（push）/ 51806153437（PR），head `203e705`，PR #105。
 
 ## T.6 探针侧状态（外部依赖，不在本分支实现）
 
@@ -231,6 +261,9 @@
       `apiFetch` 的 path 收紧为契约白名单。响应体暂用 `SchemaOr<端点, 投影>` 兜底：BFF 尚未声明
       Pydantic `response_model`，OpenAPI 的 2xx 响应多为 `{[k: string]: unknown}`；补模型后
       删除 `types.ts` 的 `*Projection` 即可（后续优化，不阻塞）。
+      进展：W14/W17 已把 BFF **自有**响应全部建模（T-71/T-73，AC-90/AC-92；只剩 probe 透传的
+      `GET /stats`/`/engines`/`/config` 是自由 dict），`*Projection` 的删除留给下一个 UI PR
+      随 `npm run sync:openapi` 一起做。
 - [x] T-51 错误码表：`unauthenticated`、`csrf_invalid`、`too_many_attempts`、
       `weak_password`、`invalid_password`、`bootstrap_invalid`、`already_initialized`、`not_initialized`、`probe_unreachable`、
       `probe_timeout`、`invalid_window`、`invalid_limit`、`invalid_since`、`invalid_import`、

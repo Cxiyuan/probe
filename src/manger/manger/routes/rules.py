@@ -14,6 +14,13 @@ from pydantic import BaseModel
 
 from manger.errors import ApiError
 from manger.routes.deps import get_state, require_csrf
+from manger.schemas import (
+    DeleteResult,
+    ExportDocument,
+    ImportResult,
+    RuleResponse,
+    RulesResponse,
+)
 from manger.upstream import forward
 
 router = APIRouter(
@@ -69,7 +76,7 @@ def _validate_rule(item: Any, index: int) -> dict[str, Any]:
     return dict(item)
 
 
-@router.get("/rules")
+@router.get("/rules", response_model=RulesResponse)
 async def list_rules(request: Request) -> dict[str, Any]:
     state = get_state(request)
     params: dict[str, str] = {}
@@ -80,13 +87,15 @@ async def list_rules(request: Request) -> dict[str, Any]:
     return await forward(state.probe, "GET", "/api/v1/filters", params=params or None)
 
 
-@router.post("/rules", status_code=201)
+@router.post("/rules", status_code=201, response_model=RuleResponse)
 async def create_rule(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     state = get_state(request)
     return await forward(state.probe, "POST", "/api/v1/filters", json_body=body)
 
 
-@router.get("/rules/export")
+# 导出端点直接回 ``Response``（自带缩进与 Content-Disposition），FastAPI 对 ``Response``
+# 实例不做序列化，所以 ``response_model`` 只负责把 OpenAPI 的 2xx 收窄成具名模型。
+@router.get("/rules/export", response_model=ExportDocument)
 async def export_rules(request: Request) -> Response:
     state = get_state(request)
     payload = await forward(state.probe, "GET", "/api/v1/filters")
@@ -107,7 +116,7 @@ async def export_rules(request: Request) -> Response:
     )
 
 
-@router.post("/rules/import")
+@router.post("/rules/import", response_model=ImportResult, response_model_exclude_none=True)
 async def import_rules(request: Request, body: ImportBody) -> dict[str, Any]:
     state = get_state(request)
     if not body.rules:
@@ -142,7 +151,7 @@ async def import_rules(request: Request, body: ImportBody) -> dict[str, Any]:
     return {"dry_run": False, "created": created, "failed": failed, "results": results}
 
 
-@router.post("/rules/delete")
+@router.post("/rules/delete", response_model=DeleteResult)
 async def delete_rules(
     request: Request,
     body: DeleteBody,
@@ -161,13 +170,13 @@ async def delete_rules(
     )
 
 
-@router.get("/rules/{rule_id}")
+@router.get("/rules/{rule_id}", response_model=RuleResponse)
 async def get_rule(request: Request, rule_id: int) -> dict[str, Any]:
     state = get_state(request)
     return await forward(state.probe, "GET", f"/api/v1/filters/{rule_id}")
 
 
-@router.put("/rules/{rule_id}")
+@router.put("/rules/{rule_id}", response_model=RuleResponse)
 async def update_rule(
     request: Request,
     rule_id: int,
@@ -177,7 +186,7 @@ async def update_rule(
     return await forward(state.probe, "PUT", f"/api/v1/filters/{rule_id}", json_body=body)
 
 
-@router.delete("/rules/{rule_id}")
+@router.delete("/rules/{rule_id}", response_model=DeleteResult)
 async def delete_rule(
     request: Request,
     rule_id: int,

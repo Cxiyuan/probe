@@ -15,7 +15,7 @@ from manger import CONTRACT, PHASE, __version__
 from manger.errors import ApiError
 from manger.routes.deps import AppState, get_state, require_csrf
 from manger.sampler import parse_window
-from manger.schemas import OverviewResponse
+from manger.schemas import HistoryResponse, OverviewResponse
 from manger.sysinfo import collect_system_state
 from manger.upstream import forward, safe_get
 
@@ -113,7 +113,7 @@ async def engine_check(request: Request) -> dict[str, Any]:
     return await forward(state.probe, "POST", "/api/v1/engines/zeek/check")
 
 
-@router.get("/stats/history")
+@router.get("/stats/history", response_model=HistoryResponse)
 async def stats_history(request: Request, window: str = "15m") -> dict[str, Any]:
     state = get_state(request)
     retention = state.sampler.history_retention_s

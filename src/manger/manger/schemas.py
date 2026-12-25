@@ -1,21 +1,23 @@
-"""BFF 响应的 Pydantic 模型（只覆盖 QA 点名的关键端点）。
+"""BFF 响应的 Pydantic 模型：BFF **自己生成**的响应全部建模。
 
 存在理由：没有 ``response_model`` 的路由在 OpenAPI 里是「自由 dict」，生成的
 ``schema.d.ts`` 只能是 ``Record<string, unknown>``，前端的 ``*Projection`` 收不窄，
-字段漂移也无人发现。这里只给**关键写读路径**建模，其余端点（rules/logs/settings/
-system 与 probe 透传）保持现状，分批推进。
+字段漂移也无人发现。W14（T-71）先覆盖 QA 点名的关键写读路径，W17（T-73）补上其余
+自有响应（rules/logs/stats history/system/settings/restart/healthz）。
 
 建模口径：字段集合与现行响应逐字段一致，所以加上 ``response_model`` 后响应体不变
-（FastAPI 会按模型过滤/校验，漏字段会被现有响应测试抓到）。探针透传的深层结构
-（``probe.health``/``engines``/``stats``）不在这里复制，留 ``dict[str, Any] | None``：
-它们由 probe 的 HTTP 契约定义，BFF 不再造一份会腐化的影子 schema。
+（FastAPI 会按模型过滤/校验，漏字段会被现有响应测试抓到）。**探针透传**的端点
+（``GET /stats``、``GET /engines``、``GET /config``）不建模，深层结构
+（``probe.health``/``engines``/``stats``、``/system`` 的 ``probe.error``）留
+``dict[str, Any] | None``：它们由 probe 的 HTTP 契约定义，BFF 不再造一份会腐化的
+影子 schema。
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # ---- 认证 / 会话 -------------------------------------------------------
 
@@ -109,7 +111,266 @@ class OverviewResponse(BaseModel):
     sampler: SamplerOverview
 
 
-# ---- 配置草稿 / 校验 / 应用 / revisions --------------------------------
+# ---- 规则 -------------------------------------------------------------
+
+
+class Rule(BaseModel):
+    """单条规则（probe 的 filters 记录）；``dst_port`` 可以是数字或 ``"any"``。"""
+
+    id: int
+    src_ip: str
+    dst_ip: str
+    dst_port: int | str
+    proto: str
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class RuleResponse(BaseModel):
+    """``GET|PUT /rules/{id}`` 与 ``POST /rules``（201）：单条规则封套。"""
+
+    rule: Rule
+
+
+class RulesResponse(BaseModel):
+    """``GET /rules``：过滤后的规则列表 + 条数。"""
+
+    rules: list[Rule]
+    count: int
+
+
+class ExportDocument(BaseModel):
+    """``GET /rules/export``：导出的 JSON 文件（``schema`` 是文件格式标识）。
+
+    字段名带下划线 + ``alias``：``schema`` 与 ``BaseModel.schema`` 撞名，直接当字段名
+    会触发 pydantic 的 shadows-attribute 警告；``alias`` 保证 JSON 与 OpenAPI 里的键
+    仍是 ``schema``（FastAPI 序列化与生成 schema 都走 ``by_alias``）。
+    """
+
+    schema_: str = Field(alias="schema")
+    exported_at: str
+    count: int
+    rules: list[Rule]
+
+
+class DeleteResult(BaseModel):
+    """``DELETE /rules/{id}`` 与 ``POST /rules/delete``：删掉的条数。"""
+
+    deleted: int
+
+
+class ImportItemError(BaseModel):
+    """导入时 probe 拒绝单条规则的原因（与错误封套的 ``error`` 同构）。"""
+
+    code: str
+    message: str
+
+
+class ImportItemResult(BaseModel):
+    """逐条导入结果：成功带 ``rule``，失败带 ``error``，不成功的一侧是 null。"""
+
+    index: int
+    ok: bool
+    rule: Rule | None = None
+    error: ImportItemError | None = None
+
+
+class ImportResult(BaseModel):
+    """``POST /rules/import``：试运行只回 ``count``，真导入回 ``created``/``failed``。
+
+    两种形态共用这个模型；路由用 ``response_model_exclude_none=True`` 输出，所以没值的
+    顶层/逐条字段不会以 null 出现，响应体与建模前逐字段一致。
+    """
+
+    dry_run: bool
+    count: int | None = None
+    created: int | None = None
+    failed: int | None = None
+    results: list[ImportItemResult]
+
+
+# ---- 日志 -------------------------------------------------------------
+
+
+class LogEntry(BaseModel):
+    """一条 journald 记录（与 SSE 帧的 ``data`` 同构）。"""
+
+    ts: str
+    level: str
+    unit: str
+    message: str
+
+
+class LogsResponse(BaseModel):
+    """``GET /logs``：一次性读取的日志列表；``q`` 是规范化后的关键字（没给就是 null）。"""
+
+    unit: str
+    source: str
+    q: str | None = None
+    count: int
+    entries: list[LogEntry]
+
+
+# ---- 历史采样 ---------------------------------------------------------
+
+
+class StatsSample(BaseModel):
+    """一条采样（``sampler.StatsSample.to_dict()`` 的逐字段镜像）。"""
+
+    ts_ms: int
+    uptime_ms: int
+    captured_packets: int
+    captured_bytes: int
+    matched_packets: int
+    filtered_out_packets: int
+    accepted_packets: int
+    queue_drops: int
+    all_down_drops: int
+    captured_pps_1s: int
+    engine: str
+    engine_state: str
+    engine_sent_packets: int
+    engine_send_errors: int
+    engine_mtu_errors: int
+
+
+class HistoryResponse(BaseModel):
+    """``GET /stats/history``：窗口参数回显 + 采样序列。"""
+
+    window_s: int
+    requested: str
+    retention_s: int
+    interval_s: float
+    source: str
+    count: int
+    samples: list[StatsSample]
+
+
+# ---- 系统 / 健康检查 ---------------------------------------------------
+
+
+class SystemBffInfo(BaseModel):
+    """``GET /system`` 的 ``bff`` 段：BFF 版本/阶段/契约/运行时长与探针地址。"""
+
+    version: str
+    phase: str
+    contract: str
+    uptime_s: float
+    probe_url: str
+
+
+class SystemProbeInfo(BaseModel):
+    """``GET /system`` 的 ``probe`` 段：只取 health 里 UI 要用的四个字段。"""
+
+    available: bool
+    version: str | None = None
+    contract: str | None = None
+    uptime_ms: int | None = None
+    error: dict[str, Any] | None = None
+
+
+class SystemState(BaseModel):
+    """``GET /system``：本机 unit/进程 + 探针版本 + BFF 自身信息，缺失只降级不 5xx。"""
+
+    generated_at_ms: int
+    bff: SystemBffInfo
+    unit: SystemUnit | None = None
+    process: SystemProcess | None = None
+    degraded: bool
+    probe: SystemProbeInfo
+
+
+class HealthzResponse(BaseModel):
+    """``GET /healthz``（公开）：只回存活与版本，不泄漏任何状态。"""
+
+    status: str
+    service: str
+    version: str
+    phase: str
+    contract: str
+
+
+# ---- 设置页 -----------------------------------------------------------
+
+
+class SettingsBff(BaseModel):
+    """``GET /settings`` 的 ``bff`` 段：监听地址与库路径。"""
+
+    version: str
+    phase: str
+    contract: str
+    uptime_s: float
+    host: str
+    port: int
+    db_path: str
+
+
+class SettingsProbe(BaseModel):
+    """``GET /settings`` 的 ``probe`` 段：探针地址/unit/鉴权方式。"""
+
+    base_url: str
+    unit: str
+    api_scope: str
+    probe_auth: str
+
+
+class SettingsSecurity(BaseModel):
+    """``GET /settings`` 的 ``security`` 段：Cookie/会话/口令策略与当前会话数。"""
+
+    admin_username: str
+    cookie_name: str
+    cookie_secure: bool
+    session_ttl_s: int
+    min_password_len: int
+    password_initialized: bool
+    active_sessions: int
+
+
+class SettingsSampler(BaseModel):
+    """``GET /settings`` 的 ``sampler`` 段：采样开关/窗口与落库计数。"""
+
+    enabled: bool
+    interval_s: float
+    retention_s: int
+    persist_retention_s: int
+    samples: int
+    persisted_samples: int
+    persist_errors: int
+
+
+class SettingsLogs(BaseModel):
+    """``GET /settings`` 的 ``logs`` 段：日志来源/上限与 SSE 名额观测值。"""
+
+    source: str
+    unit: str
+    limit_max: int
+    query_max_len: int
+    stream_max: int
+    active_streams: int
+
+
+class Capability(BaseModel):
+    """能力矩阵的一项：UI 据此渲染「已开放 / 待开放 + 依赖什么」。"""
+
+    id: str
+    available: bool
+    path: str | None = None
+    requires: str | None = None
+
+
+class SettingsResponse(BaseModel):
+    """``GET /settings``：只读运行参数 + 能力矩阵。"""
+
+    generated_at_ms: int
+    bff: SettingsBff
+    probe: SettingsProbe
+    security: SettingsSecurity
+    sampler: SettingsSampler
+    logs: SettingsLogs
+    capabilities: list[Capability]
+
+
+# ---- 配置草稿 / 校验 / 应用 / revisions / 重启 ----------------------------------
 
 
 class DraftResponse(BaseModel):
@@ -168,19 +429,51 @@ class RollbackResponse(BaseModel):
     rolled_back_from: str
 
 
+class RestartResponse(BaseModel):
+    """``POST /system/restart``：helper 的 ``systemctl restart`` 结果（stderr 尾部）。"""
+
+    unit: str
+    exit_code: int
+    stderr_tail: str
+
+
 __all__ = [
     "ApplyResponse",
     "BffInfo",
+    "Capability",
+    "DeleteResult",
     "DraftResponse",
+    "ExportDocument",
+    "HealthzResponse",
+    "HistoryResponse",
+    "ImportItemError",
+    "ImportItemResult",
+    "ImportResult",
+    "LogEntry",
+    "LogsResponse",
     "OverviewResponse",
     "ProbeOverview",
+    "RestartResponse",
     "RevisionEntry",
     "RevisionsResponse",
     "RollbackResponse",
+    "Rule",
+    "RuleResponse",
+    "RulesResponse",
     "SamplerOverview",
     "SessionResponse",
+    "SettingsBff",
+    "SettingsLogs",
+    "SettingsProbe",
+    "SettingsResponse",
+    "SettingsSampler",
+    "SettingsSecurity",
+    "StatsSample",
+    "SystemBffInfo",
     "SystemOverview",
+    "SystemProbeInfo",
     "SystemProcess",
+    "SystemState",
     "SystemUnit",
     "ValidateResponse",
 ]

@@ -26,6 +26,7 @@ from manger.routes.deps import (
     reset_failure,
     verify_password_guarded,
 )
+from manger.schemas import SettingsResponse
 
 router = APIRouter(
     prefix="/api/ui/v1",
@@ -94,7 +95,7 @@ class PasswordChangeBody(BaseModel):
     new_password: str = Field(min_length=1, max_length=MAX_PASSWORD_BYTES)
 
 
-@router.get("/settings")
+@router.get("/settings", response_model=SettingsResponse)
 async def read_settings(request: Request) -> dict[str, Any]:
     state = get_state(request)
     settings = state.settings

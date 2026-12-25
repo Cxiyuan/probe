@@ -147,6 +147,16 @@ MANGER_UI_DIR=/opt/probe-ui/ui
   所以下一个碰 `ui/` 的 PR 必须同批跑 `npm run sync:openapi`，否则 `openapi-contract`
   的 `git diff --exit-code` 会红。
   `probe.health/engines/stats` 内部仍是 probe 的自由 JSON（BFF 不复制探针契约）。
+- **W17 已把其余自有响应也建模**（T-73 / AC-92）：`/rules*`、`GET /logs`、
+  `GET /stats/history`、`GET /system`、`GET /settings`、`POST /system/restart`、
+  `GET /healthz` 的 2xx 同样是具名模型（`RulesResponse`/`RuleResponse`/`Rule`/
+  `ExportDocument`/`ImportResult`/`DeleteResult`/`LogsResponse`/`HistoryResponse`/
+  `SystemState`/`SettingsResponse`/`Capability`/`RestartResponse`/`HealthzResponse`…）。
+  `ui/src/api/types.ts` 里剩下的手写投影（`Rule`/`RulesProjection`/`ExportProjection`/
+  `ImportProjection`/`LogsProjection`/`HistoryProjection`/`SettingsProjection`/
+  `SystemRestartProjection`）可在**下一个 UI PR** 随 `npm run sync:openapi` 收窄成生成
+  类型；本 PR 不动 `ui/`。`GET /stats`、`/engines`、`/config` 是 probe 透传，继续保持
+  自由 dict（BFF 不复制探针契约）。
 - 会话：HttpOnly Cookie + `X-CSRF-Token`；CSRF token 只存内存，不落 localStorage。
 - 轮询：概览 5s；后续接入 `?since_ms=` 与 `cached` 语义复用上次数据。
 - 日志实时尾随（可选，BFF 已就绪）：`GET /api/ui/v1/logs/stream` 是 SSE，参数与
