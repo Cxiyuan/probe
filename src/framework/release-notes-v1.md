@@ -31,6 +31,26 @@
 - CI：编译、cppcheck、ctest、gitleaks、actionlint/yamllint、独立非阻塞 veth 探测；
   runtime-verification 覆盖真实 veth 建链、EMSGSIZE、MTU 恢复、netns 直挂与容器重启自愈。
 
+## FEAT-04 WP5：probe-connector（mock Kafka，独立进程）
+
+- 新增独立进程 `probe-connector`：SPK-01 Zeek writer UDS 帧 + SPK-02 Suricata EVE
+  `unix_stream`（仅 alert）→ SPK-03 envelope → Kafka producer 抽象；v1 只验收 mock Kafka
+  （`<mock.dir>/<topic>.ndjson`），topic 固定为 `probe.zeek.v1` / `probe.suricata.alert.v1`。
+- envelope 核心：`event_id`（ULID）、`observed_at`（RFC3339 ms）、
+  `community_id`/`zeek_uid`/`flow_id`、分区键 `community_id → probe_id:event_id`；
+  OCSF payload 映射由 FEAT-05 mapper 注入，当前为契约允许的 `payload=null` raw fallback。
+- raw 截断按 FEAT-05 CONTRACT §6.2 由 producer 侧实现：`raw` 序列化超过 64 KiB 时保留
+  可容纳字段并写入 `_probe_truncated`/`_probe_raw_bytes`/`_probe_truncated_reason`
+  审计键；mapper 不截断。空记录 `{}` 判协议错误（raw fallback 必须非空）。
+- A/C 状态机（SPK-04）：状态文件 `/run/probe/egress/connector-state.json` + 控制 UDS
+  `connector.ctl`；C 状态数据面逐帧回 `KAFKA_UNAVAILABLE` 且不写缓存；优雅停机在 A 下发
+  `CONNECTOR_STOPPING`（writer 按 B 缓存）、在 C 下发 `KAFKA_UNAVAILABLE`。
+- 有界输入队列、显式 BACKPRESSURE/丢弃审计、publisher 重试/退避/丢弃分类；回环健康端点
+  `/api/v1/health`（无 payload/告警内容）。
+- 交付 `docker/connector/Dockerfile`（多阶段、非 root、healthcheck）；CI 新增
+  `connector-e2e`（真实二进制 + mock writer/EVE）与 `connector-image`，并把 connector 纳入
+  cppcheck/clang-tidy/ctest/ASan+UBSan。该二进制不进入 release 资产（release workflow 未改动）。
+
 ## 明确未验证（不得当作已通过）
 
 - **真实 zeek 消费未验证**：CI 的 netns 用例只验证对端建入容器 netns、MTU/up 与

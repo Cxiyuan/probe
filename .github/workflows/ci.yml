@@ -222,7 +222,7 @@ jobs:
       - name: Static analysis
         run: |
           set -euo pipefail
-          sources=(src/framework/src)
+          sources=(src/framework/src src/connector/src)
           if [ -d src/modules ]; then
             if find src/modules -name '*.cpp' -print -quit | grep -q .; then
               sources+=(src/modules)
@@ -238,6 +238,7 @@ jobs:
             --error-exitcode=1 --inline-suppr --suppress=missingIncludeSystem \
             --suppress='*:*third_party*' \
             -I src/framework/include -I src/framework/third_party \
+            -I src/connector/include -I src/connector/src \
             "${sources[@]}"
       - name: Unit tests (per-test timeout 120s)
         run: |
@@ -264,6 +265,101 @@ jobs:
             echo "junit.xml missing; ctest may have failed before writing it"
           fi
 
+  connector-e2e:
+    name: connector-e2e (mock writer + EVE + mock Kafka)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev
+      - name: Build probe-connector
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-connector \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPROBE_WERROR=ON \
+            -DPROBE_BUILD_TESTS=OFF
+          cmake --build build-connector --target probe-connector --parallel "$(nproc)"
+      - name: Run mock writer/EVE -> connector -> mock Kafka E2E
+        run: |
+          set -euo pipefail
+          python3 src/connector/tests/connector_e2e.py \
+            ./build-connector/probe-connector "${RUNNER_TEMP}/connector-e2e"
+
+  connector-image:
+    name: connector-image (docker build + healthcheck)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Build image
+        run: |
+          set -euo pipefail
+          docker build -f docker/connector/Dockerfile -t probe-connector:ci .
+      - name: Verify binary surface and non-root user
+        run: |
+          set -euo pipefail
+          docker run --rm probe-connector:ci --version | grep -Fq 'probe-connector'
+          docker run --rm probe-connector:ci --help | grep -Fq 'Usage: probe-connector'
+          docker run --rm --entrypoint id probe-connector:ci | grep -Fq 'uid=10001'
+      - name: Verify --check-config inside image
+        run: |
+          set -euo pipefail
+          cfg="${RUNNER_TEMP}/connector-image.json"
+          cat > "${cfg}" <<'JSON'
+          {
+            "probe_id": "probe-image",
+            "inputs": {
+              "zeek": {"socket": "/tmp/zeek-log.sock"},
+              "suricata": {"socket": "/tmp/suricata-eve.sock"}
+            },
+            "kafka": {
+              "mode": "mock",
+              "mock": {"dir": "/tmp/mock-kafka", "probe_file": "/tmp/mock-kafka.status"}
+            },
+            "control": {
+              "state_file": "/tmp/connector-state.json",
+              "socket": "/tmp/connector.ctl"
+            },
+            "health": {"port": 0}
+          }
+          JSON
+          chmod 0644 "${cfg}"
+          docker run --rm -v "${cfg}:/tmp/connector.json:ro" \
+            probe-connector:ci --check-config /tmp/connector.json
+      - name: Start container and wait for Docker healthcheck
+        run: |
+          set -euo pipefail
+          docker run -d --name probe-connector-ci probe-connector:ci
+          cleanup() {
+            docker rm -f probe-connector-ci >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          status=""
+          for _ in $(seq 1 30); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' probe-connector-ci \
+              2>/dev/null || echo missing)"
+            if [ "${status}" = "healthy" ]; then
+              break
+            fi
+            if [ "${status}" = "missing" ]; then
+              break
+            fi
+            sleep 1
+          done
+          if [ "${status}" != "healthy" ]; then
+            echo "container health status: ${status}" >&2
+            docker logs probe-connector-ci || true
+            exit 1
+          fi
+          docker stop --time 10 probe-connector-ci >/dev/null
+          echo "connector image started non-root and reported healthy"
+
   clang-tidy:
     name: clang-tidy
     runs-on: ubuntu-24.04
@@ -287,7 +383,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -d '' sources < <(
-            find src/framework/src src/modules -type f -name '*.cpp' -print0 | sort -z
+            find src/framework/src src/modules src/connector/src -type f -name '*.cpp' -print0 | sort -z
           )
           log="${RUNNER_TEMP}/clang-tidy.log"
           clang-tidy-18 -p build-tidy --warnings-as-errors='*' "${sources[@]}" \
@@ -330,6 +426,8 @@ jobs:
             --filter 'src/framework/src/' \
             --filter 'src/framework/include/' \
             --filter 'src/modules/' \
+            --filter 'src/connector/src/' \
+            --filter 'src/connector/include/' \
             --exclude '.*third_party.*' \
             --exclude '.*tests.*' \
             --txt coverage/summary.txt \
