@@ -171,6 +171,14 @@ MANGER_UI_DIR=/opt/probe-ui/ui
   占用：EventSource 对非 200 只会静默重试，所以重连前先看这两个值，或直接退回轮询；
   同一页面重开流之前先 `EventSource.close()`，否则旧流还占着名额。
 - 离线态：`probe.available=false` 时保留页面结构、显示错误码，不跳错误页。
+- 操作审计（BFF 已就绪，UI 页面待接）：`GET /api/ui/v1/audit?limit=&since_ms=&action=&result=`
+  （session 必需，GET 免 CSRF）返回 `{count, events:[{id, ts_ms, actor, method, path,
+  status, result, action, client_ip}]}`，按 `ts_ms` 倒序。`limit` 1..500（默认 100），
+  `since_ms` ≥0，`action` 1..64 字符，`result` ∈ `ok|denied|failed|error`；非法参数是
+  统一封套 `400 invalid_limit`/`invalid_since`/`invalid_argument`，未登录 401。
+  口径：只记**写**操作（GET/SSE 不在表内）；`path` 不带 query；**没有**请求体/凭据字段，
+  所以页面上不要期待能看到“改了什么值”，需要细节就看 journald。保留期 90 天。
+  `GET /settings` 的 `capabilities` 里有 `audit`，UI 按能力表渲染入口即可。
 
 ## CI
 

@@ -86,6 +86,53 @@
 > `config.revisions` / `config.rollback` 已可用，`system.restart_probe` 仍受
 > `HELPER_ALLOW_RESTART` 控制（默认关闭 → BFF 501 `helper_unsupported`）。
 
+### P1 操作审计日志（BFF 自足，已接入）
+
+| 编号 | 功能点 | 归属 | 端点 | 状态 |
+| --- | --- | --- | --- | --- |
+| F-33 | 写操作审计（谁、何时、对什么、做了什么、结果） | BFF | 写入：中间件；查询：`GET /api/ui/v1/audit` | 已实现 |
+
+口径（QA 可切片：`audit_events` 表 + `manger/app.py::audit_writes`）：
+
+- **只记写方法**（`POST`/`PUT`/`PATCH`/`DELETE`）：`GET /logs`、SSE `GET /logs/stream`
+  天然不在审计范围；`POST /auth/login`、`POST /auth/bootstrap`（含失败）明确记录。
+- 字段白名单：`ts_ms`、`actor`、`method`、`path`（**不含 query**）、`status`、
+  `client_ip`（复用 `routes/deps.py::client_ip`）、`result`、`action`。
+  **不记**请求体、Cookie、CSRF token、Authorization；不存 `detail`，所以没有夹带正文的列。
+  不复制 probe 规则真身：`path` 只是 BFF 路径名，规则内容仍在 probe 库里。
+- `actor`：请求进入时已有会话 → 管理员用户名；否则 `anonymous`；登录/bootstrap 在本请求里
+  才建立会话，成功时按刚认证成功的管理员记；logout 在删会话行之前取 actor。
+- `result`：2xx/3xx → `ok`；401/403 → `denied`；其余 4xx → `failed`；5xx → `error`。
+- 动作名（按 方法+路径 映射，未命中回 `http.<method>`）：
+
+  | 方法 | 路径 | action |
+  | --- | --- | --- |
+  | POST | `/auth/login` | `auth.login` |
+  | POST | `/auth/bootstrap` | `auth.bootstrap` |
+  | POST | `/auth/logout` | `auth.logout` |
+  | POST | `/rules` | `rules.create` |
+  | PUT | `/rules/{id}` | `rules.update` |
+  | DELETE | `/rules/{id}`、`POST /rules/delete` | `rules.delete` |
+  | POST | `/rules/import` | `rules.import` |
+  | PUT | `/config/draft` | `config.draft` |
+  | POST | `/config/validate` | `config.validate` |
+  | POST | `/config/apply` | `config.apply` |
+  | POST | `/config/revisions/{rev}/rollback` | `config.rollback` |
+  | POST | `/system/restart` | `system.restart` |
+  | POST | `/settings/password` | `settings.password` |
+  | POST | `/engines/zeek/check` | `engines.check` |
+
+- **写失败不影响原请求**：actor 解析与落库都有兜底，`append_audit` 抛错只记 `warning`，
+  响应状态码与响应体保持原样（不能因为审计把 200 变 500、把 403 吞掉）。
+- **保留期固定 90 天**（`store.AUDIT_RETENTION_S`，不做成配置项），由维护协程调用
+  `purge_audit(now - 90d)`；`audit_events` 建 `ts_ms` 索引，查询按 `ts_ms` 倒序。
+- 查询端点 `GET /api/ui/v1/audit`：session 必需（GET 免 CSRF），参数 `limit`（1..500，
+  默认 100）、`since_ms`（≥0）、`action`（1..64 字符）、`result`（`ok|denied|failed|error`），
+  非法回既有错误码 `invalid_limit`/`invalid_since`/`invalid_argument`（不新增错误码）。
+  响应 `{count, events:[{id, ts_ms, actor, method, path, status, result, action, client_ip}]}`。
+  `GET /settings` 的 `capabilities` 增加 `audit`（`available=true`，路径同上）。
+- helper 侧的审计仍走 journald（`src/helper`），本表只覆盖 BFF 自己的写操作。
+
 ### P1 日志 SSE（BFF 自足，已接入）
 
 | 编号 | 功能点 | 归属 | 端点 | 状态 |
@@ -137,7 +184,7 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
 | F-30 | 限时限额 pcap 诊断会话与导出 | probe 新增 | 放 M4 性能基线之后，避免干扰 500M/1G 验证 |
 | F-31 | 版本查询与升级 | root helper | artifact 校验 + 替换 + 重启 |
 | F-32 | 单规则命中统计 | probe 新增 | stats 只有聚合计数 |
-| F-33 | 操作审计日志 | BFF + helper | 谁在什么时候改了什么规则/配置 |
+| F-33 | 操作审计日志 | BFF + helper | 谁在什么时候改了什么规则/配置（BFF 侧已实现，见「P1 操作审计日志」；helper 侧仍走 journald） |
 | F-34 | 多管理员 / RBAC | BFF | 单管理员够用时不做 |
 
 ## UI 消费约定（前端协作）

@@ -42,6 +42,7 @@ EXPECTED_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
         ("get", "/api/ui/v1/system"),
         ("get", "/api/ui/v1/settings"),
         ("post", "/api/ui/v1/settings/password"),
+        ("get", "/api/ui/v1/audit"),
     }
 )
 

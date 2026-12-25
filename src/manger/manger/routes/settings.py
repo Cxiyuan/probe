@@ -82,6 +82,13 @@ CAPABILITIES: tuple[dict[str, Any], ...] = (
         "requires": None,
     },
     {
+        # 审计查询（T-43）：BFF 只记自己的写操作，helper 侧审计仍在 journald。
+        "id": "audit",
+        "available": True,
+        "path": "/api/ui/v1/audit",
+        "requires": None,
+    },
+    {
         "id": "pcap_diagnostics",
         "available": False,
         "path": None,
