@@ -119,7 +119,7 @@ struct ConnectorApp::Impl {
 
         state_writer = std::make_unique<StateFileWriter>(config.control.state_file);
         control =
-            std::make_unique<internal::ControlUdsServer>(config.control.control_socket, metrics,
+            std::make_unique<ControlUdsServer>(config.control.control_socket, metrics,
                                                          logger);
         if (!control->start(detail)) {
             error = detail;
@@ -273,7 +273,7 @@ struct ConnectorApp::Impl {
     std::unique_ptr<IKafkaProducer> producer;
     std::unique_ptr<IKafkaProbe> probe;
     std::unique_ptr<StateFileWriter> state_writer;
-    std::unique_ptr<internal::ControlUdsServer> control;
+    std::unique_ptr<ControlUdsServer> control;
     std::unique_ptr<StatusPublisher> status_publisher;
     ZeekEgressBridge listener;
     std::unique_ptr<EgressStateMachine> state_machine;
