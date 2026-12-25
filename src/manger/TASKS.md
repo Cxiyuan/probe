@@ -129,7 +129,13 @@
 - [x] T-3F CI 取证：`manger` workflow 全绿（`ruff` / `mypy` / `compileall` / `--check`
       冒烟 / `pytest`），265 个测试、总覆盖率 91.40%；新代码 `routes/config.py` 100%、
       `helper_client.py` 95%、`store.py` 98%。run 51751891031（push）/ 51751896658（PR）。
-- [ ] T-3A BFF `GET /logs/stream`（SSE，journald `--follow`）。
+- [x] T-3A BFF `GET /logs/stream`（SSE，journald `--follow`）：新
+      `manger/journal_stream.py`（asyncio 子进程 + 行队列 + 15s 心跳 + terminate→2s→kill
+      收尾）+ `routes/logs.py::logs_stream`；参数校验与 `/logs` 共用
+      `parse_filters`（`level`/`since`/`q`/`lines`），记录解析与严重度判定共用
+      `journal.parse_record_line` / `entry_matches_level`；journalctl 起不来在开始流之前
+      503，运行中非 0 退出补 `event: error`，客户端断开按 `request.is_disconnected()`
+      收尾。`capabilities` 增加 `logs_stream`。AC-85/AC-86。
 - [x] T-69（W7 加固，PR #88 追加）：
       1. 静态入口先归一化路径再判 API 前缀（`manger/static_ui.py::is_api_path`）：
          `/API/x`、`/./api/x`、`//api/x` 以前会落进 SPA 返回 `index.html`，现在一律

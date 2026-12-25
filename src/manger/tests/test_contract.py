@@ -38,6 +38,7 @@ EXPECTED_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
         ("put", "/api/ui/v1/rules/{rule_id}"),
         ("delete", "/api/ui/v1/rules/{rule_id}"),
         ("get", "/api/ui/v1/logs"),
+        ("get", "/api/ui/v1/logs/stream"),
         ("get", "/api/ui/v1/system"),
         ("get", "/api/ui/v1/settings"),
         ("post", "/api/ui/v1/settings/password"),

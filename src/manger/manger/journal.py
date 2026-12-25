@@ -54,6 +54,17 @@ def level_rank(name: str) -> int | None:
     return LEVEL_RANK.get(name.strip().lower())
 
 
+def entry_matches_level(level: str, min_rank: int | None) -> bool:
+    """``min_rank`` 为空表示不过滤；否则只放行不小于该严重度（数字不大于）的记录。
+
+    ``/logs`` 的批量读取与 ``/logs/stream`` 的实时流共用这一判定，避免两处口径漂移。
+    """
+
+    if min_rank is None:
+        return True
+    return LEVEL_RANK.get(level, len(PRIORITY_NAMES)) <= min_rank
+
+
 def _usec_to_iso(raw: Any) -> str:
     try:
         usec = int(str(raw), 10)
@@ -101,6 +112,36 @@ def _strip_ansi(text: str) -> str:
                 index += 1
             index += 1
     return "".join(out)
+
+
+def entry_from_record(record: Any, unit: str) -> LogEntry | None:
+    """一条 journald JSON 记录 → ``LogEntry``；非对象返回 None（调用方跳过）。"""
+
+    if not isinstance(record, dict):
+        return None
+    return LogEntry(
+        ts=_usec_to_iso(record.get("__REALTIME_TIMESTAMP")),
+        level=_priority_name(record.get("PRIORITY")),
+        unit=str(record.get("_SYSTEMD_UNIT") or record.get("SYSLOG_IDENTIFIER") or unit),
+        message=_strip_ansi(_decode_message(record.get("MESSAGE"))),
+    )
+
+
+def parse_record_line(line: str, unit: str) -> LogEntry | None:
+    """一行 stdout → ``LogEntry``。
+
+    坏 JSON、非对象、空行一律返回 None：调用方跳过这一行，绝不能让一条脏行断掉
+    整条日志流（实时流里尤其致命）。
+    """
+
+    text = line.strip()
+    if not text:
+        return None
+    try:
+        record = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return entry_from_record(record, unit)
 
 
 def build_command(unit: str, limit: int, since: str | None) -> list[str]:
@@ -152,28 +193,12 @@ def read_journal(
 
     entries: list[LogEntry] = []
     for line in (completed.stdout or "").splitlines():
-        line = line.strip()
-        if not line:
+        entry = parse_record_line(line, unit)
+        if entry is None:
             continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
+        if not entry_matches_level(entry.level, min_rank):
             continue
-        if not isinstance(record, dict):
-            continue
-        level = _priority_name(record.get("PRIORITY"))
-        if min_rank is not None:
-            rank = LEVEL_RANK.get(level, len(PRIORITY_NAMES))
-            if rank > min_rank:
-                continue
-        entries.append(
-            LogEntry(
-                ts=_usec_to_iso(record.get("__REALTIME_TIMESTAMP")),
-                level=level,
-                unit=str(record.get("_SYSTEMD_UNIT") or record.get("SYSLOG_IDENTIFIER") or unit),
-                message=_strip_ansi(_decode_message(record.get("MESSAGE"))),
-            )
-        )
+        entries.append(entry)
     if len(entries) > limit:
         entries = entries[-limit:]
     return entries

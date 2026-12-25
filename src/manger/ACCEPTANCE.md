@@ -156,7 +156,7 @@
 | AC-79 | helper 不在线 → `503 helper_unavailable`（detail.socket）；超时 → `504 helper_timeout`（按 `MANGER_HELPER_TIMEOUT_S`，不是默认 10s）；非法帧/断连 → `502 helper_error`；客户端另测请求/响应帧上限与未登记动作 | `test_helper_offline_maps_to_503`、`test_helper_timeout_maps_to_504`、`test_helper_garbage_response_maps_to_502`、`test_helper_dropped_connection_maps_to_502`、`tests/test_helper_client.py` |
 | AC-80 | `capabilities` 中 `view_config/edit_config/apply_config/restart_probe` 均 `available=true` 且给出 BFF 路径（helper 依赖由运行时 503 表达） | `tests/test_settings_api.py::test_settings_capability_matrix` |
 | AC-81 | `POST /system/restart` 透传 helper `{unit,exit_code,stderr_tail}`；helper `unsupported` → `501 helper_unsupported` 且 message 保留开关说明 | `test_restart_probe_passthrough`、`test_restart_unsupported_maps_to_501` |
-| AC-82 | `GET /config` 从 overview 移到 `routes/config.py` 后契约不变（仍透传 `config/effective`），OpenAPI 中只注册一次，总操作数 30 | `test_effective_config_passthrough`、`tests/test_contract.py::test_openapi_has_p0_endpoints` |
+| AC-82 | `GET /config` 从 overview 移到 `routes/config.py` 后契约不变（仍透传 `config/effective`），OpenAPI 中只注册一次（总操作数 31，含 `GET /logs/stream`） | `test_effective_config_passthrough`、`tests/test_contract.py::test_openapi_has_p0_endpoints` |
 
 ## L. W7 加固（静态托管的 API 前缀 + helper 语义对齐）
 
@@ -164,3 +164,10 @@
 | --- | --- | --- |
 | AC-83 | 静态托管对 API 前缀做路径归一化（折叠空段/`.`、首段大小写不敏感）：`/API/x`、`/./api/x`、`//api/x` 一律 JSON `404 not_found`，不得回 `index.html`；全小写 `/api/**` 的路由排除、307/405、未知路径 404 语义不变；普通 SPA 路径（`/rules`）与 `assets/*` 仍正常 | `test_api_lookalike_paths_are_json_404`、`test_api_lookalike_never_reads_index_from_disk`、`test_is_api_path_normalises_before_comparing`、`test_spa_paths_survive_api_normalisation`、`test_unknown_api_path_is_json_404`、`test_spa_fallback_serves_index` |
 | AC-84 | 配置路由兼容 helper 的两个边界语义：`expected_revision=""`（目标不存在）只省略不送空串（两代 helper 都接受的唯一写法），非空值原样透传；恰 48 KiB 正文能过 BFF 闸门与 helper 帧/内容上限，helper 的 `max_content_bytes` 小于 1 MiB 时其 `invalid_content` 映射成 `400 invalid_draft`（带 `detail.helper_code`） | `test_apply_omits_empty_expected_revision`、`test_apply_forwards_nonempty_expected_revision_verbatim`、`test_boundary_draft_passes_helper_frame_and_content_gates`、`test_helper_content_limit_maps_to_invalid_draft` |
+
+## M. W8 日志 SSE（T-3A）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-85 | `GET /api/ui/v1/logs/stream` 鉴权与参数与 `GET /logs` 同口径：未登录 `401 unauthenticated`（GET 免 CSRF）；`lines` 允许 1..`MANGER_LOG_LIMIT_MAX`（默认 50），越界 `400 invalid_limit`；未知 `level`/空或超 128 字符的 `q` → `400 invalid_argument`；非法 `since` → `400 invalid_since`。校验顺序与错误码不因“这是流式端点”而放宽 | `tests/test_logs.py::test_logs_stream_requires_session`、`test_logs_stream_bad_params` |
+| AC-86 | SSE 行为：响应头 `text/event-stream` + `Cache-Control: no-cache` + `X-Accel-Buffering: no`；每条命中日志一个 `data: {ts,level,unit,message}` 帧（与 `/logs` 的 entry 同构，单行 JSON）；`level` 严重度与 `q` 子串（message/unit，大小写不敏感）在 BFF 侧过滤，坏 JSON 行跳过不断流；无数据时按心跳周期发 `: ping`（生产 15s，可注入）；journalctl 缺失/启动失败在**开始发送流之前** `503 logs_unavailable`，运行中非 0 退出补发 `event: error` + 同构错误封套后关闭；客户端断开或被取消时 terminate → 2s → kill 回收子进程（`create_subprocess_exec`，参数只从白名单拼，不走 shell） | `tests/test_journal_stream.py`、`tests/test_logs.py::test_logs_stream_returns_sse`、`test_logs_stream_unavailable` |

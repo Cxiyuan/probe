@@ -93,7 +93,7 @@ MANGER_UI_DIR=/opt/probe-ui/ui
 | 登录/首次初始化 | `/login`    | 已实现（口令 + bootstrap token）                     |
 | 概览            | `/`         | 已实现（离线态、5s 轮询、15m 趋势、系统/采样器信息） |
 | 规则            | `/rules`    | 已实现（列表/筛选/增删改/批量/导入导出）             |
-| 日志            | `/logs`     | 已实现（level/since/q/limit + 503 降级）             |
+| 日志            | `/logs`     | 已实现（level/since/q/limit + 503 降级；实时尾随端点已就绪） |
 | 设置            | `/settings` | 已实现（只读参数 + capabilities + 改口令）           |
 | 配置            | `/config`   | 已实现（草稿/校验/应用/历史版本/回滚/重启，需 helper） |
 
@@ -138,6 +138,12 @@ MANGER_UI_DIR=/opt/probe-ui/ui
   待 BFF 可在 CI 启动后改为 `openapi-typescript` 生成并做漂移检查。
 - 会话：HttpOnly Cookie + `X-CSRF-Token`；CSRF token 只存内存，不落 localStorage。
 - 轮询：概览 5s；后续接入 `?since_ms=` 与 `cached` 语义复用上次数据。
+- 日志实时尾随（可选，BFF 已就绪）：`GET /api/ui/v1/logs/stream` 是 SSE，参数与
+  `GET /logs` 同口径（`level`/`since`/`q`/`lines`，默认回放 50 行）。每条命中日志是
+  `data: {"ts","level","unit","message"}`；无数据 15s 一条 `: ping`；运行中失败是
+  `event: error` + 与错误封套同构的 `data`，客户端应在收到后重连或退回轮询。
+  日志页接“实时尾随”开关时用 `EventSource` + Cookie 即可（GET 不需要 CSRF），
+  未登录会得到普通 JSON `401`，先渲染登录态再连流。
 - 离线态：`probe.available=false` 时保留页面结构、显示错误码，不跳错误页。
 
 ## CI

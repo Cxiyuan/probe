@@ -86,6 +86,17 @@
 > `config.revisions` / `config.rollback` 已可用，`system.restart_probe` 仍受
 > `HELPER_ALLOW_RESTART` 控制（默认关闭 → BFF 501 `helper_unsupported`）。
 
+### P1 日志 SSE（BFF 自足，已接入）
+
+| 编号 | 功能点 | 归属 | 端点 | 状态 |
+| --- | --- | --- | --- | --- |
+| F-24 | 日志 SSE 流（`journalctl --follow`，15s 心跳，断连即回收子进程） | BFF | `GET /api/ui/v1/logs/stream` | 已实现 |
+
+参数与 `GET /logs` 完全同口径（`level`/`since`/`q`/`lines`），只是把「一次性读取」
+换成「先回放 `lines` 行再尾随」。降级也同口径：journalctl 起不来时**在开始发送流之前**
+返回 `503 logs_unavailable`；运行中非 0 退出发一条 `event: error` 再关闭，
+不会假装流还在。
+
 ### P1 配置写路径（root helper v2，BFF 已接入）
 
 | 编号 | 功能点 | 归属 | 端点 | 状态 |
