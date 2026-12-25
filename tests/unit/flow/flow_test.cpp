@@ -234,7 +234,7 @@ void test_bidirectional_flow() {
     probe::FlowConfig config;
     Harness harness(config);
     CHECK_TRUE(harness.flow != nullptr);
-    harness.publish({make_rule("10.0.0.1", "any", 443, probe::kTcpProto)});
+    harness.publish({make_rule("10.0.0.1/32", "any", 443, probe::kTcpProto)});
 
     const std::vector<std::uint8_t> forward =
         build_frame(tcp_flow(0x0A000001u, 0x08080808u, 40000, 443));
@@ -258,7 +258,7 @@ void test_bidirectional_flow() {
     // 反向首包也能建流；正向包随后命中同一条流。
     Harness reverse_first(config);
     CHECK_TRUE(reverse_first.flow != nullptr);
-    reverse_first.publish({make_rule("10.0.0.1", "any", 443, probe::kTcpProto)});
+    reverse_first.publish({make_rule("10.0.0.1/32", "any", 443, probe::kTcpProto)});
     reverse_first.classify(reverse);
     CHECK_EQ(reverse_first.captured.forwarded.size(), static_cast<std::size_t>(1));
     reverse_first.classify(forward);
@@ -270,7 +270,7 @@ void test_bidirectional_flow() {
     // 则按“包源端口 == dst_port”的交换五元组评估命中）。
     Harness dst_rule(config);
     CHECK_TRUE(dst_rule.flow != nullptr);
-    dst_rule.publish({make_rule("any", "10.0.0.1", 443, probe::kTcpProto)});
+    dst_rule.publish({make_rule("any", "10.0.0.1/32", 443, probe::kTcpProto)});
     const std::vector<std::uint8_t> to_server =
         build_frame(tcp_flow(0x08080808u, 0x0A000001u, 40000, 443));
     const std::vector<std::uint8_t> from_server =
@@ -284,7 +284,7 @@ void test_bidirectional_flow() {
     // 服务端侧规则的交换五元组回程也能作为首包建流。
     Harness dst_reverse_first(config);
     CHECK_TRUE(dst_reverse_first.flow != nullptr);
-    dst_reverse_first.publish({make_rule("any", "10.0.0.1", 443, probe::kTcpProto)});
+    dst_reverse_first.publish({make_rule("any", "10.0.0.1/32", 443, probe::kTcpProto)});
     dst_reverse_first.classify(from_server);
     dst_reverse_first.classify(to_server);
     CHECK_EQ(dst_reverse_first.captured.forwarded.size(), static_cast<std::size_t>(2));
@@ -505,7 +505,7 @@ void test_internal_error_policies() {
 void test_icmp_non_ipv4_malformed_and_empty_rules() {
     Harness harness;
     CHECK_TRUE(harness.flow != nullptr);
-    harness.publish({make_rule("10.0.0.1", "any", probe::kAnyPort, probe::kAnyProto)});
+    harness.publish({make_rule("10.0.0.1/32", "any", probe::kAnyPort, probe::kAnyProto)});
 
     FrameSpec icmp_request;
     icmp_request.src = 0x0A000001u;
@@ -574,7 +574,7 @@ void test_icmp_non_ipv4_malformed_and_empty_rules() {
 void test_vlan_flow_identity() {
     Harness harness;
     CHECK_TRUE(harness.flow != nullptr);
-    harness.publish({make_rule("10.0.0.1", "any", 443, probe::kTcpProto)});
+    harness.publish({make_rule("10.0.0.1/32", "any", 443, probe::kTcpProto)});
 
     FrameSpec untagged = tcp_flow(0x0A000001u, 0x08080808u, 40000, 443);
     FrameSpec vlan100 = untagged;
@@ -599,7 +599,7 @@ void test_vlan_flow_identity() {
 void test_ifindex_flow_identity() {
     Harness harness;
     CHECK_TRUE(harness.flow != nullptr);
-    harness.publish({make_rule("10.0.0.1", "any", 443, probe::kTcpProto)});
+    harness.publish({make_rule("10.0.0.1/32", "any", 443, probe::kTcpProto)});
 
     const std::vector<std::uint8_t> forward =
         build_frame(tcp_flow(0x0A000001u, 0x08080808u, 40000, 443));

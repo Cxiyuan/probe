@@ -306,11 +306,11 @@ private:
             // 拼接失败也要继续完成审计与策略动作。
             (void)0;
         }
-        std::int64_t now_ms = steady_millis();
+        std::int64_t now_ms = 0;
         try {
             now_ms = monotonic_millis();
         } catch (...) {
-            (void)0;
+            now_ms = steady_millis();
         }
         log_rate_limited(internal_log_, LogLevel::kError, message, now_ms);
         emit(frame, fail_open, callbacks);

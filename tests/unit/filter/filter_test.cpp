@@ -464,7 +464,7 @@ void test_bidirectional_matches(probe::IFilter& filter) {
 
     // dst_ip 约束（客户端任意）：回程包按“包源端口 == dst_port”命中。
     std::vector<probe::Rule> dst_rules;
-    dst_rules.push_back(make_rule("any", "10.0.0.1", 443, probe::kTcpProto));
+    dst_rules.push_back(make_rule("any", "10.0.0.1/32", 443, probe::kTcpProto));
     std::shared_ptr<const probe::FilterSnapshot> dst_snapshot =
         build_snapshot(filter, dst_rules);
     FrameSpec to_server;
@@ -508,7 +508,7 @@ void test_bidirectional_matches(probe::IFilter& filter) {
 
     // ICMP 无端口：只可能命中 any 端口/协议规则；回程同样按 IP 交换评估。
     std::vector<probe::Rule> icmp_rules;
-    icmp_rules.push_back(make_rule("10.0.0.1", "any", probe::kAnyPort, probe::kAnyProto));
+    icmp_rules.push_back(make_rule("10.0.0.1/32", "any", probe::kAnyPort, probe::kAnyProto));
     std::shared_ptr<const probe::FilterSnapshot> icmp_snapshot =
         build_snapshot(filter, icmp_rules);
     FrameSpec icmp_request;
