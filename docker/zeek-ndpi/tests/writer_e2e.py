@@ -493,8 +493,15 @@ def find_conn_by_port(records, port):
         if not isinstance(envelope, dict) or envelope.get("event_type") != "zeek.conn":
             continue
         for name, view in views(envelope):
-            ident = view.get("id")
-            if isinstance(ident, dict) and ident.get("orig_p") == port:
+            # Zeek's JSON formatter flattens nested records into dotted field
+            # names ("id.orig_p"), while a future OCSF mapper may use a nested
+            # "id" object. Accept both shapes.
+            orig_port = view.get("id.orig_p")
+            if orig_port is None:
+                ident = view.get("id")
+                if isinstance(ident, dict):
+                    orig_port = ident.get("orig_p")
+            if orig_port == port:
                 return name, view, envelope
     return None, None, None
 
@@ -796,6 +803,9 @@ def main():
               "connector health is not A before the pcap run")
 
         zeek_log = docker.run_pcap(uid, gid)
+        for line in zeek_log.splitlines():
+            if "PROBE_UDS" in line:
+                log("pcap zeek: " + line)
         check("PROBE::UDSWriter plugin loaded" in zeek_log,
               "writer plugin did not load:\n%s" % zeek_log)
         for stream in ROUTED_STREAMS:

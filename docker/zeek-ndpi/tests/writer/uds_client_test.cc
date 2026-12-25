@@ -85,10 +85,12 @@ TEST_CASE(client_delivers_and_reconnects_with_seq_reset) {
             test::require_eq(first.seq, std::uint64_t{1}, "conn1 first seq");
             test::require_eq(first.stream, std::string("conn"), "conn1 first stream");
             test::require_eq(first.payload, p1, "conn1 first payload");
+            // ACK p1 before the test enqueues p2; the test waits for this ACK
+            // before producing the second record.
+            test::send_ack(fd, 1, 77);
             const test::Request second = test::read_request(fd);
             test::require_eq(second.seq, std::uint64_t{2}, "conn1 second seq");
             test::require_eq(second.payload, p2, "conn1 second payload");
-            test::send_ack(fd, 1, 77);
             test::send_ack(fd, 2, 77);
             test::sleep_ms(200);
             return;
