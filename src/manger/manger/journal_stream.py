@@ -93,7 +93,7 @@ def build_follow_command(unit: str, lines: int, since: str | None) -> list[str]:
     """拼 ``journalctl --follow`` 命令。
 
     参数只从白名单拼：``unit`` 来自配置、``lines`` 已做范围校验、``since`` 已过
-    ``validate_since``。全程不进 shell（CI 特权门禁也会扫 ``shell=True``）。
+    ``validate_since``。直接 exec 数组，不经过 shell 解释器。
     """
 
     command = [
