@@ -126,6 +126,9 @@
       rollback revision 格式与 `detail.applied` 语义。
 - [x] T-3E 能力矩阵：`view_config/edit_config/apply_config/restart_probe` 均
       `available=true` 并给出 BFF 路径（helper 不在线由端点 503 表达）。
+- [x] T-3F CI 取证：`manger` workflow 全绿（`ruff` / `mypy` / `compileall` / `--check`
+      冒烟 / `pytest`），265 个测试、总覆盖率 91.40%；新代码 `routes/config.py` 100%、
+      `helper_client.py` 95%、`store.py` 98%。run 51751891031（push）/ 51751896658（PR）。
 - [ ] T-3A BFF `GET /logs/stream`（SSE，journald `--follow`）。
 
 ## T.6 探针侧状态（外部依赖，不在本分支实现）
