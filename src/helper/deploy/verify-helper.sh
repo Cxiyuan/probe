@@ -834,6 +834,15 @@ normalize_path_token() {
     printf '%s' "$token"
 }
 
+# 含 .. 段的路径一律不参与“信任根边界”判断：词法折叠后才能看到真实落点，
+# 直接拒绝比猜测上游 systemd 如何归一化更安全（S3 follow-up）。
+token_has_parent_segment() {
+    case "$1" in
+        ..|../*|*/..|*/../*) return 0 ;;
+    esac
+    return 1
+}
+
 # 把一整个 ReadWritePaths 值（可能多 token）摊成“一行一个归一化路径”。
 rw_tokens() {
     local token
@@ -976,6 +985,10 @@ state_dir_conflict() {
     token=$(normalize_path_token "$1")
     STATE_CONFLICT_REASON=""
     [ -n "$token" ] || return 1
+    if token_has_parent_segment "$token"; then
+        STATE_CONFLICT_REASON="包含 .. 路径段（必须先词法折叠/拒绝）"
+        return 0
+    fi
     case "$token" in
         "$RELEASES_DIR_PROTOCOL"|"$RELEASES_DIR_PROTOCOL"/*) return 1 ;;
     esac
@@ -1036,7 +1049,9 @@ assert_readwrite_paths() {
     done < <(rw_tokens "$expected")
     while IFS= read -r token; do
         [ -n "$token" ] || continue
-        if ! rw_has_path "$expected" "$token"; then
+        if token_has_parent_segment "$token"; then
+            extra="$extra $token(..)"
+        elif ! rw_has_path "$expected" "$token"; then
             extra="$extra $token"
         fi
     done < <(rw_tokens "$actual")
@@ -2048,6 +2063,8 @@ run_self_test() {
 /var/lib/probe-helper/updates|yes
 /var/lib/probe-helper/releases|no
 /var/lib/probe-helper/releases/abc123|no
+/var/lib/probe-helper/releases/../updates|yes
+/usr/local/bin/../lib|yes
 /var|yes
 /|yes
 /usr/local/bin|no
