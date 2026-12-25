@@ -1,19 +1,22 @@
 /**
- * 前端消费的 BFF 类型（T-50：契约唯一来源是生成 schema）。
+ * 前端消费的 BFF 类型（T-50 / W16：契约唯一来源是生成 schema）。
  *
  * - 请求体：直接取生成契约的 `components["schemas"]`（`SchemaOf<...>`），BFF 改字段
  *   会让调用点编译失败；
- * - 响应体：`SchemaOr<operation, UI 侧投影>`。BFF 目前没有为任何端点声明
- *   `response_model`，生成类型里所有 2xx 响应都没有字段（`{[key: string]: unknown}`
- *   或 `unknown`），所以现在回落到下面的「投影」；一旦 BFF 补上模型就自动改用生成类型，字段差异会立刻
- *   在 typecheck 里暴露，而不是静默漂移。投影只是为了这段过渡期存在，不要往里加
- *   契约里没有的字段。
+ * - 响应体（已建模端点）：BFF 声明了 `response_model` 的端点直接派生
+ *   `OpOk<operation>` —— `/auth/*`、`/overview`、`/config/draft|validate|apply|
+ *   revisions|rollback`。这些端点没有 UI 侧投影，字段改名/改类型会立刻在 typecheck
+ *   里暴露。
+ * - 响应体（未建模端点）：`/settings`、`/rules*`、`/logs`、`/stats/history`、
+ *   `GET /config`、`/system/restart` 的 2xx 仍是自由 dict（`unknown` 或
+ *   `{[key: string]: unknown}`），继续用 `SchemaOr<operation, UI 侧投影>` 回落到下面
+ *   的手写投影；BFF 补模型后 `SchemaOr` 会自动切到生成类型，投影随之作废。
  * - 错误封套：`errors.py` 冻结的 `{"error": {...}}`，OpenAPI 里没有对应 schema
  *   （只有 422 的 `HTTPValidationError`），只能手写。
  *
  * 路径与端点名的派生见 `./contract`（`ApiPath`、`OpOk`、`SchemaOf`…）。
  */
-import type { SchemaOf, SchemaOr } from "./contract"
+import type { OpOk, SchemaOf, SchemaOr } from "./contract"
 
 export type {
   ApiPath,
@@ -36,19 +39,21 @@ export interface ApiErrorEnvelope {
 
 // ——— 会话 ———
 
-/** UI 侧投影：`GET /auth/session`（BFF 返回裸 dict）。 */
-export interface SessionProjection {
-  authenticated: boolean
-  username: string | null
-  csrf_token: string | null
-  expires_at: number | null
-  phase: string
-}
+/**
+ * `GET /auth/session`：契约里的 `SessionResponse`（`expires_at` 是 Unix 秒，`phase`
+ * 只在真会话里有值，匿名态/logout 的字段存在但为 null）。
+ */
+export type SessionResponse = OpOk<"session_info_api_ui_v1_auth_session_get">
 
-export type SessionResponse = SchemaOr<
-  "session_info_api_ui_v1_auth_session_get",
-  SessionProjection
->
+/** `POST /auth/login`：与 `GET /auth/session` 共用契约模型。 */
+export type LoginResponse = OpOk<"login_api_ui_v1_auth_login_post">
+
+/** `POST /auth/bootstrap`：与 `GET /auth/session` 共用契约模型。 */
+export type BootstrapResponse =
+  OpOk<"bootstrap_api_ui_v1_auth_bootstrap_post">
+
+/** `POST /auth/logout`：登出后返回匿名会话。 */
+export type LogoutResponse = OpOk<"logout_api_ui_v1_auth_logout_post">
 
 /** UI 侧投影：`POST /settings/password`（改口令后重发会话，多一个撤销计数）。 */
 export interface PasswordChangeProjection {
@@ -66,6 +71,11 @@ export type PasswordChangeResponse = SchemaOr<
 
 // ——— 概览 ———
 
+/**
+ * 探针子对象视图：契约里 `OverviewResponse.probe` 的 `health`/`engines`/`stats`/
+ * `error` 仍是 `{[key: string]: unknown}`（BFF 还没给这几块建模），概览页用这些视图
+ * 读取已知字段。等 BFF 补上子模型，页面改为直接读生成类型并删掉这里。
+ */
 export interface Counter {
   packets: number
   bytes: number
@@ -125,71 +135,14 @@ export interface HealthPayload {
   uptime_ms?: number
 }
 
-export interface SystemUnit {
-  unit: string
-  active_state: string
-  sub_state: string
-  main_pid: number
-  restarts: number
-  exec_main_start: string
-}
-
-export interface SystemProcess {
-  pid: number
-  state: string
-  threads: number
-  rss_bytes: number
-}
-
-export interface SystemState {
-  unit: SystemUnit | null
-  process: SystemProcess | null
-  degraded: boolean
-}
-
-export interface SamplerState {
-  interval_s: number
-  retention_s: number
-  samples: number
-  errors: number
-  last_ts_ms: number | null
-  persist_retention_s: number
-  persist_errors: number
-}
-
 export interface ProbeErrorInfo {
   code: string
   message: string
   upstream_status?: number
 }
 
-/** UI 侧投影：`GET /overview`。 */
-export interface OverviewProjection {
-  generated_at_ms: number
-  cached: boolean
-  bff: {
-    version: string
-    phase: string
-    contract: string
-    uptime_s: number
-  }
-  probe: {
-    available: boolean
-    base_url: string
-    unit: string
-    health: HealthPayload | null
-    engines: EnginesPayload | null
-    stats: StatsPayload | null
-    error: ProbeErrorInfo | null
-  }
-  system: SystemState
-  sampler: SamplerState
-}
-
-export type OverviewResponse = SchemaOr<
-  "overview_api_ui_v1_overview_get",
-  OverviewProjection
->
+/** `GET /overview`：契约里的 `OverviewResponse`（system/sampler 也已是具名模型）。 */
+export type OverviewResponse = OpOk<"overview_api_ui_v1_overview_get">
 
 // ——— 历史采样 ———
 
@@ -391,65 +344,27 @@ export type EffectiveConfigResponse = SchemaOr<
   EffectiveConfigProjection
 >
 
-/** UI 侧投影：`GET /config/draft` 与 `PUT /config/draft` 的响应。 */
-export interface ConfigDraftProjection {
-  revision: string
-  sha256: string
-  size: number
-  created_at: string | number
-  content: string
-}
+/** `GET`/`PUT /config/draft` 的响应：契约里的 `DraftResponse`（`created_at` 是 epoch 毫秒）。 */
+export type ConfigDraft = OpOk<"read_draft_api_ui_v1_config_draft_get">
 
-export type ConfigDraft = SchemaOr<
-  "read_draft_api_ui_v1_config_draft_get",
-  ConfigDraftProjection
->
+/** `POST /config/validate`：probe 拒绝也是 200，用 `valid=false` 表达。 */
+export type ConfigValidationResult =
+  OpOk<"validate_config_api_ui_v1_config_validate_post">
 
-/** UI 侧投影：`POST /config/validate`。 */
-export interface ConfigValidationProjection {
-  revision: string
-  valid: boolean
-  exit_code: number
-  stderr_tail: string
-}
+/** `POST /config/apply` 的响应。 */
+export type ConfigApplyResult =
+  OpOk<"apply_config_api_ui_v1_config_apply_post">
 
-export type ConfigValidationResult = SchemaOr<
-  "validate_config_api_ui_v1_config_validate_post",
-  ConfigValidationProjection
->
+/** `POST /config/revisions/{revision}/rollback` 的响应（多一个 `rolled_back_from`）。 */
+export type ConfigRollbackResult =
+  OpOk<"rollback_config_api_ui_v1_config_revisions__revision__rollback_post">
 
-/** UI 侧投影：`POST /config/apply` 与 `POST /config/revisions/{revision}/rollback`。 */
-export interface ConfigApplyProjection {
-  path: string
-  revision: string
-  previous_revision: string | null
-  backup: string | null
-  restarted: boolean
-  draft_revision: string | null
-  rolled_back_from?: string
-}
+/** 历史版本条目：契约里的 `RevisionEntry`（`GET /config/revisions` 的数组元素）。 */
+export type ConfigRevision = SchemaOf<"RevisionEntry">
 
-export type ConfigApplyResult = SchemaOr<
-  "apply_config_api_ui_v1_config_apply_post",
-  ConfigApplyProjection
->
-
-export interface ConfigRevision {
-  revision: string
-  size: number
-  created_at: string | number
-}
-
-/** UI 侧投影：`GET /config/revisions`。 */
-export interface ConfigRevisionsProjection {
-  revisions: ConfigRevision[]
-  active: string | null
-}
-
-export type ConfigRevisionsResponse = SchemaOr<
-  "list_revisions_api_ui_v1_config_revisions_get",
-  ConfigRevisionsProjection
->
+/** `GET /config/revisions`：备份列表（新→旧）+ 当前生效 revision。 */
+export type ConfigRevisionsResponse =
+  OpOk<"list_revisions_api_ui_v1_config_revisions_get">
 
 /** UI 侧投影：`POST /system/restart`。 */
 export interface SystemRestartProjection {

@@ -31,7 +31,7 @@ export function RequireAuth({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (session.data) {
-      setCsrfToken(session.data.csrf_token)
+      setCsrfToken(session.data.csrf_token ?? null)
     }
   }, [session.data])
 

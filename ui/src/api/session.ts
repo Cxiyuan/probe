@@ -1,7 +1,14 @@
 import { useQuery } from "@tanstack/react-query"
 
 import { apiFetch, setCsrfToken } from "./client"
-import type { BootstrapInput, LoginInput, SessionResponse } from "./types"
+import type {
+  BootstrapInput,
+  BootstrapResponse,
+  LoginInput,
+  LoginResponse,
+  LogoutResponse,
+  SessionResponse,
+} from "./types"
 
 export const sessionQueryKey = ["session"] as const
 
@@ -19,14 +26,15 @@ export function useSessionQuery() {
 }
 
 export function applySession(session: SessionResponse): SessionResponse {
-  setCsrfToken(session.csrf_token)
+  // 契约里 `csrf_token` 可空（匿名态），运行时统一归一成 null。
+  setCsrfToken(session.csrf_token ?? null)
   return session
 }
 
-export async function login(password: string): Promise<SessionResponse> {
+export async function login(password: string): Promise<LoginResponse> {
   const body: LoginInput = { password }
   return applySession(
-    await apiFetch<SessionResponse>("/auth/login", {
+    await apiFetch<LoginResponse>("/auth/login", {
       method: "POST",
       body,
     })
@@ -36,10 +44,10 @@ export async function login(password: string): Promise<SessionResponse> {
 export async function bootstrap(
   token: string,
   password: string
-): Promise<SessionResponse> {
+): Promise<BootstrapResponse> {
   const body: BootstrapInput = { token, password }
   return applySession(
-    await apiFetch<SessionResponse>("/auth/bootstrap", {
+    await apiFetch<BootstrapResponse>("/auth/bootstrap", {
       method: "POST",
       body,
     })
@@ -47,6 +55,6 @@ export async function bootstrap(
 }
 
 export async function logout(): Promise<void> {
-  await apiFetch<{ authenticated: boolean }>("/auth/logout", { method: "POST" })
+  await apiFetch<LogoutResponse>("/auth/logout", { method: "POST" })
   setCsrfToken(null)
 }

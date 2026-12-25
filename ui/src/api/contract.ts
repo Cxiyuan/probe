@@ -10,11 +10,11 @@
  * - 请求体：`SchemaOf<"DraftBody">`（`components["schemas"]`）；
  * - 响应体：`OpOk<"overview_api_ui_v1_overview_get">`（`operations[...].responses`）。
  *
- * 现状：BFF 目前没有为任何端点声明 `response_model`，所有 2xx 响应在生成类型里都退化成
- * `{ [key: string]: unknown }`。因此 `types.ts` 的响应类型统一写成
- * `SchemaOr<"<operation>", <UI 侧投影>>`：现在回落到投影，BFF 一旦补上模型就自动改用
- * 生成类型，字段对不上会立刻让 typecheck 失败（而不是静默漂移）。补模型属于
- * `src/manger` 的范围，不在前端改。
+ * 现状：关键端点（`/auth/*`、`/overview`、`/config/draft|validate|apply|revisions|
+ * rollback`）已有 `response_model`，`types.ts` 直接派生 `OpOk<operation>`；其余端点的
+ * 2xx 仍是自由 dict，继续用 `SchemaOr<"<operation>", <UI 侧投影>>` 回落到手写投影。
+ * BFF 一旦补上模型，`SchemaOr` 会自动改用生成类型，字段对不上会立刻让 typecheck
+ * 失败（而不是静默漂移）。补模型属于 `src/manger` 的范围，不在前端改。
  */
 import type {
   components as Components,

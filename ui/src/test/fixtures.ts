@@ -119,7 +119,8 @@ export const configDraftFixture: ConfigDraft = {
   revision: "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
   sha256: "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
   size: 168,
-  created_at: "2026-12-25T10:00:00Z",
+  // 契约里 `DraftResponse.created_at` 是 epoch 毫秒（历史版本才是 ISO 字符串）。
+  created_at: 1_798_192_800_000,
   content: JSON.stringify(configDocument, null, 2),
 }
 

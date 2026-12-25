@@ -4,9 +4,11 @@ import { setupWorker } from "msw/browser"
 import { API_PREFIX } from "@/api/contract"
 import type { MockApiPath } from "@/api/contract"
 import type {
+  ConfigApplyResult,
   ConfigDraft,
   ConfigRevision,
   ConfigRevisionsResponse,
+  ConfigRollbackResult,
   ConfigValidationResult,
   EffectiveConfigResponse,
   HistoryResponse,
@@ -731,7 +733,8 @@ export const worker = setupWorker(
       revision,
       sha256: revision,
       size: configByteSize(normalized),
-      created_at: new Date().toISOString(),
+      // 契约里 `DraftResponse.created_at` 是 epoch 毫秒。
+      created_at: Date.now(),
       content: normalized,
     }
     configDraft = draft
@@ -828,7 +831,7 @@ export const worker = setupWorker(
       })
       configActive = draft.revision
     }
-    return HttpResponse.json({
+    return HttpResponse.json<ConfigApplyResult>({
       path: "/xbits/etc/probe.json",
       revision: configActive,
       previous_revision: previous,
@@ -863,13 +866,12 @@ export const worker = setupWorker(
       const body = await parseBody<{ restart?: boolean }>(request)
       const previous = configActive
       configActive = target.revision
-      return HttpResponse.json({
+      return HttpResponse.json<ConfigRollbackResult>({
         path: "/xbits/etc/probe.json",
         revision: target.revision,
         previous_revision: previous,
         backup: `/xbits/etc/probe.json.bak.${previous.slice(0, 12)}`,
         restarted: body.restart === true,
-        draft_revision: configDraft?.revision ?? null,
         rolled_back_from: previous,
       })
     }
