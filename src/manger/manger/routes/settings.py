@@ -74,6 +74,13 @@ CAPABILITIES: tuple[dict[str, Any], ...] = (
         "requires": None,
     },
     {
+        # 日志页可接“实时尾随”：SSE 长连接，鉴权与过滤口径同 GET /logs。
+        "id": "logs_stream",
+        "available": True,
+        "path": "/api/ui/v1/logs/stream",
+        "requires": None,
+    },
+    {
         "id": "pcap_diagnostics",
         "available": False,
         "path": None,
