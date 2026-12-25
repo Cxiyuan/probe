@@ -180,6 +180,9 @@
       断言 2xx 是 `$ref` → `components.schemas`、`properties` 非空、不是整段
       `additionalProperties`，并锁模型名（UI 生成类型依赖）。
       本轮不做全量 31 个操作建模，也不碰 rules/logs/settings/system 与 `ui/`。
+      305 个测试、总覆盖率 93.39%（新增 `manger/schemas.py` 100%、
+      `tests/test_openapi_models.py` 5 条），ruff/mypy/compileall/`--check` 冒烟全过，
+      run 51784257325（push）/ 51784262221（PR），head `c7f2a3a`，PR #101。
 
 ## T.6 探针侧状态（外部依赖，不在本分支实现）
 
