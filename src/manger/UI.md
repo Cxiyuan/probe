@@ -134,8 +134,9 @@ MANGER_UI_DIR=/opt/probe-ui/ui
 
 ## 契约与数据
 
-- 唯一契约：BFF `GET /api/ui/v1/openapi.json`；当前 `src/api/types.ts` 为手写子集，
-  待 BFF 可在 CI 启动后改为 `openapi-typescript` 生成并做漂移检查。
+- 唯一契约：BFF `GET /api/ui/v1/openapi.json` → `npm run sync:openapi` 生成
+  `src/api/schema.d.ts`；CI `openapi-contract` 做漂移检查。路径/请求体/422 从生成类型派生
+  （`src/api/contract.ts`），响应体用 `SchemaOr<端点, 投影>` 等 BFF 补 `response_model` 后收窄。
 - 会话：HttpOnly Cookie + `X-CSRF-Token`；CSRF token 只存内存，不落 localStorage。
 - 轮询：概览 5s；后续接入 `?since_ms=` 与 `cached` 语义复用上次数据。
 - 日志实时尾随（可选，BFF 已就绪）：`GET /api/ui/v1/logs/stream` 是 SSE，参数与

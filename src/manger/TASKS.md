@@ -172,7 +172,11 @@
 - [x] T-53 五个闭环的契约就绪（owner 定稿）：登录 → 概览 → 规则 → 日志 → 设置。
       设置页只用 `GET /settings` 渲染，能力未开放项必须显示 `requires` 而不是灰按钮。
 
-- [ ] T-50 `GET /api/ui/v1/openapi.json` 作为前端唯一契约来源（已就绪，随代码演进）。
+- [x] T-50 OpenAPI 作为前端契约来源：`ui/src/api/schema.d.ts` 由 BFF 生成，`openapi-contract`
+      job 做漂移门禁；路径、请求体与 422 错误体全部从生成类型派生（`ui/src/api/contract.ts`），
+      `apiFetch` 的 path 收紧为契约白名单。响应体暂用 `SchemaOr<端点, 投影>` 兜底：BFF 尚未声明
+      Pydantic `response_model`，OpenAPI 的 2xx 响应多为 `{[k: string]: unknown}`；补模型后
+      删除 `types.ts` 的 `*Projection` 即可（后续优化，不阻塞）。
 - [x] T-51 错误码表：`unauthenticated`、`csrf_invalid`、`too_many_attempts`、
       `weak_password`、`invalid_password`、`bootstrap_invalid`、`already_initialized`、`not_initialized`、`probe_unreachable`、
       `probe_timeout`、`invalid_window`、`invalid_limit`、`invalid_since`、`invalid_import`、
