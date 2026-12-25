@@ -479,7 +479,7 @@ jobs:
           trap cleanup EXIT
           docker run -d --name "${name}" \
             --read-only --network none --cap-drop ALL --security-opt no-new-privileges \
-            --user 10001:10001 --memory 512m --cpus 1 --pids-limit 128 \
+            --user 10001:10001 --memory 768m --cpus 1 --pids-limit 128 \
             --tmpfs /tmp \
             -v "${work}/pcap:/xbits/data/spool-ready:rw" \
             -v "${work}/run:/run/probe:rw" \
@@ -489,7 +489,14 @@ jobs:
             grep -Fq 'Processing pcaps directory' "${work}/log/suricata.log" 2>/dev/null && break
             sleep 1
           done
-          grep -Fq 'Processing pcaps directory' "${work}/log/suricata.log"
+          if ! grep -Fq 'Processing pcaps directory' "${work}/log/suricata.log" 2>/dev/null; then
+            echo "container state: $(docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}}' "${name}" 2>&1)"
+            docker logs "${name}" 2>&1 || true
+            ls -la "${work}/pcap" "${work}/run" "${work}/log" 2>&1 || true
+            tail -n 100 "${work}/log/preflight.log" 2>&1 || true
+            tail -n 200 "${work}/log/suricata.log" 2>&1 || true
+            exit 1
+          fi
           test "$(docker inspect -f '{{.State.Running}}' "${name}")" = "true"
           # SIGUSR2 到 PID1，由 entrypoint 转发给 Suricata；规则重载必须完成。
           docker kill -s USR2 "${name}"

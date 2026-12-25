@@ -37,10 +37,11 @@ import pcaps  # noqa: E402
 
 RULE_SID = 2049400
 QUARANTINE_MAX = 256
-# Default runmode is autofp: alert writes block the detect threads once the socket
-# buffers fill, then the unbounded packet queues absorb what the 4096-packet pool
-# allows and the receive thread stalls. 1000 files (6 frames each) exceed the pool,
-# so "Processed file" plateaus below the total while the reader is paused.
+# Default runmode is autofp: alert writes block the detect threads once each
+# connection's receive buffer fills (SO_RCVBUF=2048 on every accepted socket),
+# then the unbounded packet queues absorb what the 4096-packet pool allows and
+# the receive thread stalls. 1000 files (7 frames each) exceed the pool, so
+# "Processed file" plateaus below the total while the reader is paused.
 BULK_FILES = 1000
 CONTAINER_NAME = "probe-suricata-e2e"
 SERVER_NAME = "probe-suricata-e2e-server"
@@ -174,7 +175,10 @@ class EveServer:
     """AF_UNIX stream server that records NDJSON lines.
 
     `pause()` stops reading while keeping the connection open, which creates
-    backpressure on Suricata's offline unix_stream writes.
+    backpressure on Suricata's offline unix_stream writes. AF_UNIX stream flow
+    control is receiver-side, so SO_RCVBUF is applied to every accepted socket
+    (the listener option alone is not reliably inherited), making the block
+    point independent of the number of detect threads/connections.
     """
 
     def __init__(self, socket_path: Path, out_path: Path, rcvbuf: int = 0):
@@ -254,6 +258,12 @@ class EveServer:
                     except OSError:
                         break
                     conn.setblocking(False)
+                    if self.rcvbuf:
+                        try:
+                            conn.setsockopt(
+                                socket.SOL_SOCKET, socket.SO_RCVBUF, self.rcvbuf)
+                        except OSError:
+                            pass
                     self._conn = conn
                     buffer = b""
                 if not self._paused.is_set():
@@ -366,7 +376,7 @@ class E2E:
         os.chmod(self.log_dir, 0o750)
         os.chmod(self.out_dir, 0o755)
 
-    def new_server(self, rcvbuf: int = 8192) -> EveServer:
+    def new_server(self, rcvbuf: int = 2048) -> EveServer:
         if self.server is not None:
             self.server.stop()
         self._server_phase += 1
@@ -395,10 +405,6 @@ class E2E:
             "--memory", "768m",
             "--cpus", "1.0",
             "--pids-limit", "256",
-            # 每个 detect 线程一条 EVE 连接；默认 208 KiB 的 unix socket 发送缓冲
-            # 会让 1000 个 alert 在 4 核上刚好塞得下。压到 16 KiB 让 E3 的阻塞
-            # 在小样本下稳定可复现（net.core.* 属于 netns，--network none 仍可设置）。
-            "--sysctl", "net.core.wmem_default=16384",
             "--tmpfs", "/tmp:rw,nosuid,noexec,size=16m",
             "-v", f"{self.ready}:/xbits/data/spool-ready:rw",
             "-v", f"{self.run_dir}:/run/probe:rw",

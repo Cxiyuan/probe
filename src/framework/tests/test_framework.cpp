@@ -529,7 +529,7 @@ void test_default_paths_and_root() {
     CHECK(defaults.flow.internal_error_policy == probe::FlowPolicy::kFailOpen);
     CHECK(defaults.spool.enabled);
     CHECK(defaults.spool.path == "/xbits/data/spool");
-    CHECK_FALSE(defaults.spool.handoff_enabled);
+    CHECK(!defaults.spool.handoff_enabled);
     CHECK(defaults.spool.handoff_dir == "/xbits/data/spool-ready");
     CHECK(defaults.spool.handoff_gid == 10001);
     CHECK(defaults.spool.max_bytes == 120000000000ULL);
