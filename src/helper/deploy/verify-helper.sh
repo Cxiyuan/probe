@@ -961,7 +961,9 @@ check_peer() {
     fi
 
     helper_call_as "$HELPER_USER" ping '{}'
-    if [ "$CLIENT_RC" -ne 0 ]; then
+    if [ "$CLIENT_RC" -eq 127 ]; then
+        fail "无法降权到 $HELPER_USER：runuser/setpriv 不可用"
+    elif [ "$CLIENT_RC" -ne 0 ]; then
         fail "以 $HELPER_USER ping 失败：${CLIENT_ERR}"
     elif json_get "ok" "$RESP" && [ "$JV" = "true" ] && [ "$(get_field "result.pong" "$RESP")" = "true" ]; then
         pass "以 $HELPER_USER ping 成功（version=$(get_field "result.version" "$RESP")）"
@@ -984,6 +986,8 @@ check_peer() {
             else
                 fail "以 $nobody 连接返回非预期结果：$(printf '%s' "$RESP" | cut -c1-200)"
             fi
+        elif [ "$CLIENT_RC" -eq 127 ]; then
+            fail "无法降权到 $nobody：runuser/setpriv 不可用"
         else
             case "$CLIENT_ERR" in
                 *"client_error connect"*"errno=13 type="*|*"client_error connect"*"errno=1 type="*)
