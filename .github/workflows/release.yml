@@ -23,6 +23,11 @@ on:
 permissions:
   contents: read
 
+# 同一 ref 的 release run 串行执行；不取消进行中的 tag 发布（避免半途中断发布）。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: build-test-package
@@ -222,24 +227,32 @@ jobs:
               ;;
           esac
           sha256sum probe probe-connector
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release (draft -> upload assets -> undraft)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            echo "release ${GITHUB_REF_NAME} already exists; refusing to overwrite" >&2
+            echo "release ${GITHUB_REF_NAME} already exists (published or draft);" \
+              "refusing to overwrite" >&2
             exit 1
           fi
           prerelease_args=()
           if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
             prerelease_args+=(--prerelease --latest=false)
           fi
+          # 原子发布：先建 draft 且不挂资产；上传成功后解除 draft 才对公众可见。
+          # 任一步失败时 Release 保持 draft（不公开）；重跑会因同名 Release 存在而失败，
+          # 需人工删除该 draft（必要时删 tag 后重打）再重跑。不要用 --clobber。
           gh release create "${GITHUB_REF_NAME}" \
-            dist/probe \
-            dist/probe.sha256 \
-            dist/probe-connector \
-            dist/probe-connector.sha256 \
+            --draft \
+            --verify-tag \
             --title "统一抓包入口 ${GITHUB_REF_NAME}" \
             --notes-file src/framework/release-notes-v1.md \
             "${prerelease_args[@]}"
+          gh release upload "${GITHUB_REF_NAME}" \
+            dist/probe \
+            dist/probe.sha256 \
+            dist/probe-connector \
+            dist/probe-connector.sha256
+          gh release edit "${GITHUB_REF_NAME}" --draft=false
