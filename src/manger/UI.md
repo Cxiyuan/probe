@@ -137,6 +137,16 @@ MANGER_UI_DIR=/opt/probe-ui/ui
 - 唯一契约：BFF `GET /api/ui/v1/openapi.json` → `npm run sync:openapi` 生成
   `src/api/schema.d.ts`；CI `openapi-contract` 做漂移检查。路径/请求体/422 从生成类型派生
   （`src/api/contract.ts`），响应体用 `SchemaOr<端点, 投影>` 等 BFF 补 `response_model` 后收窄。
+- **W14 已为关键端点建模**（T-71 / AC-90）：会话（login/bootstrap/logout/session）、
+  `GET /overview`、配置草稿/校验/应用/revisions/回滚共 11 个操作的 2xx 响应现在是
+  `components.schemas` 里的具名模型（`SessionResponse`/`OverviewResponse`/
+  `DraftResponse`/`ValidateResponse`/`ApplyResponse`/`RevisionsResponse`/
+  `RollbackResponse` 等），不再整段 `Record<string, unknown>`。`ui/src/api/*` 里的
+  `*Projection` 仍是手写投影，可**在下一个 UI PR** 用 `npm run sync:openapi` 重新生成
+  `schema.d.ts` 后收窄到模型类型。本 PR 不动 `ui/`；`ui.yml` 只在 `ui/**` 变更时触发，
+  所以下一个碰 `ui/` 的 PR 必须同批跑 `npm run sync:openapi`，否则 `openapi-contract`
+  的 `git diff --exit-code` 会红。
+  `probe.health/engines/stats` 内部仍是 probe 的自由 JSON（BFF 不复制探针契约）。
 - 会话：HttpOnly Cookie + `X-CSRF-Token`；CSRF token 只存内存，不落 localStorage。
 - 轮询：概览 5s；后续接入 `?since_ms=` 与 `cached` 语义复用上次数据。
 - 日志实时尾随（可选，BFF 已就绪）：`GET /api/ui/v1/logs/stream` 是 SSE，参数与

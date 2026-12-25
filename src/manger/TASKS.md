@@ -164,6 +164,22 @@
       300 个测试、总覆盖率 93.12%（`routes/config.py` 仍 100%，新增
       `request_has_body` 的全部分支被覆盖，`manger/app.py` 与改动前同为 91%），
       run 51776717528（push）/ 51777147311（PR），head `6885a3a`，PR #98。
+- [x] T-71（W14，AC-90）：给 QA 点名的关键端点补 `response_model`，新建
+      `manger/schemas.py`（14 个模型）并挂到 11 个操作上：
+      1. 会话：`SessionResponse`（`authenticated/username/csrf_token/expires_at/phase`，
+         logout 与匿名态没值的字段是 null 而不是缺失）挂到 `POST /auth/login`、
+         `POST /auth/bootstrap`、`POST /auth/logout`、`GET /auth/session`。
+      2. 概览：`OverviewResponse` + `BffInfo`/`ProbeOverview`/`SystemOverview`
+         （`SystemUnit`/`SystemProcess`）/`SamplerOverview`，顶层与一层嵌套都是具名模型；
+         `probe.health/engines/stats` 保持 `dict[str, Any] | None`（探针契约不复制）。
+      3. 配置：`DraftResponse`（GET/PUT `/config/draft`）、`ValidateResponse`、
+         `ApplyResponse`（含 `draft_revision`）、`RevisionsResponse`（`RevisionEntry`）、
+         `RollbackResponse`（含 `rolled_back_from`）；`GET /config` 是 probe 透传，不建模。
+      字段集合与现行响应逐字段一致，所以响应体不变（FastAPI 按模型过滤，漏字段由
+      既有响应测试抓到）。新增 `tests/test_openapi_models.py`（5 条）解析 `app.openapi()`，
+      断言 2xx 是 `$ref` → `components.schemas`、`properties` 非空、不是整段
+      `additionalProperties`，并锁模型名（UI 生成类型依赖）。
+      本轮不做全量 31 个操作建模，也不碰 rules/logs/settings/system 与 `ui/`。
 
 ## T.6 探针侧状态（外部依赖，不在本分支实现）
 
