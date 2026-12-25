@@ -283,11 +283,11 @@ def suricatasc_probe(container: str) -> dict:
     path = found.stdout.strip()
     if not path:
         return {"present": False}
+    # 8.0.8 ships the Rust suricatasc: the socket is a positional clap
+    # argument (`suricatasc -c <command> <socket>`); the legacy Python
+    # client's `-s <socket>` form is rejected with exit code 2.
     run = e2e.sh(
-        [
-            "docker", "exec", container, path,
-            "-s", COMMAND_SOCKET_C, "-c", "version",
-        ],
+        ["docker", "exec", container, path, "-c", "version", COMMAND_SOCKET_C],
         check=False,
         timeout=30.0,
     )
