@@ -311,8 +311,39 @@ WP0 默认按 UDS 设计；Broker 仅在 UDS 无法满足（如跨主机）时�
    - 非 root 跑 pcap 证明插件不要求 root（timer 流用 root + NET_RAW 仅为
      `-i lo` 抓包）。
 
-   CI 运行记录（PR push head）：<待回填：run URL / run id、各 job 结论、
-   镜像构建耗时、关键日志行>。
+   CI 运行记录（PR #114，head `712097a`，全部 GitHub Actions）：
+
+   | 工作流 | 运行 | 触发 | job 结论 |
+   | --- | --- | --- | --- |
+   | `zeek-writer` | [51826062792](https://github.com/Cxiyuan/probe/actions/runs/51826062792) | push | `writer-core` / `writer-e2e` 均 success |
+   | `zeek-writer` | [51826070149](https://github.com/Cxiyuan/probe/actions/runs/51826070149) | PR | `writer-core` / `writer-e2e` 均 success |
+   | `zeek-ndpi`（回归） | [51826062804](https://github.com/Cxiyuan/probe/actions/runs/51826062804) | push | `image-smoke` / `plugin-clang-tidy` / `plugin-sanitizer` 均 success |
+   | `zeek-ndpi`（回归） | [51826070068](https://github.com/Cxiyuan/probe/actions/runs/51826070068) | PR | 同上，均 success |
+   | `ci.yml`（directory-qa） | [51826062839](https://github.com/Cxiyuan/probe/actions/runs/51826062839) | push | `directory-qa` success（ruff/compileall 覆盖本脚本） |
+
+   - 镜像 `zeek-ndpi:ci` 构建耗时：writer-e2e 日志
+     `zeek image build duration: 46s`（runner 上 docker build，含 nDPI +
+     writer 两个插件 stage；首次运行含基础层缓存缺失时曾达 ~69s）。
+   - 关键日志行（writer-e2e，push run）：
+     - `zeek -N` 同时列出 `NDPI::Zeek - nDPI per-connection classification
+       (dynamic, version 0.2.0)` 与 `PROBE::UDSWriter - SPK-01 Zeek log
+       writer over a Unix domain socket (dynamic, version 0.1.0)`；
+     - `PROBE_UDS writer attached: stream=conn|http|dns|ssl|files`（五路）；
+     - `pcap envelopes validated: 31 records, event types ['zeek.conn',
+       'zeek.dns', 'zeek.files', 'zeek.http', 'zeek.ssl']`；
+     - `nDPI preserved port=40001 view=raw master=TLS app=Google
+       category=Web confidence=DPI guessed=False`（40001–40004 共四行，
+       40002 Cloudflare / 40003 HTTP / 40004 DNS）；
+     - `connector restart recovered: 20 records, seq max=20, seq contiguous`；
+     - `state C: writer dropped and audited new records, sink unchanged (20)`；
+     - `state A recovered: 30 records, seq gap retained (no disk cache),
+       seq max=50`；
+     - `timer shutdown: final audit present, no notice in probe.zeek.v1`；
+     - `writer e2e OK: real Zeek -> PROBE_UDS -> connector -> mock Kafka,
+       nDPI preserved, reconnect recovered, C audited with no cache`。
+   - 说明：表格中的 head 之后再合入的仅 `.md` 变更（本节）不会触发
+     `zeek-writer.yml`（paths 只含 `docker/zeek-ndpi/**` 与工作流自身），
+     故上述 run 即最终代码状态的验证记录。
 
 ### 11.7 剩余风险与未验证项
 
