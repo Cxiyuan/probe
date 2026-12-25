@@ -12,15 +12,23 @@ from typing import Any
 
 from . import PROTOCOL, SERVICE_NAME, __version__
 from .actions import SPECS, Actions
+from .configstore import KEEP_REVISIONS, MAX_CONTENT_BYTES
+from .errors import UpstreamFailedError
 from .peer import PeerPolicy
 from .server import Server
 from .settings import (
+    APPLY_LOCK_PATH,
     CONFIG_DIR,
+    CONFIG_TARGET,
+    DRAFTS_DIR,
     PROBE_UNIT,
+    REVISIONS_DIR,
     SYSTEMCTL_BIN,
     ConfigError,
     Settings,
 )
+
+LOG = logging.getLogger("probe_helper")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,12 +49,16 @@ def build_parser() -> argparse.ArgumentParser:
 def describe(settings: Settings, policy: PeerPolicy) -> dict[str, Any]:
     """``--check`` 的机器可读输出：只有配置摘要，没有 token、没有配置正文。"""
 
+    try:
+        config_gid: int | None = settings.config_gid()
+    except ConfigError:
+        config_gid = None
     return {
         "status": "ok",
         "service": SERVICE_NAME,
         "version": __version__,
         "protocol": PROTOCOL,
-        "phase": "T-34",
+        "phase": "T-37",
         "socket": {
             "path": settings.socket_path,
             "mode": f"{settings.socket_mode:04o}",
@@ -64,6 +76,16 @@ def describe(settings: Settings, policy: PeerPolicy) -> dict[str, Any]:
             "unit": PROBE_UNIT,
             "systemctl": SYSTEMCTL_BIN,
         },
+        "config": {
+            "group": settings.config_group,
+            "group_gid": config_gid,
+            "target": CONFIG_TARGET,
+            "revisions_dir": REVISIONS_DIR,
+            "drafts_dir": DRAFTS_DIR,
+            "lock": APPLY_LOCK_PATH,
+            "keep_revisions": KEEP_REVISIONS,
+            "max_content_bytes": MAX_CONTENT_BYTES,
+        },
         "limits": {
             "max_frame_bytes": settings.max_frame_bytes,
             "request_timeout_s": settings.request_timeout_s,
@@ -71,6 +93,7 @@ def describe(settings: Settings, policy: PeerPolicy) -> dict[str, Any]:
         },
         "actions": [spec.name for spec in SPECS],
         "unsupported_actions": [spec.name for spec in SPECS if not spec.implemented],
+        "apply_enabled": settings.allow_config_apply,
         "restart_enabled": settings.allow_restart,
     }
 
@@ -100,9 +123,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     actions = Actions(
         probe_bin=settings.probe_bin,
         allow_restart=settings.allow_restart,
+        allow_config_apply=settings.allow_config_apply,
         config_dir=settings.config_dir,
+        config_gid=settings.config_gid(),
         subprocess_timeout_s=settings.subprocess_timeout_s,
     )
+    try:
+        actions.ensure_runtime_dirs()
+    except UpstreamFailedError as exc:
+        # root 起不来就是部署有问题（/run 不可写）；非 root 只可能是开发/CI，降级成警告。
+        if os.geteuid() == 0:
+            print(f"error: {exc.message}", file=sys.stderr)
+            return 1
+        LOG.warning("runtime directories are not writable here: %s", exc.message)
     server = Server(settings, actions, policy)
     try:
         server.serve_forever()

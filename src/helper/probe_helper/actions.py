@@ -9,6 +9,8 @@
 * 子进程环境是白名单（``PATH`` + ``PROBE_API_TOKEN``），不继承 helper 的整套 env。
 * 路径先 ``realpath`` 再判定是否落在 ``/xbits/etc`` 内，``..``/符号链接越界/非
   ``.json`` 一律拒绝。
+* ``config.apply``/``config.rollback`` 不接受 path：正式落点固定 ``CONFIG_TARGET``，
+  写入细节见 ``configstore.py``（DESIGN §7）。
 """
 
 from __future__ import annotations
@@ -19,116 +21,50 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any, Final, Protocol
+from typing import Any, Final
 
 from . import SERVICE_NAME, __version__
-from .protocol import (
-    INVALID_PARAMS,
-    PATH_NOT_ALLOWED,
-    UNKNOWN_ACTION,
-    UPSTREAM_FAILED,
-    UPSTREAM_TIMEOUT,
-    ProtocolError,
+from .configstore import (
+    KEEP_REVISIONS,
+    LOCK_TIMEOUT_S,
+    MAX_CONTENT_BYTES,
+    ConfigStore,
 )
-from .settings import CONFIG_DIR, CONFIG_SUFFIX, PROBE_UNIT, SYSTEMCTL_BIN
+from .errors import (
+    ApplyBusyError,
+    ConfigInvalidError,
+    InvalidContentError,
+    InvalidParamsError,
+    PathNotAllowedError,
+    RevisionConflictError,
+    UnknownActionError,
+    UnsupportedError,
+    UpstreamFailedError,
+    UpstreamTimeoutError,
+)
+from .proc import (
+    STDERR_TAIL_CHARS,
+    Runner,
+    execute,
+    run_command,
+    subprocess_env,
+    systemctl_env,
+    tail_text,
+)
+from .protocol import ProtocolError
+from .settings import (
+    APPLY_LOCK_PATH,
+    CONFIG_DIR,
+    CONFIG_SUFFIX,
+    CONFIG_TARGET,
+    DRAFTS_DIR,
+    PROBE_UNIT,
+    REVISIONS_DIR,
+    SYSTEMCTL_BIN,
+)
 
-# 子进程输出的回传上限：只回尾部，避免把整份配置/日志塞进 64 KiB 帧。
-STDERR_TAIL_CHARS: Final = 4096
-# 单进程环境白名单；helper 是 root，不能把整套环境透给子进程。
-_SUBPROCESS_PATH: Final = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-_ENV_ALLOWLIST: Final = ("PROBE_API_TOKEN",)
-_SYSTEMCTL_ENV_ALLOWLIST: Final = ("SYSTEMD_LOG_LEVEL", "LANG")
 MAX_PATH_CHARS: Final = 4096
-
-
-class UnknownActionError(ProtocolError):
-    def __init__(self, message: str) -> None:
-        super().__init__(UNKNOWN_ACTION, message, status=404)
-
-
-class InvalidParamsError(ProtocolError):
-    def __init__(self, message: str) -> None:
-        super().__init__(INVALID_PARAMS, message, status=400)
-
-
-class PathNotAllowedError(ProtocolError):
-    def __init__(self, message: str) -> None:
-        super().__init__(PATH_NOT_ALLOWED, message, status=400)
-
-
-class UnsupportedError(ProtocolError):
-    """动作在设计里存在，但本期不实现（501）。"""
-
-    def __init__(self, message: str) -> None:
-        super().__init__("unsupported", message, status=501)
-
-
-class UpstreamFailedError(ProtocolError):
-    def __init__(self, message: str) -> None:
-        super().__init__(UPSTREAM_FAILED, message, status=502)
-
-
-class UpstreamTimeoutError(ProtocolError):
-    def __init__(self, message: str) -> None:
-        super().__init__(UPSTREAM_TIMEOUT, message, status=504)
-
-
-class Runner(Protocol):
-    """``subprocess.run`` 的最小子集；测试注入 fake 断言 argv。"""
-
-    def __call__(
-        self,
-        argv: Sequence[str],
-        *,
-        timeout: float,
-        env: Mapping[str, str] | None = None,
-    ) -> subprocess.CompletedProcess[bytes]:
-        ...
-
-
-def subprocess_env() -> dict[str, str]:
-    """交给 probe 的最小环境。"""
-
-    env = {"PATH": _SUBPROCESS_PATH}
-    for name in _ENV_ALLOWLIST:
-        value = os.environ.get(name)
-        if value:
-            env[name] = value
-    return env
-
-
-def systemctl_env() -> dict[str, str]:
-    env = {"PATH": _SUBPROCESS_PATH}
-    for name in _SYSTEMCTL_ENV_ALLOWLIST:
-        value = os.environ.get(name)
-        if value:
-            env[name] = value
-    return env
-
-
-def run_command(
-    argv: Sequence[str],
-    *,
-    timeout: float,
-    env: Mapping[str, str] | None = None,
-) -> subprocess.CompletedProcess[bytes]:
-    """唯一的子进程出口：list argv、捕获输出、超时硬失败、不经过 shell。"""
-
-    checked = [str(item) for item in argv]
-    if any("\x00" in item for item in checked):
-        raise ValueError("argv must not contain NUL bytes")
-    return subprocess.run(
-        checked,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
-        env=dict(env) if env is not None else subprocess_env(),
-    )
-
-
-def tail_text(raw: bytes, *, limit: int = STDERR_TAIL_CHARS) -> str:
-    text = raw.decode("utf-8", errors="replace")
-    return text[-limit:] if len(text) > limit else text
+_NO_OPTIONAL_PARAMS: Final[frozenset[str]] = frozenset()
 
 
 def validate_config_path(
@@ -177,12 +113,21 @@ def validate_config_path(
 
 @dataclass(frozen=True)
 class ActionSpec:
-    """白名单登记项；``implemented=False`` 的动作本期返回 501。"""
+    """白名单登记项：``params`` 是允许的键集合，``optional`` 是其中可省略的键。
+
+    ``implemented=False`` 的动作返回 501；目前所有登记动作都已实现，保留字段是
+    为了让“先登记协议、后补实现”的节奏仍然可见。
+    """
 
     name: str
     params: frozenset[str]
     implemented: bool
     description: str
+    optional: frozenset[str] = _NO_OPTIONAL_PARAMS
+
+    @property
+    def required(self) -> frozenset[str]:
+        return self.params - self.optional
 
 
 SPECS: Final[tuple[ActionSpec, ...]] = (
@@ -193,10 +138,30 @@ SPECS: Final[tuple[ActionSpec, ...]] = (
         description="probe --check-config <path>（路径必须在 /xbits/etc 内）",
     ),
     ActionSpec(
+        name="config.validate_content",
+        params=frozenset({"content"}),
+        implemented=True,
+        description="草稿落到 /run/probe-helper/drafts/*.json 后跑 probe --check-config，随即删除",
+    ),
+    ActionSpec(
         name="config.apply",
-        params=frozenset({"path"}),
-        implemented=False,
-        description="原子替换 + 备份 + revision（T-37 接入，本期 501）",
+        params=frozenset({"content", "expected_revision", "restart"}),
+        implemented=True,
+        optional=frozenset({"expected_revision", "restart"}),
+        description="校验 → 备份 → 原子替换 /xbits/etc/probe.json（受 HELPER_ALLOW_CONFIG_APPLY）",
+    ),
+    ActionSpec(
+        name="config.revisions",
+        params=frozenset(),
+        implemented=True,
+        description="列出 .revisions/ 下的备份（不含内容）与当前 revision",
+    ),
+    ActionSpec(
+        name="config.rollback",
+        params=frozenset({"revision", "restart"}),
+        implemented=True,
+        optional=frozenset({"restart"}),
+        description="把指定 revision 的备份当新内容 apply 一次",
     ),
     ActionSpec(
         name="system.restart_probe",
@@ -223,21 +188,49 @@ class Actions:
         *,
         probe_bin: str,
         allow_restart: bool = False,
+        allow_config_apply: bool = True,
         config_dir: str = CONFIG_DIR,
+        config_target: str = CONFIG_TARGET,
+        revisions_dir: str = REVISIONS_DIR,
+        drafts_dir: str = DRAFTS_DIR,
+        lock_path: str = APPLY_LOCK_PATH,
+        config_gid: int | None = None,
         subprocess_timeout_s: float = 10.0,
+        lock_timeout_s: float = LOCK_TIMEOUT_S,
+        keep_revisions: int = KEEP_REVISIONS,
+        max_content_bytes: int = MAX_CONTENT_BYTES,
         runner: Runner | None = None,
         systemctl_bin: str = SYSTEMCTL_BIN,
     ) -> None:
         self._probe_bin = probe_bin
         self._allow_restart = allow_restart
+        self._allow_config_apply = allow_config_apply
         self._config_dir = config_dir
         self._timeout_s = subprocess_timeout_s
         self._runner: Runner = run_command if runner is None else runner
         self._systemctl_bin = systemctl_bin
+        self._store = ConfigStore(
+            probe_bin=probe_bin,
+            config_target=config_target,
+            revisions_dir=revisions_dir,
+            drafts_dir=drafts_dir,
+            lock_path=lock_path,
+            config_gid=config_gid,
+            subprocess_timeout_s=subprocess_timeout_s,
+            lock_timeout_s=lock_timeout_s,
+            keep_revisions=keep_revisions,
+            max_content_bytes=max_content_bytes,
+            runner=self._runner,
+        )
 
     @property
     def actions(self) -> tuple[str, ...]:
         return tuple(spec.name for spec in SPECS)
+
+    def ensure_runtime_dirs(self) -> None:
+        """启动时创建草稿/锁目录（``--check`` 不调用）。"""
+
+        self._store.ensure_runtime_dirs()
 
     def invoke(self, action: str, params: Mapping[str, Any]) -> dict[str, Any]:
         spec = REGISTRY.get(action)
@@ -248,18 +241,21 @@ class Actions:
             return self._ping()
         if action == "config.validate":
             return self._config_validate(params["path"])
+        if action == "config.validate_content":
+            return self._store.validate_content(params["content"])
         if action == "config.apply":
-            raise UnsupportedError(
-                "config.apply is not implemented yet; tracked as T-37 "
-                "(atomic replace + backup + revision)"
-            )
+            return self._config_apply(params)
+        if action == "config.revisions":
+            return self._store.revisions()
+        if action == "config.rollback":
+            return self._config_rollback(params)
         return self._restart_probe()
 
     def _check_params(self, spec: ActionSpec, params: Mapping[str, Any]) -> None:
         if not isinstance(params, Mapping):
             raise InvalidParamsError("params must be a mapping")
         extra = sorted(str(key) for key in params if key not in spec.params)
-        missing = sorted(spec.params - set(params))
+        missing = sorted(spec.required - set(params))
         if extra:
             raise InvalidParamsError(
                 f"action {spec.name!r} takes no extra params, got: {', '.join(extra)}"
@@ -289,6 +285,52 @@ class Actions:
             "stderr_tail": stderr_tail,
         }
 
+    def _config_apply(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        self._require_apply_enabled("config.apply")
+        restart = self._restart_flag(params)
+        result = self._store.apply(
+            params["content"],
+            expected_revision=params.get("expected_revision"),
+        )
+        return self._maybe_restart(result, restart=restart)
+
+    def _config_rollback(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        self._require_apply_enabled("config.rollback")
+        restart = self._restart_flag(params)
+        result = self._store.rollback(params["revision"])
+        return self._maybe_restart(result, restart=restart)
+
+    def _require_apply_enabled(self, action: str) -> None:
+        if not self._allow_config_apply:
+            raise UnsupportedError(
+                f"{action} is disabled; set HELPER_ALLOW_CONFIG_APPLY=1 to enable"
+            )
+
+    @staticmethod
+    def _restart_flag(params: Mapping[str, Any]) -> bool:
+        raw = params.get("restart", False)
+        if not isinstance(raw, bool):
+            raise InvalidParamsError("restart must be a boolean")
+        return raw
+
+    def _maybe_restart(
+        self, result: dict[str, Any], *, restart: bool
+    ) -> dict[str, Any]:
+        """``restart=true`` 且开关打开才重启；否则 ``restarted=false``（契约如此）。"""
+
+        if not restart or not self._allow_restart:
+            return result
+        try:
+            self._restart_probe()
+        except ProtocolError as exc:
+            # 磁盘上已经是新内容了，错误信息必须说清楚，避免 BFF 以为没写成功。
+            raise UpstreamFailedError(
+                f"config applied as revision {result['revision']} but restart failed: "
+                f"{exc.message}"
+            ) from exc
+        result["restarted"] = True
+        return result
+
     def _restart_probe(self) -> dict[str, Any]:
         if not self._allow_restart:
             raise UnsupportedError(
@@ -310,18 +352,7 @@ class Actions:
         *,
         env: Mapping[str, str],
     ) -> subprocess.CompletedProcess[bytes]:
-        try:
-            return self._runner(argv, timeout=self._timeout_s, env=env)
-        except subprocess.TimeoutExpired as exc:
-            raise UpstreamTimeoutError(
-                f"{os.path.basename(argv[0])} timed out after {self._timeout_s:g}s"
-            ) from exc
-        except FileNotFoundError as exc:
-            raise UpstreamFailedError(f"executable not found: {argv[0]}") from exc
-        except OSError as exc:
-            raise UpstreamFailedError(
-                f"failed to run {os.path.basename(argv[0])}: {exc.strerror or exc}"
-            ) from exc
+        return execute(self._runner, argv, timeout=self._timeout_s, env=env)
 
 
 __all__ = [
@@ -329,15 +360,21 @@ __all__ = [
     "SPECS",
     "ActionSpec",
     "Actions",
+    "ApplyBusyError",
+    "ConfigInvalidError",
+    "InvalidContentError",
     "InvalidParamsError",
     "PathNotAllowedError",
+    "RevisionConflictError",
     "Runner",
+    "STDERR_TAIL_CHARS",
     "UnknownActionError",
     "UnsupportedError",
     "UpstreamFailedError",
     "UpstreamTimeoutError",
     "run_command",
     "subprocess_env",
+    "systemctl_env",
     "tail_text",
     "validate_config_path",
 ]

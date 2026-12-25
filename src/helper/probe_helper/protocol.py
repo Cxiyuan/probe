@@ -31,6 +31,10 @@ INVALID_REQUEST: Final = "invalid_request"
 UNKNOWN_ACTION: Final = "unknown_action"
 INVALID_PARAMS: Final = "invalid_params"
 PATH_NOT_ALLOWED: Final = "path_not_allowed"
+INVALID_CONTENT: Final = "invalid_content"
+REVISION_CONFLICT: Final = "revision_conflict"
+CONFIG_INVALID: Final = "config_invalid"
+APPLY_BUSY: Final = "apply_busy"
 PEER_NOT_ALLOWED: Final = "peer_not_allowed"
 REQUEST_TIMEOUT: Final = "request_timeout"
 UNSUPPORTED: Final = "unsupported"
@@ -47,6 +51,10 @@ STATUS_FOR_CODE: Final[dict[str, int]] = {
     UNKNOWN_ACTION: 404,
     INVALID_PARAMS: 400,
     PATH_NOT_ALLOWED: 400,
+    INVALID_CONTENT: 400,
+    REVISION_CONFLICT: 409,
+    CONFIG_INVALID: 422,
+    APPLY_BUSY: 409,
     PEER_NOT_ALLOWED: 403,
     REQUEST_TIMEOUT: 408,
     UNSUPPORTED: 501,

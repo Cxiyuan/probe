@@ -1,0 +1,595 @@
+"""配置写路径：草稿校验、原子 apply、revision 备份/列表/回滚。
+
+纪律（改这里之前先读 DESIGN §7）：
+
+* 正式落点只有 ``config_target`` 一个；请求里**没有** path 参数，越界无处可传。
+  构造参数里的路径只给测试用，生产由 ``settings`` 的常量注入。
+* 临时文件一律 ``O_CREAT|O_EXCL|O_NOFOLLOW``、0600、带随机后缀，``os.replace``
+  才改名；失败路径必须让“目标仍是旧内容”且不留 tmp。
+* 校验一律交给 ``probe --check-config``，helper 不复刻配置语义（防漂移）。
+* 备份按内容寻址：``.revisions/<sha256>/probe.json``，只保留最新 20 个。
+* 任何一步失败都不动正式文件：先校验、再备份、最后 replace。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import fcntl
+import hashlib
+import logging
+import os
+import secrets
+import stat
+import time
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
+from typing import Any, Final
+
+from .errors import (
+    ApplyBusyError,
+    ConfigInvalidError,
+    InvalidContentError,
+    InvalidParamsError,
+    RevisionConflictError,
+    UpstreamFailedError,
+)
+from .proc import Runner, execute, run_command, subprocess_env, tail_text
+from .settings import APPLY_LOCK_PATH, CONFIG_TARGET, DRAFTS_DIR, REVISIONS_DIR
+
+LOG = logging.getLogger("probe_helper")
+
+# 单个草稿/配置正文的硬上限；帧上限（HELPER_MAX_FRAME_BYTES）是另一道独立的闸门。
+MAX_CONTENT_BYTES: Final = 1024 * 1024
+# 保留的备份个数（只数 sha256 目录名，其它条目一律忽略）。
+KEEP_REVISIONS: Final = 20
+# apply 锁的等待预算：超过就回 409 apply_busy，让 BFF 稍后重试。
+LOCK_TIMEOUT_S: Final = 10.0
+REVISION_HEX_LEN: Final = 64
+REVISION_FILE: Final = "probe.json"
+_REVISION_HEX_CHARS: Final = frozenset("0123456789abcdef")
+_BACKUP_FILE_MODE: Final = 0o600
+_TARGET_FILE_MODE: Final = 0o640
+_DIR_MODE: Final = 0o700
+_LOCK_POLL_S: Final = 0.05
+_CHECK_OK_EXIT_CODES: Final = frozenset({0, 2})
+_READ_CHUNK: Final = 65536
+# 409/422 的 message 里最多带这么多 stderr 尾部，避免把整段日志塞进帧。
+_STDERR_IN_MESSAGE: Final = 1024
+
+
+def is_revision(value: object) -> bool:
+    """revision 只接受 64 位小写 hex（sha256）；大小写不敏感一律拒绝。"""
+
+    return (
+        isinstance(value, str)
+        and len(value) == REVISION_HEX_LEN
+        and all(char in _REVISION_HEX_CHARS for char in value)
+    )
+
+
+def sha256_hex(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def utc_timestamp(timestamp: float) -> str:
+    """秒级 UTC ISO8601（``created_at`` 只用于排序/展示，不带本地时区）。"""
+
+    return datetime.fromtimestamp(timestamp, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def invalid_config_message(exit_code: int, stderr_tail: str) -> str:
+    detail = stderr_tail[-_STDERR_IN_MESSAGE:] if stderr_tail else "(no stderr)"
+    return (
+        f"probe --check-config rejected the new content (exit {exit_code}): {detail}"
+    )
+
+
+class ConfigStore:
+    """配置文件的唯一写入者；线程/进程安全靠 ``flock``，不靠内存状态。"""
+
+    def __init__(
+        self,
+        *,
+        probe_bin: str,
+        config_target: str = CONFIG_TARGET,
+        revisions_dir: str = REVISIONS_DIR,
+        drafts_dir: str = DRAFTS_DIR,
+        lock_path: str = APPLY_LOCK_PATH,
+        config_uid: int = 0,
+        config_gid: int | None = None,
+        subprocess_timeout_s: float = 10.0,
+        lock_timeout_s: float = LOCK_TIMEOUT_S,
+        max_content_bytes: int = MAX_CONTENT_BYTES,
+        keep_revisions: int = KEEP_REVISIONS,
+        runner: Runner | None = None,
+        mono: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._probe_bin = probe_bin
+        self._config_target = config_target
+        self._revisions_dir = revisions_dir
+        self._drafts_dir = drafts_dir
+        self._lock_path = lock_path
+        self._config_uid = config_uid
+        self._config_gid = config_gid
+        self._timeout_s = subprocess_timeout_s
+        self._lock_timeout_s = lock_timeout_s
+        self._max_content_bytes = max_content_bytes
+        self._keep_revisions = keep_revisions
+        self._runner: Runner = run_command if runner is None else runner
+        self._mono = mono
+        self._sleeper = sleeper
+
+    # ---- 启动期（``--check`` 不调用） ------------------------------------
+
+    def ensure_runtime_dirs(self) -> None:
+        """创建 ``/run/probe-helper``（0700）暂存目录；失败由调用方决定是否致命。"""
+
+        self._ensure_dir(self._drafts_dir)
+        self._ensure_dir(os.path.dirname(self._lock_path) or "/")
+
+    # ---- 动作实现 -------------------------------------------------------
+
+    def validate_content(self, content: object) -> dict[str, Any]:
+        """``config.validate_content``：写草稿 → ``probe --check-config`` → 删草稿。"""
+
+        return self._check_draft(self._encode_content(content))
+
+    def apply(self, content: object, *, expected_revision: object = None) -> dict[str, Any]:
+        """``config.apply``：校验通过才落盘，落盘前先备份旧内容。"""
+
+        raw = self._encode_content(content)
+        expected = self._optional_revision(expected_revision)
+        with self._apply_lock():
+            current = self._read_file(self._config_target)
+            current_revision = "" if current is None else sha256_hex(current)
+            if expected is not None and expected != current_revision:
+                raise RevisionConflictError(
+                    "expected revision "
+                    f"{expected} does not match the current revision "
+                    f"{current_revision or '(none)'}"
+                )
+            check = self._check_draft(raw)
+            if not check["valid"]:
+                exit_code = int(check["exit_code"])
+                stderr_tail = str(check["stderr_tail"])
+                raise ConfigInvalidError(
+                    invalid_config_message(exit_code, stderr_tail),
+                    stderr_tail=stderr_tail,
+                    exit_code=exit_code,
+                )
+            backup: str | None = None
+            backup_is_new = False
+            if current is not None:
+                backup, backup_is_new = self._record_revision(current_revision, current)
+            try:
+                self._install(raw)
+            except BaseException:
+                if backup_is_new and backup is not None:
+                    self._discard_revision_file(backup)
+                raise
+            self._prune_revisions()
+        result: dict[str, Any] = {
+            "path": self._config_target,
+            "revision": sha256_hex(raw),
+            "previous_revision": current_revision,
+            "backup": backup,
+            "restarted": False,
+        }
+        LOG.info(
+            "config applied target=%s revision=%s previous=%s backup=%s",
+            self._config_target,
+            result["revision"],
+            current_revision or "(none)",
+            backup or "(none)",
+        )
+        return result
+
+    def revisions(self) -> dict[str, Any]:
+        """``config.revisions``：按 created_at 倒序，不返回任何内容。"""
+
+        current = self._read_file(self._config_target)
+        active = "" if current is None else sha256_hex(current)
+        return {"revisions": self._list_revisions(), "active": active}
+
+    def rollback(self, revision: object) -> dict[str, Any]:
+        """``config.rollback``：把备份内容当新内容 apply 一次（产生新 revision 记录）。"""
+
+        name = self._required_revision(revision)
+        backup = os.path.join(self._revisions_dir, name, REVISION_FILE)
+        content = self._read_file(backup)
+        if content is None:
+            raise InvalidParamsError(
+                f"unknown revision {name}: no backup under {self._revisions_dir}"
+            )
+        result = self.apply(content)
+        result["rolled_back_from"] = name
+        LOG.info(
+            "config rolled back from=%s revision=%s previous=%s",
+            name,
+            result["revision"],
+            result["previous_revision"] or "(none)",
+        )
+        return result
+
+    # ---- 草稿校验 -------------------------------------------------------
+
+    def _encode_content(self, content: object) -> bytes:
+        if not isinstance(content, str):
+            raise InvalidParamsError("content must be a string")
+        try:
+            raw = content.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise InvalidContentError("content must be valid UTF-8 text") from exc
+        if not raw:
+            raise InvalidContentError("content must not be empty")
+        if len(raw) > self._max_content_bytes:
+            raise InvalidContentError(
+                f"content must be at most {self._max_content_bytes} bytes, got {len(raw)}"
+            )
+        return raw
+
+    def _check_draft(self, raw: bytes) -> dict[str, Any]:
+        draft = self._write_draft(raw)
+        try:
+            completed = execute(
+                self._runner,
+                [self._probe_bin, "--check-config", draft],
+                timeout=self._timeout_s,
+                env=subprocess_env(),
+            )
+            exit_code = completed.returncode
+            stderr_tail = tail_text(completed.stderr or b"")
+            if exit_code not in _CHECK_OK_EXIT_CODES:
+                raise UpstreamFailedError(
+                    f"probe --check-config exited with {exit_code}: {stderr_tail[-512:]}"
+                )
+            return {
+                "valid": exit_code == 0,
+                "exit_code": exit_code,
+                "stderr_tail": stderr_tail,
+            }
+        finally:
+            # 无论校验成败都不留草稿：草稿里是完整配置正文。
+            with contextlib.suppress(OSError):
+                os.unlink(draft)
+
+    def _write_draft(self, raw: bytes) -> str:
+        self._ensure_dir(self._drafts_dir)
+        name = f"draft-{os.getpid()}-{secrets.token_hex(8)}.json"
+        path = os.path.join(self._drafts_dir, name)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            fd = os.open(path, flags, _BACKUP_FILE_MODE)
+        except OSError as exc:
+            raise UpstreamFailedError(
+                f"cannot create draft under {self._drafts_dir}: {exc.strerror or exc}"
+            ) from exc
+        written = False
+        try:
+            self._write_all(fd, raw)
+            os.fchmod(fd, _BACKUP_FILE_MODE)
+            os.fsync(fd)
+            written = True
+        except OSError as exc:
+            raise UpstreamFailedError(
+                f"cannot write draft {path}: {exc.strerror or exc}"
+            ) from exc
+        finally:
+            os.close(fd)
+            if not written:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+        return path
+
+    # ---- 落盘 -----------------------------------------------------------
+
+    def _install(self, raw: bytes) -> None:
+        directory = os.path.dirname(self._config_target) or "/"
+        self._ensure_dir(directory)
+        self._write_atomic(
+            directory=directory,
+            name=os.path.basename(self._config_target),
+            content=raw,
+            mode=_TARGET_FILE_MODE,
+            chown=True,
+        )
+
+    def _write_atomic(
+        self,
+        *,
+        directory: str,
+        name: str,
+        content: bytes,
+        mode: int,
+        chown: bool,
+    ) -> str:
+        target = os.path.join(directory, name)
+        tmp = os.path.join(directory, f".{name}.tmp-{os.getpid()}-{secrets.token_hex(6)}")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            fd = os.open(tmp, flags, _BACKUP_FILE_MODE)
+        except OSError as exc:
+            raise UpstreamFailedError(
+                f"cannot create temporary file in {directory}: {exc.strerror or exc}"
+            ) from exc
+        try:
+            try:
+                self._write_all(fd, content)
+                os.fsync(fd)
+                if chown:
+                    self._chown(fd)
+                # 权限在 tmp 上就设好：replace 之后目标立刻是 0640，不存在 0600 窗口。
+                os.fchmod(fd, mode)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, target)
+        except OSError as exc:
+            raise UpstreamFailedError(f"cannot write {target}: {exc.strerror or exc}") from exc
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+        self._fsync_dir(directory)
+        return target
+
+    def _chown(self, fd: int) -> None:
+        if self._config_gid is None:
+            return
+        target = (self._config_uid, self._config_gid)
+        if os.geteuid() != 0 and target != (os.geteuid(), os.getegid()):
+            # 非 root 只可能是测试/开发环境；生产里 helper 一定是 root。
+            LOG.warning(
+                "not running as root: config stays owned by %d:%d instead of %d:%d",
+                os.geteuid(),
+                os.getegid(),
+                *target,
+            )
+            return
+        try:
+            os.fchown(fd, *target)
+        except OSError as exc:
+            raise UpstreamFailedError(
+                f"cannot chown config to {target[0]}:{target[1]}: {exc.strerror or exc}"
+            ) from exc
+
+    @staticmethod
+    def _write_all(fd: int, content: bytes) -> None:
+        view = memoryview(content)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise UpstreamFailedError("short write while saving config")
+            view = view[written:]
+
+    @staticmethod
+    def _fsync_dir(directory: str) -> None:
+        try:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            # 目录 fsync 在少数文件系统上不支持；写入本身已经完成，不因此回滚。
+            return
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            raise UpstreamFailedError(
+                f"cannot fsync {directory}: {exc.strerror or exc}"
+            ) from exc
+        finally:
+            os.close(fd)
+
+    # ---- 备份/revision ---------------------------------------------------
+
+    def _record_revision(self, revision: str, content: bytes) -> tuple[str, bool]:
+        """把 ``content`` 备份到 ``.revisions/<revision>/probe.json``。
+
+        返回 ``(路径, 是否新建文件)``；新建的文件在后续失败时需要删掉。
+        """
+
+        if not is_revision(revision):
+            raise UpstreamFailedError(
+                f"refusing to record a non sha256 revision name: {revision!r}"
+            )
+        self._ensure_dir(self._revisions_dir)
+        directory = os.path.join(self._revisions_dir, revision)
+        self._ensure_dir(directory)
+        target = os.path.join(directory, REVISION_FILE)
+        existing = self._read_file(target)
+        if existing == content:
+            # 内容寻址：同一 revision 只刷新时间戳，否则会被当作最旧条目立刻裁掉。
+            with contextlib.suppress(OSError):
+                os.utime(target, None)
+            return target, False
+        self._write_atomic(
+            directory=directory,
+            name=REVISION_FILE,
+            content=content,
+            mode=_BACKUP_FILE_MODE,
+            chown=False,
+        )
+        return target, True
+
+    def _list_revisions(self) -> list[dict[str, Any]]:
+        entries = self._revision_entries()
+        entries.sort(key=lambda item: (item[1].st_mtime, item[0]), reverse=True)
+        return [
+            {
+                "revision": name,
+                "size": info.st_size,
+                "created_at": utc_timestamp(info.st_mtime),
+            }
+            for name, info in entries
+        ]
+
+    def _revision_entries(self) -> list[tuple[str, os.stat_result]]:
+        try:
+            names = os.listdir(self._revisions_dir)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise UpstreamFailedError(
+                f"cannot list {self._revisions_dir}: {exc.strerror or exc}"
+            ) from exc
+        entries: list[tuple[str, os.stat_result]] = []
+        for name in sorted(names):
+            if not is_revision(name):
+                continue
+            path = os.path.join(self._revisions_dir, name, REVISION_FILE)
+            try:
+                info = os.stat(path, follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            entries.append((name, info))
+        return entries
+
+    def _prune_revisions(self) -> None:
+        entries = self._revision_entries()
+        surplus = len(entries) - self._keep_revisions
+        if surplus <= 0:
+            return
+        entries.sort(key=lambda item: (item[1].st_mtime, item[0]))
+        for name, _info in entries[:surplus]:
+            self._remove_revision(name)
+
+    def _remove_revision(self, name: str) -> None:
+        directory = os.path.join(self._revisions_dir, name)
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(directory, REVISION_FILE))
+        try:
+            os.rmdir(directory)
+        except OSError as exc:
+            LOG.warning("cannot prune revision %s: %s", name, exc.strerror or exc)
+        else:
+            LOG.info("pruned revision %s", name)
+
+    @staticmethod
+    def _discard_revision_file(path: str) -> None:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        with contextlib.suppress(OSError):
+            os.rmdir(os.path.dirname(path))
+
+    # ---- 锁 -------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _apply_lock(self) -> Iterator[None]:
+        directory = os.path.dirname(self._lock_path)
+        if directory:
+            self._ensure_dir(directory)
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            fd = os.open(self._lock_path, flags, _BACKUP_FILE_MODE)
+        except OSError as exc:
+            raise UpstreamFailedError(
+                f"cannot open lock {self._lock_path}: {exc.strerror or exc}"
+            ) from exc
+        try:
+            self._acquire_lock(fd)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def _acquire_lock(self, fd: int) -> None:
+        """``flock(LOCK_EX)`` + 超时：拿不到就 409 apply_busy（阻塞但不无限期）。"""
+
+        deadline = self._mono() + self._lock_timeout_s
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise UpstreamFailedError(
+                        f"cannot lock {self._lock_path}: {exc.strerror or exc}"
+                    ) from exc
+            if self._mono() >= deadline:
+                raise ApplyBusyError(
+                    "another config write holds "
+                    f"{self._lock_path} (waited {self._lock_timeout_s:g}s)"
+                )
+            self._sleeper(_LOCK_POLL_S)
+
+    # ---- 文件系统原语 ---------------------------------------------------
+
+    def _read_file(self, path: str) -> bytes | None:
+        """读普通文件；不存在 → ``None``；符号链接/非普通文件/超限 → 502。"""
+
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise UpstreamFailedError(f"cannot read {path}: {exc.strerror or exc}") from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise UpstreamFailedError(f"refusing to read a non regular file: {path}")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, _READ_CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > self._max_content_bytes:
+                    raise UpstreamFailedError(
+                        f"{path} is larger than {self._max_content_bytes} bytes"
+                    )
+                chunks.append(chunk)
+            return b"".join(chunks)
+        except OSError as exc:
+            raise UpstreamFailedError(f"cannot read {path}: {exc.strerror or exc}") from exc
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _ensure_dir(path: str) -> None:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            try:
+                os.makedirs(path, mode=_DIR_MODE, exist_ok=True)
+                os.chmod(path, _DIR_MODE)
+            except OSError as exc:
+                raise UpstreamFailedError(
+                    f"cannot create directory {path}: {exc.strerror or exc}"
+                ) from exc
+            return
+        except OSError as exc:
+            raise UpstreamFailedError(f"cannot stat {path}: {exc.strerror or exc}") from exc
+        if not stat.S_ISDIR(info.st_mode):
+            raise UpstreamFailedError(f"refusing to use a non directory path: {path}")
+
+    # ---- 参数校验 -------------------------------------------------------
+
+    @staticmethod
+    def _required_revision(value: object) -> str:
+        if not isinstance(value, str) or not is_revision(value):
+            raise InvalidParamsError(
+                f"revision must be a 64 character lowercase sha256 hex string, got {value!r}"
+            )
+        return value
+
+    @classmethod
+    def _optional_revision(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        return cls._required_revision(value)
+
+
+__all__ = [
+    "KEEP_REVISIONS",
+    "LOCK_TIMEOUT_S",
+    "MAX_CONTENT_BYTES",
+    "ConfigStore",
+    "invalid_config_message",
+    "is_revision",
+    "sha256_hex",
+    "utc_timestamp",
+]

@@ -1,10 +1,13 @@
 """环境变量配置：显式、可校验、默认值安全。
 
-所有开关都默认关闭/最保守：
+开关语义：
 
-* ``HELPER_ALLOW_RESTART`` 默认 ``0``：重启动作本期实现了但**默认不开放**。
-* 白名单路径 ``/xbits/etc`` 与 probe 单元名 ``probe.service`` 是常量，不接受
-  环境变量覆盖：它们属于协议契约，不是部署参数。
+* ``HELPER_ALLOW_RESTART`` 默认 ``0``：重启动作实现了但**默认不开放**（apply 的
+  ``restart=true`` 也依赖它）。
+* ``HELPER_ALLOW_CONFIG_APPLY`` 默认 ``1``：写路径是 T-37 的主路径，默认开启；
+  置 0 时 ``config.apply``/``config.rollback`` 都回 501（不写盘）。
+* 白名单路径 ``/xbits/etc``、正式落点、``.revisions``、草稿目录与 probe 单元名都是
+  常量，不接受环境变量覆盖：它们属于协议契约，不是部署参数。
 
 ``--check`` 与真正启动走同一套 ``validate()``，避免“启动时才发现配错”。
 """
@@ -22,6 +25,13 @@ from .protocol import MAX_FRAME_BYTES
 # 契约常量（不可通过 env 覆盖）。
 CONFIG_DIR: Final = "/xbits/etc"
 CONFIG_SUFFIX: Final = ".json"
+# 唯一可写的正式落点：config.apply/rollback 只写这个文件，请求里没有 path 参数。
+CONFIG_TARGET: Final = "/xbits/etc/probe.json"
+# 备份目录：按内容寻址，<sha256>/probe.json；不开放 env 覆盖。
+REVISIONS_DIR: Final = "/xbits/etc/.revisions"
+# 草稿与 apply 锁同在 RuntimeDirectory 下（systemd 保证 /run/probe-helper 存在）。
+DRAFTS_DIR: Final = "/run/probe-helper/drafts"
+APPLY_LOCK_PATH: Final = "/run/probe-helper/apply.lock"
 PROBE_UNIT: Final = "probe.service"
 SYSTEMCTL_BIN: Final = "/usr/bin/systemctl"
 
@@ -32,6 +42,8 @@ SOCKET_DIR_MODE_DEFAULT: Final = 0o755
 SOCKET_PATH_MAX: Final = 100  # sun_path 是 108 字节，留余量
 PROBE_BIN_DEFAULT: Final = "/usr/local/bin/probe"
 ALLOWED_USER_DEFAULT: Final = "probe-ui"
+# 配置文件的属组默认 ``probe``：0640 root:probe 让 probe 进程读得到、其它人读不到。
+CONFIG_GROUP_DEFAULT: Final = "probe"
 MAX_FRAME_MIN: Final = 1024
 MAX_FRAME_MAX: Final = 1024 * 1024
 LOG_LEVELS: Final = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
@@ -83,6 +95,8 @@ class Settings:
     allow_root: bool = True
     probe_bin: str = PROBE_BIN_DEFAULT
     config_dir: str = CONFIG_DIR
+    config_group: str = CONFIG_GROUP_DEFAULT
+    allow_config_apply: bool = True
     allow_restart: bool = False
     max_frame_bytes: int = MAX_FRAME_BYTES
     request_timeout_s: float = 5.0
@@ -96,6 +110,11 @@ class Settings:
         allow_restart = defaults.allow_restart
         if "HELPER_ALLOW_RESTART" in source:
             allow_restart = _parse_bool(source["HELPER_ALLOW_RESTART"], name="HELPER_ALLOW_RESTART")
+        allow_config_apply = defaults.allow_config_apply
+        if "HELPER_ALLOW_CONFIG_APPLY" in source:
+            allow_config_apply = _parse_bool(
+                source["HELPER_ALLOW_CONFIG_APPLY"], name="HELPER_ALLOW_CONFIG_APPLY"
+            )
         max_frame = defaults.max_frame_bytes
         if "HELPER_MAX_FRAME_BYTES" in source:
             max_frame = _parse_int(
@@ -128,6 +147,8 @@ class Settings:
                 source.get("HELPER_ALLOW_ROOT", "1"), name="HELPER_ALLOW_ROOT"
             ),
             probe_bin=source.get("HELPER_PROBE_BIN", defaults.probe_bin),
+            config_group=source.get("HELPER_CONFIG_GROUP", defaults.config_group),
+            allow_config_apply=allow_config_apply,
             allow_restart=allow_restart,
             max_frame_bytes=max_frame,
             request_timeout_s=request_timeout,
@@ -153,6 +174,14 @@ class Settings:
         except PeerLookupError as exc:
             raise ConfigError(str(exc)) from exc
         return PeerPolicy(allowed_uid=uid, allowed_gid=gid, allow_root=self.allow_root)
+
+    def config_gid(self) -> int:
+        """解析 ``HELPER_CONFIG_GROUP``；组名打错时 ``--check`` 就失败。"""
+
+        try:
+            return resolve_gid(self.config_group)
+        except PeerLookupError as exc:
+            raise ConfigError(f"HELPER_CONFIG_GROUP: {exc}") from exc
 
     def validate(self) -> None:
         """结构性校验 + 依赖可执行性校验。不创建任何文件。"""
@@ -199,15 +228,23 @@ class Settings:
             raise ConfigError(f"request_timeout_s out of range: {self.request_timeout_s}")
         if not 1.0 <= self.subprocess_timeout_s <= 120.0:
             raise ConfigError(f"subprocess_timeout_s out of range: {self.subprocess_timeout_s}")
+        # 配置写路径的属组必须能解析：名字打错时宁可在 --check 就失败，也不要等到
+        # 真正 apply 时才发现写出的文件 probe 读不到。
+        self.config_gid()
         # uid/gid 必须能解析：配错名字时宁可在启动/--check 阶段就失败。
         self.peer_policy()
 
 
 __all__ = [
+    "APPLY_LOCK_PATH",
     "CONFIG_DIR",
+    "CONFIG_GROUP_DEFAULT",
     "CONFIG_SUFFIX",
+    "CONFIG_TARGET",
+    "DRAFTS_DIR",
     "PROBE_BIN_DEFAULT",
     "PROBE_UNIT",
+    "REVISIONS_DIR",
     "SOCKET_PATH_DEFAULT",
     "SYSTEMCTL_BIN",
     "ConfigError",
