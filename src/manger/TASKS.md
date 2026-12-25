@@ -267,10 +267,13 @@
          未改 `manger/schemas.py`、未改既有路由的 `response_model`。
       5. 维护协程追加 `purge_audit(now - AUDIT_RETENTION_S)`，保留期固定 90 天；
          `GET /settings` 的 `capabilities` 增加 `audit`。
-      新增 `tests/test_audit.py`：登录成功/失败、规则删除 403/200、配置 apply 503、
-      logout、GET 不记录、未知写路径回退、过滤/倒序/limit 边界、参数非法、未登录 401、
-      响应字段白名单、不泄密（正文/口令/CSRF 不入库）、审计写失败不影响原请求、
-      保留期与 action/result 映射表。
+      新增 `tests/test_audit.py`（18 个用例函数 / 38 个 case）：登录成功/失败、规则删除
+      403/200、配置 apply 503、logout、GET 不记录、未知写路径回退、过滤/倒序/limit 边界、
+      参数非法、未登录 401、响应字段白名单、不泄密（正文/口令/CSRF 不入库）、审计写失败
+      不影响原请求、保留期与 action/result 映射表（映射表 18 个路径逐项锁死）。
+      349 个测试（本轮 +38，基线 311）、总覆盖率 93.75%（`routes/audit.py` 39 行为 100%，
+      `store.py` 98%、`manger/app.py` 92%），ruff/mypy/compileall/`--check` 冒烟全过，
+      run 51806612297（push）/ 51806618800（PR），head `153dc56`，PR #104。
 - [ ] T-44 多管理员与角色（单管理员够用时不做）。
 
 ## T.5 前端协作交付物
