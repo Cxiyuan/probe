@@ -4,7 +4,8 @@
 
 * 只有 ``SPECS`` 里登记的动作可以被调用；未知动作直接 404，不做前缀匹配。
 * 每个动作的参数集合是固定的；多传一个字段就 400，不“宽容地忽略”。
-* 只允许 ``subprocess.run([argv...])`` 形式，绝不拼 shell、绝不用 ``shell=True``。
+* 只允许 ``subprocess.run([argv...])`` 形式：list argv、capture_output、超时硬失败，
+  永远不交给 shell 解释（CI 的 privilege guard 会扫这行，换个说法前先读 DESIGN §6）。
 * 子进程环境是白名单（``PATH`` + ``PROBE_API_TOKEN``），不继承 helper 的整套 env。
 * 路径先 ``realpath`` 再判定是否落在 ``/xbits/etc`` 内，``..``/符号链接越界/非
   ``.json`` 一律拒绝。
