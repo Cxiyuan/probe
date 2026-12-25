@@ -87,11 +87,12 @@ def run(cmd, timeout=300):
         stderr=subprocess.STDOUT,
         text=True,
         timeout=timeout,
+        check=False,
     )
     if result.returncode != 0:
         raise E2EFailure(
-            "command failed (rc=%d): %s\n%s"
-            % (result.returncode, " ".join(cmd), result.stdout)
+            f"command failed (rc={result.returncode}): "
+            f"{' '.join(cmd)}\n{result.stdout}"
         )
     return result.stdout
 
@@ -125,7 +126,7 @@ def wait_for(predicate, timeout, what):
         if last:
             return last
         time.sleep(0.05)
-    raise E2EFailure("timed out waiting for %s (last=%r)" % (what, last))
+    raise E2EFailure(f"timed out waiting for {what} (last={last!r})")
 
 
 def read_state(path):
@@ -138,7 +139,7 @@ def read_state(path):
 
 def wait_state(path, expected, timeout=15.0):
     wait_for(lambda: read_state(path) == expected, timeout,
-             "connector state %s in %s" % (expected, path))
+             f"connector state {expected} in {path}")
 
 
 def pick_free_port():
@@ -151,7 +152,7 @@ def pick_free_port():
 
 
 def http_get(port, path):
-    url = "http://127.0.0.1:%d%s" % (port, path)
+    url = f"http://127.0.0.1:{port}{path}"
     with urllib.request.urlopen(url, timeout=3) as response:
         return response.status, response.read().decode("utf-8")
 
@@ -221,9 +222,8 @@ class Connector:
         check(self.process is None or self.process.poll() is not None,
               "connector is already running")
         with open(self.log_path, "ab") as log_file:
-            log_file.write(("\n===== start %s =====\n" %
-                            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                            ).encode())
+            started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            log_file.write(f"\n===== start {started} =====\n".encode())
             self.process = subprocess.Popen(
                 [self.binary, "--config", self.config_path],
                 stdout=log_file,
@@ -232,8 +232,10 @@ class Connector:
         deadline = time.time() + 15.0
         while time.time() < deadline:
             if self.process.poll() is not None:
-                raise E2EFailure("connector exited during startup (rc=%d); log:\n%s"
-                                 % (self.process.returncode, self.log_tail()))
+                raise E2EFailure(
+                    "connector exited during startup "
+                    f"(rc={self.process.returncode}); log:\n{self.log_tail()}"
+                )
             try:
                 status, body = http_get(self.health_port, "/api/v1/health")
                 if status == 200 and json.loads(body).get("state") == "A":
@@ -241,8 +243,9 @@ class Connector:
             except (OSError, ValueError):
                 pass
             time.sleep(0.05)
-        raise E2EFailure("connector did not become healthy/A; log:\n%s"
-                         % self.log_tail())
+        raise E2EFailure(
+            f"connector did not become healthy/A; log:\n{self.log_tail()}"
+        )
 
     def wait_state(self, expected, timeout=15.0):
         wait_state(self.state_file, expected, timeout=timeout)
@@ -259,8 +262,8 @@ class Connector:
                 self.process.wait()
                 code = -9
             check(not expect_clean or code == 0,
-                  "connector exited with %d on SIGTERM; log:\n%s"
-                  % (code, self.log_tail()))
+                  "connector exited with "
+                  f"{code} on SIGTERM; log:\n{self.log_tail()}")
         self.process = None
 
     def log_text(self):
@@ -271,7 +274,7 @@ class Connector:
 
     def health(self):
         status, body = http_get(self.health_port, "/api/v1/health")
-        check(status == 200, "health endpoint returned %s" % status)
+        check(status == 200, f"health endpoint returned {status}")
         return json.loads(body)
 
 
@@ -281,7 +284,7 @@ class Docker:
     def __init__(self, image, root):
         self.image = image
         self.root = root
-        self.timer_name = "probe-writer-e2e-timer-%d" % os.getpid()
+        self.timer_name = f"probe-writer-e2e-timer-{os.getpid()}"
 
     def run(self, args, timeout=300):
         return run(["docker", "run"] + args, timeout=timeout)
@@ -290,7 +293,7 @@ class Docker:
         return self.run(
             [
                 "--rm",
-                "--user", "%d:%d" % (uid, gid),
+                "--user", f"{uid}:{gid}",
                 "-e", "HOME=/tmp",
                 "--entrypoint", "zeek",
                 self.image,
@@ -306,7 +309,7 @@ class Docker:
         return self.run(
             [
                 "--rm",
-                "--user", "%d:%d" % (uid, gid),
+                "--user", f"{uid}:{gid}",
                 "-v", self.root + ":/work",
                 "-w", "/work/run",
                 "-e", "HOME=/work/home",
@@ -343,7 +346,7 @@ class Docker:
             [
                 "-d",
                 "--name", self.timer_name,
-                "--user", "%d:%d" % (uid, gid),
+                "--user", f"{uid}:{gid}",
                 "--cap-add", "NET_RAW",
                 "--cap-add", "NET_ADMIN",
                 "-v", self.root + ":/work",
@@ -369,7 +372,7 @@ class Docker:
             if "PROBE_UDS writer attached: stream=dns" in self.logs():
                 return
             time.sleep(0.1)
-        raise E2EFailure("timer Zeek did not start; logs:\n%s" % self.logs())
+        raise E2EFailure(f"timer Zeek did not start; logs:\n{self.logs()}")
 
     def running(self):
         result = subprocess.run(
@@ -377,6 +380,7 @@ class Docker:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            check=False,
         )
         return result.returncode == 0 and result.stdout.strip() == "true"
 
@@ -386,6 +390,7 @@ class Docker:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            check=False,
         )
         return result.stdout
 
@@ -398,10 +403,11 @@ class Docker:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            check=False,
         )
         logs = self.logs()
         check(result.returncode == 0,
-              "docker stop failed: %s\n%s" % (result.stdout, logs))
+              f"docker stop failed: {result.stdout}\n{logs}")
         return logs
 
     def remove_timer(self):
@@ -409,6 +415,7 @@ class Docker:
             ["docker", "rm", "-f", self.timer_name],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            check=False,
         )
 
 
@@ -429,7 +436,7 @@ def views(envelope):
 
 def parse_observed_ms(text):
     match = RFC3339_MS.match(text or "")
-    check(match is not None, "invalid observed_at: %r" % text)
+    check(match is not None, f"invalid observed_at: {text!r}")
     base = calendar.timegm(
         datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S").timetuple()
     )
@@ -439,16 +446,17 @@ def parse_observed_ms(text):
 def validate_zeek_envelope(wrapper):
     check(isinstance(wrapper, dict), "mock Kafka line is not an object")
     envelope = wrapper.get("value")
-    check(isinstance(envelope, dict), "mock Kafka wrapper has no envelope: %r" % wrapper)
+    check(isinstance(envelope, dict),
+          f"mock Kafka wrapper has no envelope: {wrapper!r}")
     check(wrapper.get("topic") == ZEEK_TOPIC,
-          "wrong topic: %r" % wrapper.get("topic"))
+          f"wrong topic: {wrapper.get('topic')!r}")
     partition = wrapper.get("partition")
     check(isinstance(partition, int) and 0 <= partition < 2,
-          "invalid partition: %r" % partition)
+          f"invalid partition: {partition!r}")
     check(isinstance(wrapper.get("offset"), int) and wrapper["offset"] >= 0,
-          "invalid offset: %r" % wrapper.get("offset"))
+          f"invalid offset: {wrapper.get('offset')!r}")
     check(isinstance(wrapper.get("timestamp_ms"), int) and wrapper["timestamp_ms"] > 0,
-          "invalid record timestamp_ms: %r" % wrapper.get("timestamp_ms"))
+          f"invalid record timestamp_ms: {wrapper.get('timestamp_ms')!r}")
     key = wrapper.get("key")
     check(isinstance(key, str) and key, "missing partition key")
 
@@ -457,7 +465,7 @@ def validate_zeek_envelope(wrapper):
     check(envelope.get("event_version") == "1.0.0", "wrong event_version")
     event_type = envelope.get("event_type")
     check(isinstance(event_type, str) and event_type.startswith("zeek."),
-          "wrong event_type: %r" % event_type)
+          f"wrong event_type: {event_type!r}")
     event_id = envelope.get("event_id")
     check(isinstance(event_id, str) and event_id, "missing event_id")
 
@@ -470,20 +478,20 @@ def validate_zeek_envelope(wrapper):
     check(typed_view is not None, "envelope has no raw/unmapped view with ts")
     ts = typed_view["ts"]
     check(isinstance(ts, (int, float)) and not isinstance(ts, bool),
-          "Zeek ts must stay a JSON number, got %r" % (ts,))
+          f"Zeek ts must stay a JSON number, got {ts!r}")
     check(abs(observed_ms - round(float(ts) * 1000.0)) <= 1,
-          "observed_at %s is not the Zeek ts %r" % (envelope["observed_at"], ts))
+          f"observed_at {envelope['observed_at']} is not the Zeek ts {ts!r}")
     # pcap generator uses 1700000000 + 1ms per packet; keep the epoch seconds
     # range assertion so a string/format change cannot slip through.
     check(1700000000.0 <= float(ts) < 1700000100.0,
-          "unexpected pcap ts: %r" % (ts,))
+          f"unexpected pcap ts: {ts!r}")
 
     community_id = envelope.get("community_id")
     if isinstance(community_id, str) and community_id:
         check(key == community_id, "partition key is not community_id")
     else:
         check(key == PROBE_ID + ":" + event_id,
-              "fallback partition key mismatch: %r" % key)
+              f"fallback partition key mismatch: {key!r}")
     return envelope, wrapper
 
 
@@ -527,8 +535,8 @@ def check_pcap_records(records):
     check("zeek.dns" in event_types, "no dns event reached mock Kafka")
     check(not any(event_type == "zeek.notice" for event_type in event_types),
           "notice must never be routed to probe.zeek.v1")
-    log("pcap envelopes validated: %d records, event types %s"
-        % (checked, sorted(event_types)))
+    log(f"pcap envelopes validated: {checked} records, "
+        f"event types {sorted(event_types)}")
 
     # nDPI -> Zeek -> writer -> connector -> mock Kafka: the five raw columns
     # must survive verbatim. Connector main (56b0493) still uses the raw
@@ -536,27 +544,28 @@ def check_pcap_records(records):
     # FEAT-05 mapper.
     for port, expected in NDPI_EXPECTED.items():
         view_name, view, _ = find_conn_by_port(records, port)
-        check(view is not None, "no conn record for nDPI client port %d" % port)
+        check(view is not None,
+              f"no conn record for nDPI client port {port}")
         missing = [field for field in NDPI_FIELDS if field not in view]
         check(not missing,
-              "conn port %d view %s lost nDPI fields %s: %r"
-              % (port, view_name, missing, view))
+              f"conn port {port} view {view_name} "
+              f"lost nDPI fields {missing}: {view!r}")
         if "master" in expected:
             check(view["ndpi_master"] == expected["master"],
-                  "port %d ndpi_master=%r" % (port, view["ndpi_master"]))
+                  f"port {port} ndpi_master={view['ndpi_master']!r}")
         check(view["ndpi_app"] == expected["app"],
-              "port %d ndpi_app=%r" % (port, view["ndpi_app"]))
+              f"port {port} ndpi_app={view['ndpi_app']!r}")
         check(view["ndpi_guessed"] is False,
-              "port %d ndpi_guessed=%r" % (port, view["ndpi_guessed"]))
+              f"port {port} ndpi_guessed={view['ndpi_guessed']!r}")
         check(view["ndpi_category"] not in ("", "-", "Unspecified"),
-              "port %d missing ndpi_category" % port)
+              f"port {port} missing ndpi_category")
         check(view["ndpi_confidence"] not in ("", "-", "Unknown"),
-              "port %d missing ndpi_confidence" % port)
-        log("nDPI preserved port=%d view=%s master=%s app=%s category=%s "
-            "confidence=%s guessed=%s"
-            % (port, view_name, view["ndpi_master"], view["ndpi_app"],
-               view["ndpi_category"], view["ndpi_confidence"],
-               view["ndpi_guessed"]))
+              f"port {port} missing ndpi_confidence")
+        log(f"nDPI preserved port={port} view={view_name} "
+            f"master={view['ndpi_master']} app={view['ndpi_app']} "
+            f"category={view['ndpi_category']} "
+            f"confidence={view['ndpi_confidence']} "
+            f"guessed={view['ndpi_guessed']}")
 
     http_records = [w for w in records
                     if w["value"].get("event_type") == "zeek.http"]
@@ -565,7 +574,7 @@ def check_pcap_records(records):
         for _, view in views(wrapper["value"]):
             hosts.append(view.get("host"))
     check("example.com" in hosts,
-          "HTTP host field was not preserved: %r" % hosts)
+          f"HTTP host field was not preserved: {hosts!r}")
     dns_records = [w for w in records
                    if w["value"].get("event_type") == "zeek.dns"]
     queries = []
@@ -573,7 +582,7 @@ def check_pcap_records(records):
         for _, view in views(wrapper["value"]):
             queries.append(view.get("query"))
     check("example.com" in queries,
-          "DNS query field was not preserved: %r" % queries)
+          f"DNS query field was not preserved: {queries!r}")
 
 
 def send_suricata_alert(connector, timestamp):
@@ -599,7 +608,7 @@ def send_suricata_alert(connector, timestamp):
             time.sleep(0.02)
         finally:
             client.close()
-    raise E2EFailure("cannot connect to %s: %s" % (path, last_error))
+    raise E2EFailure(f"cannot connect to {path}: {last_error}")
 
 
 def check_alert_record(connector, timestamp):
@@ -621,8 +630,8 @@ def check_alert_record(connector, timestamp):
           "missing alert event_id")
     check(parse_observed_ms(envelope.get("observed_at")) == parse_observed_ms(timestamp),
           "alert observed_at does not match the EVE timestamp")
-    log("suricata alert envelope validated: topic=%s key=%s observed_at=%s"
-        % (wrapper["topic"], wrapper["key"], envelope["observed_at"]))
+    log(f"suricata alert envelope validated: topic={wrapper['topic']} "
+        f"key={wrapper['key']} observed_at={envelope['observed_at']}")
 
 
 def timer_seqs(connector):
@@ -642,23 +651,23 @@ def wait_timer_seq(connector, minimum, timeout=15.0):
         seqs = timer_seqs(connector)
         return seqs if len(seqs) >= minimum else None
 
-    wait_for(enough, timeout, "timer stream records (>= %d)" % minimum)
+    wait_for(enough, timeout, f"timer stream records (>= {minimum})")
 
 
 def check_contiguous(seqs, context):
     unique = sorted(set(seqs))
-    check(unique, "%s: no timer seq delivered" % context)
-    gaps = [b for a, b in zip(unique, unique[1:]) if b != a + 1]
-    check(not gaps, "%s: timer seq gaps at %r (unique=%r)"
-          % (context, gaps[:10], unique[:20]))
+    check(unique, f"{context}: no timer seq delivered")
+    gaps = [b for a, b in zip(unique, unique[1:], strict=False) if b != a + 1]
+    check(not gaps, f"{context}: timer seq gaps at {gaps[:10]!r} "
+                    f"(unique={unique[:20]!r})")
 
 
 def check_gap(seqs, context):
     unique = sorted(set(seqs))
-    check(len(unique) >= 2, "%s: too few timer seq values" % context)
-    check(any(b != a + 1 for a, b in zip(unique, unique[1:])),
-          "%s: expected a seq gap after KAFKA_UNAVAILABLE, got %r"
-          % (context, unique[-20:]))
+    check(len(unique) >= 2, f"{context}: too few timer seq values")
+    check(any(b != a + 1 for a, b in zip(unique, unique[1:], strict=False)),
+          f"{context}: expected a seq gap after KAFKA_UNAVAILABLE, "
+          f"got {unique[-20:]!r}")
 
 
 def run_timer_scenarios(docker, connector, root, uid, gid):
@@ -666,8 +675,8 @@ def run_timer_scenarios(docker, connector, root, uid, gid):
 
     wait_timer_seq(connector, 5)
     before_restart = timer_seqs(connector)
-    log("timer stream up: %d tick records, seq max=%d"
-        % (len(before_restart), max(before_restart)))
+    log(f"timer stream up: {len(before_restart)} tick records, "
+        f"seq max={max(before_restart)}")
 
     notice_path = os.path.join(root, "timer", "notice.log")
     wait_for(lambda: TIMER_NOTICE in read_text(notice_path), 10.0,
@@ -684,11 +693,11 @@ def run_timer_scenarios(docker, connector, root, uid, gid):
     time.sleep(1.0)
     logs = docker.logs()
     check("event=connect_failed" in logs,
-          "writer did not audit failed reconnect attempts; logs:\n%s" % logs)
+          f"writer did not audit failed reconnect attempts; logs:\n{logs}")
     down_after = len(timer_seqs(connector))
     check(down_after == down_baseline,
-          "connector down but mock Kafka sink changed: %d -> %d"
-          % (down_baseline, down_after))
+          "connector down but mock Kafka sink changed: "
+          f"{down_baseline} -> {down_after}")
     log("connector down: writer kept queueing (connect_failed audited)")
 
     connector.start()
@@ -701,8 +710,8 @@ def run_timer_scenarios(docker, connector, root, uid, gid):
     check(len(after_restart) > down_after,
           "writer did not resume after the connector restart")
     check_contiguous(after_restart, "connector restart")
-    log("connector restart recovered: %d records, seq max=%d, seq contiguous"
-        % (len(after_restart), max(after_restart)))
+    log(f"connector restart recovered: {len(after_restart)} records, "
+        f"seq max={max(after_restart)}, seq contiguous")
 
     # --- KAFKA_UNAVAILABLE: stop writing, audit, no cache, then recover ----
     with open(connector.probe_file, "w", encoding="utf-8") as handle:
@@ -717,10 +726,10 @@ def run_timer_scenarios(docker, connector, root, uid, gid):
     time.sleep(1.0)
     c_after = len(timer_seqs(connector))
     check(c_after == c_baseline,
-          "writer published while Kafka was unavailable: %d -> %d"
-          % (c_baseline, c_after))
-    log("state C: writer dropped and audited new records, sink unchanged (%d)"
-        % c_baseline)
+          "writer published while Kafka was unavailable: "
+          f"{c_baseline} -> {c_after}")
+    log("state C: writer dropped and audited new records, "
+        f"sink unchanged ({c_baseline})")
 
     os.remove(connector.probe_file)
     connector.wait_state("A", timeout=15.0)
@@ -729,19 +738,19 @@ def run_timer_scenarios(docker, connector, root, uid, gid):
 
     def has_seq_gap():
         unique = sorted(set(timer_seqs(connector)))
-        return any(b != a + 1 for a, b in zip(unique, unique[1:]))
+        return any(b != a + 1 for a, b in zip(unique, unique[1:], strict=False))
 
     wait_for(has_seq_gap, 25.0,
              "a post-recovery tick exposing the C seq gap")
     recovered = timer_seqs(connector)
     check_gap(recovered, "KAFKA_UNAVAILABLE recovery")
-    log("state A recovered: %d records, seq gap retained (no disk cache), "
-        "seq max=%d" % (len(recovered), max(recovered)))
+    log(f"state A recovered: {len(recovered)} records, "
+        f"seq gap retained (no disk cache), seq max={max(recovered)}")
 
     # --- shutdown: final audit, notice never routed ------------------------
     logs = docker.stop_timer()
     check("event=final" in logs,
-          "writer did not emit the final audit on shutdown; logs:\n%s" % logs)
+          f"writer did not emit the final audit on shutdown; logs:\n{logs}")
     check("stream=notice" not in logs, "notice must never be attached")
     all_records = read_json_lines(connector.sink(ZEEK_TOPIC))
     for wrapper in all_records:
@@ -762,14 +771,13 @@ def main():
 
     connector_binary = os.path.abspath(args.connector)
     check(os.path.isfile(connector_binary) and os.access(connector_binary, os.X_OK),
-          "probe-connector is not executable: %s" % connector_binary)
+          f"probe-connector is not executable: {connector_binary}")
     workdir = os.path.abspath(args.workdir) if args.workdir else None
     if workdir:
         os.makedirs(workdir, exist_ok=True)
     root = tempfile.mkdtemp(prefix="writer-e2e-", dir=workdir)
     uid, gid = os.getuid(), os.getgid()
-    log("writer e2e root: %s (uid=%d gid=%d image=%s)"
-        % (root, uid, gid, args.image))
+    log(f"writer e2e root: {root} (uid={uid} gid={gid} image={args.image})")
 
     connector = Connector(root, connector_binary)
     docker = Docker(args.image, root)
@@ -777,18 +785,18 @@ def main():
     try:
         # 1. discovery + non-root plugin use
         plugins = docker.plugins(uid, gid)
-        log("zeek -N as %d:%d:\n%s" % (uid, gid, plugins))
+        log(f"zeek -N as {uid}:{gid}:\n{plugins}")
         check("NDPI::Zeek" in plugins, "zeek -N does not list NDPI::Zeek")
         check("PROBE::UDSWriter" in plugins,
               "zeek -N does not list PROBE::UDSWriter")
         arch = run(["docker", "image", "inspect", "-f", "{{.Architecture}}",
                     args.image]).strip()
-        check(arch == "amd64", "image architecture is %r, expected amd64" % arch)
+        check(arch == "amd64", f"image architecture is {arch!r}, expected amd64")
 
         # 2. nDPI M1 regression stays green with the writer plugin present
         m1 = docker.m1_regression()
         check("NDPI::Zeek M1 pcap assertions passed" in m1,
-              "nDPI M1 regression failed:\n%s" % m1)
+              f"nDPI M1 regression failed:\n{m1}")
         log("nDPI M1 pcap regression passed (image unchanged)")
 
         # 3. real Zeek pcap -> writer -> connector -> mock Kafka
@@ -807,10 +815,10 @@ def main():
             if "PROBE_UDS" in line:
                 log("pcap zeek: " + line)
         check("PROBE::UDSWriter plugin loaded" in zeek_log,
-              "writer plugin did not load:\n%s" % zeek_log)
+              f"writer plugin did not load:\n{zeek_log}")
         for stream in ROUTED_STREAMS:
-            check("PROBE_UDS writer attached: stream=%s " % stream in zeek_log,
-                  "writer did not attach to %s:\n%s" % (stream, zeek_log))
+            check(f"PROBE_UDS writer attached: stream={stream} " in zeek_log,
+                  f"writer did not attach to {stream}:\n{zeek_log}")
         for name in ROUTED_ASCII_LOGS:
             path = os.path.join(root, "run", name)
             if not os.path.exists(path):
@@ -821,8 +829,8 @@ def main():
             lines = [line for line in read_text(path).splitlines() if line.strip()]
             records = [line for line in lines if not line.startswith("#")]
             check(not records,
-                  "routed stream %s still wrote ASCII records: %r"
-                  % (name, records[:3]))
+                  f"routed stream {name} still wrote ASCII records: "
+                  f"{records[:3]!r}")
         log("pcap run: all five streams attached, no ASCII records for routed streams")
 
         def has_baseline(records):
@@ -849,7 +857,7 @@ def main():
             "nDPI preserved, reconnect recovered, C audited with no cache")
     except (E2EFailure, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         exit_code = 1
-        print("writer e2e FAILED: %s" % exc, file=sys.stderr)
+        print(f"writer e2e FAILED: {exc}", file=sys.stderr)
     finally:
         timer_logs = docker.logs() if exit_code != 0 else ""
         docker.remove_timer()
@@ -862,9 +870,10 @@ def main():
             print("\n".join(timer_logs.splitlines()[-100:]), file=sys.stderr)
             print("--- connector log (tail) ---", file=sys.stderr)
             print(connector.log_tail(), file=sys.stderr)
-            print("--- work dir kept for inspection: %s ---" % root, file=sys.stderr)
+            print(f"--- work dir kept for inspection: {root} ---",
+                  file=sys.stderr)
         elif args.keep:
-            log("work dir kept: %s" % root)
+            log(f"work dir kept: {root}")
         else:
             shutil.rmtree(root, ignore_errors=True)
     return exit_code
