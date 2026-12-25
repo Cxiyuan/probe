@@ -193,13 +193,15 @@
          CPython 快路径（只做 `_value -= 1`，不让出事件循环），所以「检查 + 获取」在单
          事件循环里是原子的；取不到就 `429 too_many_streams`（message 含 `max`/`active`），
          且不启动子进程。503（journalctl 缺失）、启动时意外异常/取消、流正常结束、
-         客户端断开都归还名额；`released` 标记 + 计数下限保证不会双重归还。
+         客户端断开都归还名额；`release_stream_slot` 是唯一幂等点（计数归零后 no-op），
+         「启动失败」与「生成器 finally」互斥，每个名额恰好归还一次。
       4. `GET /settings` 的 `logs` 段新增 `stream_max`、`active_streams`，原有字段不动。
       并发用例做法：上限设 1 的 app + 注入「阻塞的启动点」（`await asyncio.sleep` 轮询
       `threading.Event`）：第一个 `GET /logs/stream` 在后台线程停在启动点（名额已占、
       响应未返回），主线程发第二个请求断言 429 且启动点只被调用 1 次；放行并 join 后
       再请求 200，`active_streams` 回到 0。
-      测试数与 CI 取证：见 AC-91 及本轮 PR。
+      306 个测试（本轮 +6）、总覆盖率 93.21%（`routes/logs.py` 78 行为 100%），
+      run 51784910053（push）/ 51784915791（PR），head `6ff34a7`，PR #102。
 
 ## T.6 探针侧状态（外部依赖，不在本分支实现）
 

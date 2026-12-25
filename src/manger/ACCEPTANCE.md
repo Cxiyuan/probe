@@ -13,14 +13,14 @@
 ## 当前实测（随 CI 更新）
 
 - `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
-- 300 个测试通过，总覆盖率 93.12%（门禁 65%）；新代码 `routes/config.py`
-  （144 行，含 `_content_bytes`）与 `routes/logs.py`、`manger/static_ui.py` 仍为 100%，
+- 306 个测试通过，总覆盖率 93.21%（门禁 65%）；`routes/logs.py`（78 行，含并发名额）、
+  `routes/config.py`（144 行，含 `_content_bytes`）与 `manger/static_ui.py` 仍为 100%，
   `journal_stream.py` 94%、`helper_client.py` 95%、`store.py` 98%。
-- 证据：run 51776717528（push）与 run 51777147311（pull_request），head `6885a3a`，
-  2026-12-25，含 W12 QA S2（AC-87..AC-89）。上一批：run 51765843532 / 51765848596
-  （W8 日志 SSE T-3A）、51755525764 / 51755533034（W7 加固 T-69）、
-  51751891031 / 51751896658（配置写路径 T-36..T-38）、51606170874（T.2 P0 加固）、
-  51605069854（鉴权边界）。
+- 证据：run 51784910053（push）与 run 51784915791（pull_request），head `6ff34a7`，
+  2026-12-25，含 W15 SSE 并发上限（AC-91）。上一批：run 51776717528 / 51777147311
+  （W12 QA S2，AC-87..AC-89）、51765843532 / 51765848596（W8 日志 SSE T-3A）、
+  51755525764 / 51755533034（W7 加固 T-69）、51751891031 / 51751896658（配置写路径 T-36..T-38）、
+  51606170874（T.2 P0 加固）、51605069854（鉴权边界）。
 
 ## A. 配置与进程
 
