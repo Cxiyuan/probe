@@ -46,6 +46,11 @@ MemoryDenyWriteExecute=yes
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
+# 升级骨架（T-41）：upgrade.probe 本期固定 501、不写盘，所以这里**不放**
+# /var/lib/probe-helper（ReadWritePaths= 指向不存在的目录会让整个 unit 起不来）。
+# 实现阶段（发布产物 + 校验和）落地时改成：
+#   ReadWritePaths=/xbits/etc /run -/var/lib/probe-helper
+# 并由部署先创建 /var/lib/probe-helper/{updates,releases}（0700 root:root）。
 ReadWritePaths=/xbits/etc /run
 ReadOnlyPaths=/opt/probe-helper
 

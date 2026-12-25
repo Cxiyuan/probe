@@ -88,7 +88,7 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
-| HA-01 | `helper --check` 退出 0：socket 路径、`config.target=/xbits/etc/probe.json`、`probe.bin` 可执行、`HELPER_CONFIG_GROUP` 与 `HELPER_ALLOWED_UID/GID` 可解析、7 个动作全部登记、`apply_enabled`/`restart_enabled` 有值 | 脚本 section `0` |
+| HA-01 | `helper --check` 退出 0：socket 路径、`config.target=/xbits/etc/probe.json`、`probe.bin` 可执行、`HELPER_CONFIG_GROUP` 与 `HELPER_ALLOWED_UID/GID` 可解析、9 个动作全部登记（含 `version`/`upgrade.probe`）、`apply_enabled`/`restart_enabled`/`upgrade_enabled` 与 `upgrade.updates_dir` 有值 | 脚本 section `0` |
 | HA-02 | 非法部署参数必须让 `--check` 退出 2（组名不存在、probe 不存在、相对 socket、restart=1 但无 systemctl） | 既有 `tests/test_check.py` + CI `Config smoke` |
 | HA-03 | 危险动作默认关闭：不带 `--apply-test`/`--restart-test` 时脚本不发出 `config.apply` / `system.restart_probe` | 人工审查脚本代码（默认分支） |
 
@@ -137,6 +137,19 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 | HA-22 | 既有 helper 质量门禁不变：ruff / mypy / compileall / `--check` 冒烟 / socket ping 冒烟 / pytest（覆盖率 ≥ 85%） | `helper.yml` |
 | HA-23 | CI **不执行**需要 root 的检查（真实 chown 到 `probe-ui`、`systemctl restart probe.service`、health） | 人工审查 workflow |
 
+### G. 版本与升级骨架（T-41，只读）
+
+本期**没有**任何替换 `/usr/local/bin/probe` 的路径：`upgrade.probe` 只做只读校验后
+返回 `501 unsupported`（DESIGN §14）。因此下面全部条目都不会写二进制。
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| HA-24 | `version` 动作返回 `helper_version`/`probe_bin`/`probe_version`/`probe_error`/`socket`/`actions`/`upgrade_enabled`；`probe --version` 失败/超时/空输出时动作**仍成功**（`probe_version=null` + `probe_error.code`），且不改任何文件 | 脚本 section `j` + `tests/test_version_upgrade.py` |
+| HA-25 | `upgrade.probe` 默认（`HELPER_ALLOW_UPGRADE=0`）回 `501 unsupported`，不产生子进程、不写盘；开关打开后**仍是 501**（message 含“not implemented / nothing was written”） | `tests/test_version_upgrade.py` |
+| HA-26 | `upgrade.probe` 入参错误码：`sha256` 非 64 位小写 hex / 非字符串 / `restart` 非布尔 / 空 artifact / > 64 MiB → `invalid_params`（400）；相对路径、`..`、realpath 越界、末段符号链接、目录本身、文件缺失 → `path_not_allowed`（400） | `tests/test_version_upgrade.py` |
+| HA-27 | `--check` 含 `versions`/`upgrade` 段与 `upgrade_enabled`：`versions.probe_version=null`、`upgrade.implemented=false`、`unsupported_actions=["upgrade.probe"]`；不创建升级目录、不调用 probe | `tests/test_check.py` + 脚本 section `0` |
+| HA-28 | 部署侧（人工）：`/var/lib/probe-helper/{updates,releases}` 由部署创建为 `0700 root:root`；把 `/var/lib/probe-helper` 加进 unit 的 `ReadWritePaths` 属于**实现阶段**（DESIGN §14.5），本期不加 | 人工（`stat -c '%a %U %G'`） |
+
 ## 3. 预期输出（摘要）
 
 只读验收成功时大致如下（顺序可变）：
@@ -148,9 +161,11 @@ probe-helper 真机验收（T-38）
 == 0. helper 自检（--check） ==
 [PASS] helper --check 退出 0
 [PASS] socket 路径与脚本一致
-[PASS] 动作清单包含全部 7 个动作
+[PASS] 动作清单包含全部 9 个动作
 [PASS] config.apply 开关（HELPER_ALLOW_CONFIG_APPLY）=true
 [PASS] restart 开关（HELPER_ALLOW_RESTART）=false
+[PASS] upgrade 开关（HELPER_ALLOW_UPGRADE）=false
+[PASS] upgrade.updates_dir=/var/lib/probe-helper/updates
 ...
 == a. systemd 单元与加固 ==
 [PASS] unit probe-helper.service is-active=active
@@ -321,6 +336,31 @@ stderr 一行 `error: ...`，逐项对照：
 - 重启后 probe 可能需要几秒；脚本轮询约 15s，仍失败时看
   `journalctl -u probe.service -n 50`。
 
+### 4.8 `version` / `upgrade.probe`（T-41 骨架）
+
+```bash
+# helper --check 的版本/升级段（本期 probe_version 恒为 null：--check 不跑 probe）
+/opt/probe-helper/venv/bin/probe-helper --check | jq '.versions, .upgrade, .unsupported_actions'
+# 真实 probe 的版本输出：helper 的 version 动作跑的就是这一条
+/usr/local/bin/probe --version; echo "exit=$?"
+# 本期不应出现 /var/lib/probe-helper（实现阶段才会加进 ReadWritePaths）
+systemctl show probe-helper.service -p ReadWritePaths --no-pager
+ls -ld /var/lib/probe-helper /var/lib/probe-helper/updates 2>&1 || true
+```
+
+- `versions.probe_version` 为空且 `probe_error.code=upstream_failed`：probe `--version`
+  非 0 退出或没有输出（例如装了个不认 `--version` 的旧二进制）。`--check` 的
+  `probe.bin` 只校验“存在 + 可执行”，不会跑它。
+- `probe_error.code=upstream_timeout`：probe 在 `HELPER_SUBPROCESS_TIMEOUT_S`（默认 10s）
+  内没有返回；这不影响 `version` 动作本身成功。
+- `upgrade.probe → 501 unsupported` 是**本期预期**（DESIGN §14）：message 会区分
+  “开关关闭（`HELPER_ALLOW_UPGRADE=0`）”与“校验通过但未实现（pending release artifacts）”。
+- `path_not_allowed`：artifact 不在 `/var/lib/probe-helper/updates/`、末段是符号链接、
+  不是普通文件或不存在。`invalid_params`：`sha256` 不是 64 位小写 hex、`restart` 非布尔、
+  文件为空或超过 64 MiB。
+- **不要在验收机上为了“试试升级”而真的替换** `/usr/local/bin/probe`：本期没有任何
+  替换路径；出现替换行为说明跑的不是本版本。
+
 ## 5. 破坏性测试（仅限一次性验收机）
 
 `config.apply` 的写路径验收**不要在生产机执行**。脚本即使 apply 相同内容，
@@ -372,6 +412,9 @@ curl -fsS -X POST -b cookie.txt -H 'X-CSRF-Token: ...' \
 | `config.apply` 写真实 `/xbits/etc` | 不跑 | 临时目录注入 | ✅ 脚本 g（一次性机） |
 | `systemctl restart probe.service` | 不跑 | 不跑 | ✅ 脚本 h（一次性机） |
 | probe `/api/v1/health` | 不跑 | 不跑 | ✅ 脚本 h（一次性机） |
+| `version` 动作（`probe --version`） | 不跑 | ✅ pytest（fake runner）+ socket 冒烟 | ✅ 脚本 j（真实 probe） |
+| `upgrade.probe` 参数校验与 501 | 不跑 | ✅ pytest（临时目录，不写盘） | ✅ 脚本 j（开关关闭时 501） |
+| 真实替换 `/usr/local/bin/probe` | 不跑 | 不跑（未实现） | 不跑（未实现） |
 
 说明：`.github/workflows/helper.yml` 只做脚本语法与既有质量门禁，
 **不执行**任何需要 root 的真实检查；真实条目由本文件 §2 E 节在验收机执行。

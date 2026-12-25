@@ -6,8 +6,11 @@
   ``restart=true`` 也依赖它）。
 * ``HELPER_ALLOW_CONFIG_APPLY`` 默认 ``1``：写路径是 T-37 的主路径，默认开启；
   置 0 时 ``config.apply``/``config.rollback`` 都回 501（不写盘）。
-* 白名单路径 ``/xbits/etc``、正式落点、``.revisions``、草稿目录与 probe 单元名都是
-  常量，不接受环境变量覆盖：它们属于协议契约，不是部署参数。
+* ``HELPER_ALLOW_UPGRADE`` 默认 ``0``：升级骨架（T-41）的开关；打开也只是走到
+  “校验通过后 501”，真正的替换要等发布产物（DESIGN §14）。
+* 白名单路径 ``/xbits/etc``、正式落点、``.revisions``、草稿目录、probe 单元名以及
+  升级目录 ``/var/lib/probe-helper/{updates,releases}`` 都是常量，不接受环境变量
+  覆盖：它们属于协议契约，不是部署参数。
 
 ``--check`` 与真正启动走同一套 ``validate()``，避免“启动时才发现配错”。
 """
@@ -34,6 +37,13 @@ DRAFTS_DIR: Final = "/run/probe-helper/drafts"
 APPLY_LOCK_PATH: Final = "/run/probe-helper/apply.lock"
 PROBE_UNIT: Final = "probe.service"
 SYSTEMCTL_BIN: Final = "/usr/bin/systemctl"
+# 升级骨架（T-41）：artifact 只能来自固定目录（发布产物由外部预先落盘，helper
+# 不下载）；旧二进制备份目录与大小上限同理，都是协议常量，不接受 env 覆盖。
+UPGRADE_STATE_DIR: Final = "/var/lib/probe-helper"
+UPDATES_DIR: Final = "/var/lib/probe-helper/updates"
+RELEASES_DIR: Final = "/var/lib/probe-helper/releases"
+MAX_ARTIFACT_BYTES: Final = 64 * 1024 * 1024
+MAX_ARTIFACT_PATH_CHARS: Final = 4096
 
 # 默认值。
 SOCKET_PATH_DEFAULT: Final = "/run/probe-helper.sock"
@@ -98,6 +108,7 @@ class Settings:
     config_group: str = CONFIG_GROUP_DEFAULT
     allow_config_apply: bool = True
     allow_restart: bool = False
+    allow_upgrade: bool = False
     max_frame_bytes: int = MAX_FRAME_BYTES
     request_timeout_s: float = 5.0
     subprocess_timeout_s: float = 10.0
@@ -114,6 +125,11 @@ class Settings:
         if "HELPER_ALLOW_CONFIG_APPLY" in source:
             allow_config_apply = _parse_bool(
                 source["HELPER_ALLOW_CONFIG_APPLY"], name="HELPER_ALLOW_CONFIG_APPLY"
+            )
+        allow_upgrade = defaults.allow_upgrade
+        if "HELPER_ALLOW_UPGRADE" in source:
+            allow_upgrade = _parse_bool(
+                source["HELPER_ALLOW_UPGRADE"], name="HELPER_ALLOW_UPGRADE"
             )
         max_frame = defaults.max_frame_bytes
         if "HELPER_MAX_FRAME_BYTES" in source:
@@ -150,6 +166,7 @@ class Settings:
             config_group=source.get("HELPER_CONFIG_GROUP", defaults.config_group),
             allow_config_apply=allow_config_apply,
             allow_restart=allow_restart,
+            allow_upgrade=allow_upgrade,
             max_frame_bytes=max_frame,
             request_timeout_s=request_timeout,
             subprocess_timeout_s=subprocess_timeout,
@@ -233,6 +250,9 @@ class Settings:
         self.config_gid()
         # uid/gid 必须能解析：配错名字时宁可在启动/--check 阶段就失败。
         self.peer_policy()
+        # ``HELPER_ALLOW_UPGRADE`` 只做布尔解析（上面 from_env），不校验
+        # ``UPDATES_DIR`` 是否存在：升级目录由部署创建，本期 upgrade.probe 不写盘、
+        # ``--check`` 也不得创建或要求任何目录（DESIGN §8/§14）。
 
 
 __all__ = [
@@ -242,11 +262,16 @@ __all__ = [
     "CONFIG_SUFFIX",
     "CONFIG_TARGET",
     "DRAFTS_DIR",
+    "MAX_ARTIFACT_BYTES",
+    "MAX_ARTIFACT_PATH_CHARS",
     "PROBE_BIN_DEFAULT",
     "PROBE_UNIT",
+    "RELEASES_DIR",
     "REVISIONS_DIR",
     "SOCKET_PATH_DEFAULT",
     "SYSTEMCTL_BIN",
+    "UPDATES_DIR",
+    "UPGRADE_STATE_DIR",
     "ConfigError",
     "Settings",
 ]

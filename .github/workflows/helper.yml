@@ -133,18 +133,31 @@ jobs:
                  and .socket.mode == "0660"
                  and .peer.allowed_uid == ($uid | tonumber)
                  and .actions == ["config.validate", "config.validate_content", "config.apply",
-                                  "config.revisions", "config.rollback", "system.restart_probe", "ping"]
-                 and .unsupported_actions == []
+                                  "config.revisions", "config.rollback", "system.restart_probe",
+                                  "version", "upgrade.probe", "ping"]
+                 and .unsupported_actions == ["upgrade.probe"]
                  and .apply_enabled == true
                  and .restart_enabled == false
+                 and .upgrade_enabled == false
+                 and .upgrade.updates_dir == "/var/lib/probe-helper/updates"
+                 and .upgrade.releases_dir == "/var/lib/probe-helper/releases"
+                 and .upgrade.max_artifact_bytes == 67108864
+                 and .upgrade.implemented == false
+                 and (.versions.helper_version | length) > 0
+                 and .versions.probe_version == null
                  and .config.group == $gid
                  and .config.target == "/xbits/etc/probe.json"
                  and .config.revisions_dir == "/xbits/etc/.revisions"
                  and .config.drafts_dir == "/run/probe-helper/drafts"
                  and .config.max_content_bytes == 56448' "${RUNNER_TEMP}/helper-check.json" >/dev/null
           test ! -e "${HELPER_SOCKET_PATH}"
+          test ! -e /var/lib/probe-helper
           if HELPER_SOCKET_PATH="relative.sock" python -m probe_helper --check; then
             echo "a relative socket path must be rejected" >&2
+            exit 1
+          fi
+          if HELPER_ALLOW_UPGRADE="maybe" python -m probe_helper --check; then
+            echo "an invalid HELPER_ALLOW_UPGRADE must be rejected" >&2
             exit 1
           fi
           if HELPER_CONFIG_GROUP="probe-helper-no-such-group" python -m probe_helper --check; then

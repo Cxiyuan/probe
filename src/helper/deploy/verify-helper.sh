@@ -13,7 +13,8 @@
 #   f. config.revisions：active 与 sha256sum 一致；
 #   g. --apply-test：备份 → 用同样内容 apply → 校验 revision/备份（可选）；
 #   h. --restart-test：经 helper 重启 probe（开关关闭时直连 systemctl）→ health（可选）；
-#   i. journalctl 最近 50 行的 traceback/EPERM（提示性，不判失败）。
+#   i. journalctl 最近 50 行的 traceback/EPERM（提示性，不判失败）；
+#   j. version / upgrade 骨架（T-41）：版本清单可读，upgrade.probe 本期固定 501。
 #
 # 默认只读：不调用 config.apply / system.restart_probe。危险动作必须显式传
 # --apply-test / --restart-test，并在终端里二次输入确认词（--yes 跳过确认，
@@ -71,6 +72,8 @@ CONFIG_GID=""
 MAX_CONTENT_BYTES=""
 APPLY_ENABLED=""
 RESTART_ENABLED=""
+UPGRADE_ENABLED=""
+UPDATES_DIR_CHECK=""
 ALLOW_ROOT=""
 ROOT_ALLOWED=1
 CHECK_JSON=""
@@ -685,14 +688,14 @@ check_helper_selfcheck() {
     local actions required missing=""
     actions=$(get_field "actions" "$CHECK_JSON")
     for required in ping config.validate config.validate_content config.apply \
-        config.revisions config.rollback system.restart_probe; do
+        config.revisions config.rollback system.restart_probe version upgrade.probe; do
         case "$actions" in
             *"\"$required\""*) ;;
             *) missing="$missing $required" ;;
         esac
     done
     if [ -z "$missing" ]; then
-        pass "动作清单包含全部 7 个动作"
+        pass "动作清单包含全部 9 个动作"
     else
         fail "动作清单缺少：$missing"
     fi
@@ -704,6 +707,8 @@ check_helper_selfcheck() {
     MAX_CONTENT_BYTES=$(get_field "config.max_content_bytes" "$CHECK_JSON")
     APPLY_ENABLED=$(get_field "apply_enabled" "$CHECK_JSON")
     RESTART_ENABLED=$(get_field "restart_enabled" "$CHECK_JSON")
+    UPGRADE_ENABLED=$(get_field "upgrade_enabled" "$CHECK_JSON")
+    UPDATES_DIR_CHECK=$(get_field "upgrade.updates_dir" "$CHECK_JSON")
     REVISIONS_DIR=$(get_field "config.revisions_dir" "$CHECK_JSON")
     DRAFTS_DIR=$(get_field "config.drafts_dir" "$CHECK_JSON")
     if [ -z "$REVISIONS_DIR" ]; then REVISIONS_DIR=/xbits/etc/.revisions; fi
@@ -721,7 +726,19 @@ check_helper_selfcheck() {
     if [ -z "$ALLOW_ROOT" ]; then
         fail "helper --check 缺少 peer.allow_root"
     fi
-    note "apply_enabled=$APPLY_ENABLED restart_enabled=$RESTART_ENABLED allow_root=$ALLOW_ROOT"
+    if [ -z "$UPGRADE_ENABLED" ]; then
+        fail "helper --check 缺少 upgrade_enabled"
+    else
+        pass "upgrade 开关（HELPER_ALLOW_UPGRADE）=$UPGRADE_ENABLED"
+    fi
+    if [ -z "$UPDATES_DIR_CHECK" ]; then
+        fail "helper --check 缺少 upgrade.updates_dir"
+    elif [ "$UPDATES_DIR_CHECK" = "/var/lib/probe-helper/updates" ]; then
+        pass "upgrade.updates_dir=$UPDATES_DIR_CHECK"
+    else
+        fail "upgrade.updates_dir=$UPDATES_DIR_CHECK（期望 /var/lib/probe-helper/updates）"
+    fi
+    note "apply_enabled=$APPLY_ENABLED restart_enabled=$RESTART_ENABLED upgrade_enabled=$UPGRADE_ENABLED allow_root=$ALLOW_ROOT"
     note "max_content_bytes=${MAX_CONTENT_BYTES:-?} revisions=$REVISIONS_DIR drafts=$DRAFTS_DIR"
     return 0
 }
@@ -1472,6 +1489,67 @@ check_journal() {
 }
 
 # ---------------------------------------------------------------------------
+# j. version / upgrade 骨架（T-41，只读）
+# ---------------------------------------------------------------------------
+
+check_version() {
+    section "j. version / upgrade 骨架（T-41）"
+    if [ "$ROOT_ALLOWED" -eq 0 ]; then
+        skip "HELPER_ALLOW_ROOT=0：以 root 调用会被 peer_not_allowed 拒绝，跳过本节"
+        return 0
+    fi
+    helper_call version '{}'
+    if [ "$CLIENT_RC" -ne 0 ]; then
+        fail "version（客户端失败：${CLIENT_ERR}）"
+    elif ! json_get "ok" "$RESP" || [ "$JV" != "true" ]; then
+        fail "version → ok=$(get_field "ok" "$RESP") code=$(get_field "error.code" "$RESP")"
+    else
+        local helper_version probe_version probe_error
+        helper_version=$(get_field "result.helper_version" "$RESP")
+        probe_version=$(get_field "result.probe_version" "$RESP")
+        probe_error=$(get_field "result.probe_error.code" "$RESP")
+        if [ -n "$helper_version" ]; then
+            pass "version → helper_version=$helper_version"
+        else
+            fail "version 缺少 result.helper_version"
+        fi
+        if [ -n "$probe_version" ]; then
+            pass "version → probe_version=$probe_version"
+        else
+            warn "version → probe_version 为空（probe_error=${probe_error:-<none>}）；probe --version 失败不阻塞该动作"
+        fi
+    fi
+
+    # upgrade.probe 本期固定 501：开关关闭时“开关先于文件系统”（越界路径也回 501）。
+    local sha_sentinel="" params=""
+    printf -v sha_sentinel '%064d' 0
+    params=$("$PYTHON" -c 'import json, sys
+print(json.dumps({"artifact_path": sys.argv[1], "sha256": sys.argv[2]}))' \
+        /var/lib/probe-helper/updates/verify-missing-artifact "$sha_sentinel")
+    if [ "$UPGRADE_ENABLED" = "true" ]; then
+        assert_helper_error "upgrade.probe 缺失 artifact → path_not_allowed（开关已开，本期仍 501）" \
+            upgrade.probe "$params" path_not_allowed
+    else
+        assert_helper_error "upgrade.probe（HELPER_ALLOW_UPGRADE=0）→ unsupported" \
+            upgrade.probe "$params" unsupported
+    fi
+
+    if [ -d /var/lib/probe-helper ]; then
+        local state_mode=""
+        state_mode=$(stat -c '%a %U %G %n' /var/lib/probe-helper/updates 2>/dev/null || true)
+        if [ "$state_mode" = "700 root root /var/lib/probe-helper/updates" ]; then
+            pass "updates 目录权限 0700 root:root"
+        else
+            warn "/var/lib/probe-helper/updates 权限不符合 0700 root:root（本期 upgrade.probe 不写盘，不硬失败）"
+            note "实际：${state_mode:-<缺失>}"
+        fi
+    else
+        note "未安装 /var/lib/probe-helper（升级实现阶段再创建也是合法的）"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
@@ -1517,6 +1595,7 @@ check_revisions
 check_apply
 check_restart
 check_journal
+check_version
 
 printf '\n== 汇总 ==\n'
 printf 'PASS %d  FAIL %d  WARN %d  SKIP %d\n' \
