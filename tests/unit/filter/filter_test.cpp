@@ -72,8 +72,11 @@ struct FrameSpec {
     std::uint32_t src = 0;
     std::uint32_t dst = 0;
     std::uint8_t proto = 6;
+    std::uint16_t sport = 12345;
     std::uint16_t dport = 0;
     std::uint16_t fragment_offset = 0;
+    bool more_fragments = false;
+    std::uint16_t ip_id = 0x1234;
     bool with_l4 = true;
     bool vlan = false;
     std::uint16_t ether_type = 0x0800;
@@ -99,15 +102,16 @@ std::vector<std::uint8_t> build_frame(const FrameSpec& spec) {
     frame.push_back(0x45);  // version 4, IHL 5
     frame.push_back(0x00);
     append_be16(frame, total_length);
-    append_be16(frame, 0x1234);
-    append_be16(frame, spec.fragment_offset);
+    append_be16(frame, spec.ip_id);
+    append_be16(frame, static_cast<std::uint16_t>(
+                           (spec.more_fragments ? 0x2000 : 0) | (spec.fragment_offset & 0x1FFF)));
     frame.push_back(64);  // ttl
     frame.push_back(spec.proto);
     append_be16(frame, 0x0000);
     append_be32(frame, spec.src);
     append_be32(frame, spec.dst);
     if (spec.with_l4) {
-        append_be16(frame, 12345);  // source port
+        append_be16(frame, spec.sport);
         append_be16(frame, spec.dport);
     }
     return frame;
@@ -425,6 +429,138 @@ void test_default_allow_configuration() {
     CHECK_FALSE(filter->current()->matches(view_of(frame)));
 }
 
+// FEAT-01：正向 + 交换五元组回程两次评估；canonical 方向不参与规则语义。
+void test_bidirectional_matches(probe::IFilter& filter) {
+    // 规则语义：src_ip=客户端，dst_ip=服务端，dst_port=服务端端口。
+    std::vector<probe::Rule> src_rules;
+    src_rules.push_back(make_rule("10.0.0.0/8", "any", 443, probe::kTcpProto));
+    std::shared_ptr<const probe::FilterSnapshot> src_snapshot =
+        build_snapshot(filter, src_rules);
+
+    FrameSpec forward;
+    forward.src = 0x0A010203u;   // 10.1.2.3 客户端
+    forward.dst = 0x08080808u;   // 8.8.8.8 服务端
+    forward.proto = probe::kTcpProto;
+    forward.sport = 40000;
+    forward.dport = 443;
+    const std::vector<std::uint8_t> forward_frame = build_frame(forward);
+    CHECK_TRUE(src_snapshot->matches(view_of(forward_frame)));
+    CHECK_TRUE(src_snapshot->matches_flow(view_of(forward_frame)));
+
+    FrameSpec reverse = forward;
+    reverse.src = forward.dst;
+    reverse.dst = forward.src;
+    reverse.sport = 443;
+    reverse.dport = 40000;
+    const std::vector<std::uint8_t> reverse_frame = build_frame(reverse);
+    CHECK_FALSE(src_snapshot->matches(view_of(reverse_frame)));
+    CHECK_TRUE(src_snapshot->matches_flow(view_of(reverse_frame)));
+
+    FrameSpec unrelated = forward;
+    unrelated.src = 0x01020304u;  // 1.2.3.4 不在客户端 CIDR
+    const std::vector<std::uint8_t> unrelated_frame = build_frame(unrelated);
+    CHECK_FALSE(src_snapshot->matches(view_of(unrelated_frame)));
+    CHECK_FALSE(src_snapshot->matches_flow(view_of(unrelated_frame)));
+
+    // dst_ip 约束（客户端任意）：回程包按“包源端口 == dst_port”命中。
+    std::vector<probe::Rule> dst_rules;
+    dst_rules.push_back(make_rule("any", "10.0.0.1", 443, probe::kTcpProto));
+    std::shared_ptr<const probe::FilterSnapshot> dst_snapshot =
+        build_snapshot(filter, dst_rules);
+    FrameSpec to_server;
+    to_server.src = 0xC0000205u;  // 192.0.2.5
+    to_server.dst = 0x0A000001u;  // 10.0.0.1
+    to_server.proto = probe::kTcpProto;
+    to_server.sport = 5555;
+    to_server.dport = 443;
+    CHECK_TRUE(dst_snapshot->matches_flow(view_of(build_frame(to_server))));
+
+    FrameSpec from_server = to_server;
+    from_server.src = to_server.dst;
+    from_server.dst = to_server.src;
+    from_server.sport = 443;
+    from_server.dport = 5555;
+    CHECK_FALSE(dst_snapshot->matches(view_of(build_frame(from_server))));
+    CHECK_TRUE(dst_snapshot->matches_flow(view_of(build_frame(from_server))));
+
+    FrameSpec wrong_source_port = from_server;
+    wrong_source_port.sport = 444;
+    CHECK_FALSE(dst_snapshot->matches_flow(view_of(build_frame(wrong_source_port))));
+
+    // UDP + 双 CIDR：正反两向都允许。
+    std::vector<probe::Rule> udp_rules;
+    udp_rules.push_back(make_rule("10.0.0.0/8", "192.168.0.0/16", 53, probe::kUdpProto));
+    std::shared_ptr<const probe::FilterSnapshot> udp_snapshot = build_snapshot(filter, udp_rules);
+    FrameSpec udp_forward;
+    udp_forward.src = 0x0A010203u;
+    udp_forward.dst = 0xC0A80505u;  // 192.168.5.5
+    udp_forward.proto = probe::kUdpProto;
+    udp_forward.sport = 40000;
+    udp_forward.dport = 53;
+    CHECK_TRUE(udp_snapshot->matches_flow(view_of(build_frame(udp_forward))));
+    FrameSpec udp_reverse = udp_forward;
+    udp_reverse.src = udp_forward.dst;
+    udp_reverse.dst = udp_forward.src;
+    udp_reverse.sport = 53;
+    udp_reverse.dport = 40000;
+    CHECK_FALSE(udp_snapshot->matches(view_of(build_frame(udp_reverse))));
+    CHECK_TRUE(udp_snapshot->matches_flow(view_of(build_frame(udp_reverse))));
+
+    // ICMP 无端口：只可能命中 any 端口/协议规则；回程同样按 IP 交换评估。
+    std::vector<probe::Rule> icmp_rules;
+    icmp_rules.push_back(make_rule("10.0.0.1", "any", probe::kAnyPort, probe::kAnyProto));
+    std::shared_ptr<const probe::FilterSnapshot> icmp_snapshot =
+        build_snapshot(filter, icmp_rules);
+    FrameSpec icmp_request;
+    icmp_request.src = 0x0A000001u;
+    icmp_request.dst = 0x08080808u;
+    icmp_request.proto = 1;
+    icmp_request.with_l4 = false;
+    CHECK_TRUE(icmp_snapshot->matches_flow(view_of(build_frame(icmp_request))));
+    FrameSpec icmp_reply = icmp_request;
+    icmp_reply.src = icmp_request.dst;
+    icmp_reply.dst = icmp_request.src;
+    CHECK_FALSE(icmp_snapshot->matches(view_of(build_frame(icmp_reply))));
+    CHECK_TRUE(icmp_snapshot->matches_flow(view_of(build_frame(icmp_reply))));
+
+    // 带端口规则不得命中 ICMP。
+    std::vector<probe::Rule> port_rules;
+    port_rules.push_back(make_rule("10.0.0.0/8", "any", 443, probe::kTcpProto));
+    std::shared_ptr<const probe::FilterSnapshot> port_snapshot =
+        build_snapshot(filter, port_rules);
+    CHECK_FALSE(port_snapshot->matches_flow(view_of(build_frame(icmp_request))));
+
+    // 非首分片不解析端口：端口规则不命中；IP+协议规则仍命中。
+    FrameSpec fragment = forward;
+    fragment.fragment_offset = 1;
+    CHECK_FALSE(port_snapshot->matches_flow(view_of(build_frame(fragment))));
+    std::vector<probe::Rule> ip_proto_rules;
+    ip_proto_rules.push_back(make_rule("10.0.0.0/8", "any", probe::kAnyPort,
+                                       probe::kTcpProto));
+    CHECK_TRUE(build_snapshot(filter, ip_proto_rules)->matches_flow(view_of(build_frame(fragment))));
+
+    // 非 IPv4 只被全通配规则命中；畸形 IPv4 不命中。
+    std::vector<probe::Rule> wildcard_rules;
+    wildcard_rules.push_back(
+        make_rule("any", "any", probe::kAnyPort, probe::kAnyProto));
+    std::shared_ptr<const probe::FilterSnapshot> wildcard =
+        build_snapshot(filter, wildcard_rules);
+    FrameSpec ipv6_spec;
+    ipv6_spec.ether_type = 0x86DD;
+    ipv6_spec.payload_only = 40;
+    CHECK_TRUE(wildcard->matches_flow(view_of(build_frame(ipv6_spec))));
+    CHECK_FALSE(port_snapshot->matches_flow(view_of(build_frame(ipv6_spec))));
+
+    std::vector<std::uint8_t> malformed = build_frame(forward);
+    malformed.resize(14 + 12);
+    CHECK_FALSE(wildcard->matches_flow(view_of(malformed)));
+
+    // 规则表为空：沿用 default_allow（含截断帧），与 matches() 一致。
+    std::shared_ptr<const probe::FilterSnapshot> empty = build_snapshot(filter, {});
+    const std::vector<std::uint8_t> short_frame(10, 0x00);
+    CHECK_TRUE(empty->matches_flow(view_of(short_frame)));
+}
+
 // A19：畸形/截断 IPv4 不命中任何规则（含全通配），防残帧绕过四元组过滤。
 void test_malformed_ipv4_never_matches(probe::IFilter& filter) {
     std::vector<probe::Rule> rules;
@@ -493,6 +629,7 @@ int main() {
     test_snapshot_lifecycle(*filter);
     test_snapshot_limits();
     test_matches(*filter);
+    test_bidirectional_matches(*filter);
     test_malformed_ipv4_never_matches(*filter);
     test_match_without_port_parsing(*filter);
     test_default_allow_configuration();

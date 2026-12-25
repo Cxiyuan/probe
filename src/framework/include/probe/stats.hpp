@@ -32,6 +32,59 @@ struct EngineCounters {
     Rates sent_rates;
 };
 
+// 流级筛选审计事件（FEAT-01）。计数只按次数累计，不按字节。
+enum class FlowEvent : std::uint8_t {
+    kNew = 0,          // 新建并写入流表
+    kHit,              // 命中已建流，复用决策
+    kDeny,             // 新流被规则拒绝
+    kDenyCacheHit,     // 命中 deny cache，未重复跑规则
+    kDenyCacheEvict,   // deny cache 容量/过期淘汰
+    kTimeout,          // idle timeout 拆流
+    kEvict,            // 容量 fail_open 下淘汰 LRU 流
+    kCapacityDrop,     // 容量 fail_closed 下新流被丢弃
+    kInternalError,    // 筛选器/流表内部错误（按策略处理）
+    kNoSnapshot,       // 无规则快照，fail-closed
+    kDispatchError,    // dispatch 提交异常（App 审计）
+    kMalformedFrame,   // 畸形 IPv4/截断帧（不建流）
+    kFragmentBuffered, // 非首分片进入有界缓存
+    kFragmentReleased, // 缓存分片随首片判定放行
+    kFragmentDropped,  // 缓存分片被判定丢弃
+    kFragmentOverflow, // 分片缓存溢出，当前分片丢弃
+    kFragmentTimeout,  // 分片缓存超时，整组丢弃
+};
+
+struct FlowGauges {
+    std::uint64_t active_flows = 0;
+    std::uint64_t deny_cache_entries = 0;
+    std::uint64_t buffered_fragments = 0;
+    std::uint64_t buffered_fragment_bytes = 0;
+};
+
+struct FlowCounters {
+    std::uint64_t new_flows = 0;
+    std::uint64_t hits = 0;
+    std::uint64_t denied = 0;
+    std::uint64_t deny_cache_hits = 0;
+    std::uint64_t deny_cache_evictions = 0;
+    std::uint64_t timeouts = 0;
+    std::uint64_t evictions = 0;
+    std::uint64_t capacity_drops = 0;
+    std::uint64_t internal_errors = 0;
+    std::uint64_t no_snapshot = 0;
+    std::uint64_t dispatch_errors = 0;
+    std::uint64_t malformed_frames = 0;
+    std::uint64_t fragments_buffered = 0;
+    std::uint64_t fragments_released = 0;
+    std::uint64_t fragments_dropped = 0;
+    std::uint64_t fragment_overflows = 0;
+    std::uint64_t fragment_timeouts = 0;
+    // gauge（非累计）
+    std::uint64_t active_flows = 0;
+    std::uint64_t deny_cache_entries = 0;
+    std::uint64_t buffered_fragments = 0;
+    std::uint64_t buffered_fragment_bytes = 0;
+};
+
 struct StatsSnapshot {
     std::uint64_t uptime_ms = 0;
     Counter captured;
@@ -42,6 +95,7 @@ struct StatsSnapshot {
     Counter all_down_drops;
     Rates captured_rates;
     std::array<EngineCounters, kEngineCount> engines{};
+    FlowCounters flow;
 };
 
 // 计数类接口由 capture 线程、dispatch 工作线程与 API 线程并发调用，实现必须线程安全。
@@ -60,6 +114,11 @@ public:
     virtual void on_send_error(Engine engine, std::size_t bytes) noexcept = 0;
     virtual void on_mtu_error(Engine engine, std::size_t bytes) noexcept = 0;
     virtual void on_unavailable_drop(Engine engine, std::size_t bytes) noexcept = 0;
+
+    // 流级筛选审计（FEAT-01）。默认空实现：只关心基础计数的实现可不覆盖。
+    // 与 on_* 一样必须无锁、可在 capture 线程调用。
+    virtual void on_flow_event(FlowEvent event) noexcept { (void)event; }
+    virtual void on_flow_gauges(const FlowGauges& gauges) noexcept { (void)gauges; }
 
     // 快照必须可在抓包过程中调用，不阻塞收包路径。实现约束：
     //  - on_* 使用 std::atomic 以 relaxed 累加；snapshot 以 relaxed 读取，允许非严格一致视图；

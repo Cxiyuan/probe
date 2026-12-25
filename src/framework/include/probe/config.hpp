@@ -9,6 +9,7 @@
 #include "probe/capture.hpp"
 #include "probe/dispatch.hpp"
 #include "probe/filter.hpp"
+#include "probe/flow.hpp"
 #include "probe/store.hpp"
 #include "probe/types.hpp"
 
@@ -30,6 +31,7 @@ struct PlatformConfig {
 struct AppConfig {
     CaptureConfig capture;
     FilterConfig filter;
+    FlowConfig flow;
     StoreConfig store;
     DispatchConfig dispatch;
     ApiConfig api;

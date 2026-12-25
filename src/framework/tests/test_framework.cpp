@@ -418,6 +418,7 @@ void test_config_file() {
     "create_veth": false
   },
   "api": {"port": 9001},
+  "flow": {"max_flows": 128, "capacity_policy": "fail_open"},
   "platform": {"sysfs_root": "/tmp/fake-sys"},
   "log": {"level": "debug"}
 })json");
@@ -440,6 +441,10 @@ void test_config_file() {
     CHECK(config.dispatch.veth_mtu == 9000);
     CHECK(!config.dispatch.create_veth);
     CHECK(config.api.port == 9001);
+    CHECK(config.flow.max_flows == 128);
+    CHECK(config.flow.capacity_policy == probe::FlowPolicy::kFailOpen);
+    CHECK(config.flow.internal_error_policy == probe::FlowPolicy::kFailOpen);
+    CHECK(config.flow.tcp_idle_timeout_ms == 300000);
     CHECK(config.platform.sysfs_root == "/tmp/fake-sys");
     CHECK(config.log_level == probe::LogLevel::kDebug);
 
@@ -466,6 +471,16 @@ void test_config_file() {
     error.clear();
     CHECK(!probe::load_config(with_bad_key, invalid, error));
     std::filesystem::remove(bad_key);
+
+    const auto bad_flow = write_temp_config(
+        "probe-framework-test-bad-flow.json",
+        R"json({"capture": {"interface": "any"}, "flow": {"capacity_policy": "deny"}})json");
+    probe::CliOptions with_bad_flow;
+    with_bad_flow.config_path = bad_flow.string();
+    with_bad_flow.db_path = (data_dir / "filters.db").string();
+    error.clear();
+    CHECK(!probe::load_config(with_bad_flow, invalid, error));
+    std::filesystem::remove(bad_flow);
 
     const auto missing_dir = std::filesystem::current_path() / "probe-framework-missing-config";
     const auto missing_config_path = missing_dir / "probe.json";
@@ -499,6 +514,9 @@ void test_default_paths_and_root() {
     probe::AppConfig defaults;
     CHECK(defaults.capture.interface_name == "any");
     CHECK(defaults.store.path == "/xbits/data/filters.db");
+    CHECK(defaults.flow.max_flows == 65536);
+    CHECK(defaults.flow.capacity_policy == probe::FlowPolicy::kFailClosed);
+    CHECK(defaults.flow.internal_error_policy == probe::FlowPolicy::kFailOpen);
 
     std::string output;
     std::string error;
@@ -506,6 +524,9 @@ void test_default_paths_and_root() {
     const auto parsed = nlohmann::json::parse(output);
     CHECK(parsed.at("capture").at("interface") == "any");
     CHECK(parsed.at("store").at("path") == "/xbits/data/filters.db");
+    CHECK(parsed.at("flow").at("max_flows") == 65536);
+    CHECK(parsed.at("flow").at("capacity_policy") == "fail_closed");
+    CHECK(parsed.at("flow").at("internal_error_policy") == "fail_open");
 }
 
 void test_usage_text() {
@@ -825,6 +846,10 @@ void test_shutdown_summary_fields() {
     zeek.send_errors.packets = 19580;
     zeek.mtu_errors.packets = 147816;
     zeek.unavailable_drops.packets = 1257;
+    snapshot.flow.new_flows = 12;
+    snapshot.flow.hits = 34;
+    snapshot.flow.denied = 5;
+    snapshot.flow.active_flows = 7;
 
     const std::string summary = probe::format_shutdown_summary(snapshot);
     const std::string expected =
@@ -833,6 +858,8 @@ void test_shutdown_summary_fields() {
     CHECK(summary.find(expected) != std::string::npos);
     CHECK(summary.find("mtu_errors 147816") != std::string::npos);
     CHECK(summary.find("send_errors 19580") != std::string::npos);
+    CHECK(summary.find("flow new 12, hits 34, denied 5") != std::string::npos);
+    CHECK(summary.find("active 7") != std::string::npos);
 }
 
 void test_offload_ioctl_unsupported() {

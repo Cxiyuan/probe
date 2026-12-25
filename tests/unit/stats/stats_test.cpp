@@ -182,6 +182,61 @@ void test_concurrent_snapshot() {
     stats->stop_sampling();
 }
 
+void test_flow_counters() {
+    NullLogger logger;
+    std::unique_ptr<probe::IStats> stats = make_stats(logger);
+    if (!stats) {
+        return;
+    }
+    stats->on_flow_event(probe::FlowEvent::kNew);
+    stats->on_flow_event(probe::FlowEvent::kNew);
+    stats->on_flow_event(probe::FlowEvent::kHit);
+    stats->on_flow_event(probe::FlowEvent::kDeny);
+    stats->on_flow_event(probe::FlowEvent::kDenyCacheHit);
+    stats->on_flow_event(probe::FlowEvent::kDenyCacheEvict);
+    stats->on_flow_event(probe::FlowEvent::kTimeout);
+    stats->on_flow_event(probe::FlowEvent::kEvict);
+    stats->on_flow_event(probe::FlowEvent::kCapacityDrop);
+    stats->on_flow_event(probe::FlowEvent::kInternalError);
+    stats->on_flow_event(probe::FlowEvent::kNoSnapshot);
+    stats->on_flow_event(probe::FlowEvent::kDispatchError);
+    stats->on_flow_event(probe::FlowEvent::kMalformedFrame);
+    stats->on_flow_event(probe::FlowEvent::kFragmentBuffered);
+    stats->on_flow_event(probe::FlowEvent::kFragmentReleased);
+    stats->on_flow_event(probe::FlowEvent::kFragmentDropped);
+    stats->on_flow_event(probe::FlowEvent::kFragmentOverflow);
+    stats->on_flow_event(probe::FlowEvent::kFragmentTimeout);
+    probe::FlowGauges gauges;
+    gauges.active_flows = 7;
+    gauges.deny_cache_entries = 3;
+    gauges.buffered_fragments = 2;
+    gauges.buffered_fragment_bytes = 256;
+    stats->on_flow_gauges(gauges);
+
+    const probe::FlowCounters counters = stats->snapshot().flow;
+    CHECK_EQ(counters.new_flows, static_cast<std::uint64_t>(2));
+    CHECK_EQ(counters.hits, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.denied, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.deny_cache_hits, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.deny_cache_evictions, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.timeouts, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.evictions, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.capacity_drops, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.internal_errors, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.no_snapshot, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.dispatch_errors, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.malformed_frames, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.fragments_buffered, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.fragments_released, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.fragments_dropped, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.fragment_overflows, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.fragment_timeouts, static_cast<std::uint64_t>(1));
+    CHECK_EQ(counters.active_flows, static_cast<std::uint64_t>(7));
+    CHECK_EQ(counters.deny_cache_entries, static_cast<std::uint64_t>(3));
+    CHECK_EQ(counters.buffered_fragments, static_cast<std::uint64_t>(2));
+    CHECK_EQ(counters.buffered_fragment_bytes, static_cast<std::uint64_t>(256));
+}
+
 }  // namespace
 
 int main() {
@@ -190,6 +245,7 @@ int main() {
     test_uptime();
     test_sampling_rates();
     test_concurrent_snapshot();
+    test_flow_counters();
 
     if (g_failures != 0) {
         std::printf("%d check(s) failed\n", g_failures);

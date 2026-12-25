@@ -144,6 +144,7 @@ public:
             FrameView frame;
             frame.data = buffer_.data();
             frame.size = info.length;
+            frame.ifindex = info.ifindex;
             sink(frame);
         }
     }

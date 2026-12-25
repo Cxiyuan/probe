@@ -706,6 +706,30 @@ private:
             engines.push_back(item);
         }
         body["engines"] = engines;
+        const FlowCounters& flow = snapshot.flow;
+        Json flow_body;
+        flow_body["new_flows"] = flow.new_flows;
+        flow_body["hits"] = flow.hits;
+        flow_body["denied"] = flow.denied;
+        flow_body["deny_cache_hits"] = flow.deny_cache_hits;
+        flow_body["deny_cache_evictions"] = flow.deny_cache_evictions;
+        flow_body["timeouts"] = flow.timeouts;
+        flow_body["evictions"] = flow.evictions;
+        flow_body["capacity_drops"] = flow.capacity_drops;
+        flow_body["internal_errors"] = flow.internal_errors;
+        flow_body["no_snapshot"] = flow.no_snapshot;
+        flow_body["dispatch_errors"] = flow.dispatch_errors;
+        flow_body["malformed_frames"] = flow.malformed_frames;
+        flow_body["fragments"] = Json{{"buffered", flow.fragments_buffered},
+                                      {"released", flow.fragments_released},
+                                      {"dropped", flow.fragments_dropped},
+                                      {"overflows", flow.fragment_overflows},
+                                      {"timeouts", flow.fragment_timeouts}};
+        flow_body["active_flows"] = flow.active_flows;
+        flow_body["deny_cache_entries"] = flow.deny_cache_entries;
+        flow_body["buffered_fragments"] = flow.buffered_fragments;
+        flow_body["buffered_fragment_bytes"] = flow.buffered_fragment_bytes;
+        body["flow"] = flow_body;
         write_json(response, 200, body);
     }
 

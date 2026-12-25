@@ -666,6 +666,18 @@ jobs:
               "veth_mtu": 0
             },
             "filter": {"default_allow_when_empty": true, "max_rules": 10000},
+            "flow": {
+              "capacity_policy": "fail_closed",
+              "deny_cache_max_entries": 16384,
+              "deny_cache_ttl_ms": 30000,
+              "fragment_max_bytes": 4194304,
+              "fragment_max_entries": 1024,
+              "fragment_window_ms": 1000,
+              "internal_error_policy": "fail_open",
+              "max_flows": 65536,
+              "tcp_idle_timeout_ms": 300000,
+              "udp_idle_timeout_ms": 30000
+            },
             "log": {"level": "info"},
             "platform": {"sysfs_root": "/sys"},
             "store": {"path": "/xbits/data/filters.db"}

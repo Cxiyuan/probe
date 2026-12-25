@@ -232,7 +232,8 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
         error = "config root must be a JSON object";
         return false;
     }
-    if (!only_keys(root, {"capture", "filter", "store", "dispatch", "api", "platform", "log"},
+    if (!only_keys(root,
+                   {"capture", "filter", "flow", "store", "dispatch", "api", "platform", "log"},
                    "config", error)) {
         return false;
     }
@@ -281,6 +282,86 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
             return false;
         }
         config.filter.max_rules = static_cast<std::size_t>(max_rules);
+    }
+
+    if (root.contains("flow")) {
+        const auto& section = root.at("flow");
+        if (!section.is_object()) {
+            error = "config.flow must be an object";
+            return false;
+        }
+        if (!only_keys(section,
+                       {"max_flows", "tcp_idle_timeout_ms", "udp_idle_timeout_ms",
+                        "deny_cache_ttl_ms", "deny_cache_max_entries", "capacity_policy",
+                        "internal_error_policy", "fragment_window_ms", "fragment_max_entries",
+                        "fragment_max_bytes"},
+                       "config.flow", error)) {
+            return false;
+        }
+        std::uint64_t max_flows = config.flow.max_flows;
+        if (!get_uint(section, "max_flows", 1, 1000000, max_flows, "config.flow", error)) {
+            return false;
+        }
+        config.flow.max_flows = static_cast<std::size_t>(max_flows);
+        std::uint64_t tcp_timeout = config.flow.tcp_idle_timeout_ms;
+        if (!get_uint(section, "tcp_idle_timeout_ms", 1, 86400000, tcp_timeout, "config.flow",
+                      error)) {
+            return false;
+        }
+        config.flow.tcp_idle_timeout_ms = static_cast<std::uint32_t>(tcp_timeout);
+        std::uint64_t udp_timeout = config.flow.udp_idle_timeout_ms;
+        if (!get_uint(section, "udp_idle_timeout_ms", 1, 86400000, udp_timeout, "config.flow",
+                      error)) {
+            return false;
+        }
+        config.flow.udp_idle_timeout_ms = static_cast<std::uint32_t>(udp_timeout);
+        std::uint64_t deny_ttl = config.flow.deny_cache_ttl_ms;
+        if (!get_uint(section, "deny_cache_ttl_ms", 1, 3600000, deny_ttl, "config.flow",
+                      error)) {
+            return false;
+        }
+        config.flow.deny_cache_ttl_ms = static_cast<std::uint32_t>(deny_ttl);
+        std::uint64_t deny_entries = config.flow.deny_cache_max_entries;
+        if (!get_uint(section, "deny_cache_max_entries", 1, 1000000, deny_entries, "config.flow",
+                      error)) {
+            return false;
+        }
+        config.flow.deny_cache_max_entries = static_cast<std::size_t>(deny_entries);
+        std::string capacity_policy = flow_policy_name(config.flow.capacity_policy);
+        if (!get_string(section, "capacity_policy", capacity_policy, "config.flow", error)) {
+            return false;
+        }
+        if (!flow_policy_from_name(capacity_policy, config.flow.capacity_policy)) {
+            error = "config.flow.capacity_policy must be fail_closed or fail_open";
+            return false;
+        }
+        std::string internal_policy = flow_policy_name(config.flow.internal_error_policy);
+        if (!get_string(section, "internal_error_policy", internal_policy, "config.flow",
+                        error)) {
+            return false;
+        }
+        if (!flow_policy_from_name(internal_policy, config.flow.internal_error_policy)) {
+            error = "config.flow.internal_error_policy must be fail_closed or fail_open";
+            return false;
+        }
+        std::uint64_t fragment_window = config.flow.fragment_window_ms;
+        if (!get_uint(section, "fragment_window_ms", 1, 60000, fragment_window, "config.flow",
+                      error)) {
+            return false;
+        }
+        config.flow.fragment_window_ms = static_cast<std::uint32_t>(fragment_window);
+        std::uint64_t fragment_entries = config.flow.fragment_max_entries;
+        if (!get_uint(section, "fragment_max_entries", 1, 1000000, fragment_entries,
+                      "config.flow", error)) {
+            return false;
+        }
+        config.flow.fragment_max_entries = static_cast<std::size_t>(fragment_entries);
+        std::uint64_t fragment_bytes = config.flow.fragment_max_bytes;
+        if (!get_uint(section, "fragment_max_bytes", 1024, 268435456, fragment_bytes,
+                      "config.flow", error)) {
+            return false;
+        }
+        config.flow.fragment_max_bytes = static_cast<std::size_t>(fragment_bytes);
     }
 
     if (root.contains("store")) {
@@ -435,6 +516,28 @@ bool validate_config(const AppConfig& config, std::string& error) {
     }
     if (config.filter.max_rules == 0 || config.filter.max_rules > 1000000) {
         error = "filter.max_rules is out of range [1, 1000000]";
+        return false;
+    }
+    if (config.flow.max_flows == 0 || config.flow.max_flows > 1000000) {
+        error = "flow.max_flows is out of range [1, 1000000]";
+        return false;
+    }
+    if (config.flow.tcp_idle_timeout_ms == 0 || config.flow.tcp_idle_timeout_ms > 86400000 ||
+        config.flow.udp_idle_timeout_ms == 0 || config.flow.udp_idle_timeout_ms > 86400000) {
+        error = "flow idle timeouts are out of range [1, 86400000] ms";
+        return false;
+    }
+    if (config.flow.deny_cache_ttl_ms == 0 || config.flow.deny_cache_ttl_ms > 3600000 ||
+        config.flow.deny_cache_max_entries == 0 ||
+        config.flow.deny_cache_max_entries > 1000000) {
+        error = "flow deny cache settings are out of range";
+        return false;
+    }
+    if (config.flow.fragment_window_ms == 0 || config.flow.fragment_window_ms > 60000 ||
+        config.flow.fragment_max_entries == 0 || config.flow.fragment_max_entries > 1000000 ||
+        config.flow.fragment_max_bytes < 1024 ||
+        config.flow.fragment_max_bytes > 268435456) {
+        error = "flow fragment buffer settings are out of range";
         return false;
     }
     if (config.store.path.empty()) {
@@ -753,6 +856,16 @@ bool config_to_json(const AppConfig& config, std::string& out, std::string& erro
         root["capture"]["promiscuous"] = config.capture.promiscuous;
         root["filter"]["default_allow_when_empty"] = config.filter.default_allow_when_empty;
         root["filter"]["max_rules"] = config.filter.max_rules;
+        root["flow"]["max_flows"] = config.flow.max_flows;
+        root["flow"]["tcp_idle_timeout_ms"] = config.flow.tcp_idle_timeout_ms;
+        root["flow"]["udp_idle_timeout_ms"] = config.flow.udp_idle_timeout_ms;
+        root["flow"]["deny_cache_ttl_ms"] = config.flow.deny_cache_ttl_ms;
+        root["flow"]["deny_cache_max_entries"] = config.flow.deny_cache_max_entries;
+        root["flow"]["capacity_policy"] = flow_policy_name(config.flow.capacity_policy);
+        root["flow"]["internal_error_policy"] = flow_policy_name(config.flow.internal_error_policy);
+        root["flow"]["fragment_window_ms"] = config.flow.fragment_window_ms;
+        root["flow"]["fragment_max_entries"] = config.flow.fragment_max_entries;
+        root["flow"]["fragment_max_bytes"] = config.flow.fragment_max_bytes;
         root["store"]["path"] = config.store.path;
         for (std::size_t i = 0; i < kEngineCount; ++i) {
             const auto engine = static_cast<Engine>(i);

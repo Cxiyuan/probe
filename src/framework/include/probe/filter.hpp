@@ -35,6 +35,17 @@ public:
     // IPv4 字段、端口等多字节整数必须使用 probe/wire.hpp 的未对齐安全函数（memcpy），
     // 禁止 reinterpret_cast/直接解引用为 uint16_t/uint32_t。
     virtual bool matches(FrameView frame) const noexcept = 0;
+
+    // 流级双向判定（FEAT-01）。按 client/server 语义对同一帧做两次评估：
+    //   正向：包源 IP ∈ src_cidr、包目的 IP ∈ dst_cidr、包目的端口 == dst_port；
+    //   回程：包源 IP ∈ dst_cidr、包目的 IP ∈ src_cidr、包源端口 == dst_port；
+    // 任一命中即允许。canonical 五元组方向不参与规则评估。
+    //
+    // 仅用于流首包决策；已建流由 flow 表复用决策，不再调用。默认实现退化为单向
+    // matches()，供旧快照/测试替身平滑迁移；生产 Snapshot 覆盖为双向语义。
+    // 与 matches() 一样不得抛出异常。
+    virtual bool matches_flow(FrameView frame) const noexcept { return matches(frame); }
+
     virtual std::size_t rule_count() const noexcept = 0;
     virtual bool default_allow() const noexcept = 0;
 };
