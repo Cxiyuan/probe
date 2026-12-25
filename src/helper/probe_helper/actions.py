@@ -27,8 +27,8 @@ from . import SERVICE_NAME, __version__
 from .configstore import (
     KEEP_REVISIONS,
     LOCK_TIMEOUT_S,
-    MAX_CONTENT_BYTES,
     ConfigStore,
+    effective_max_content_bytes,
 )
 from .errors import (
     ApplyBusyError,
@@ -46,12 +46,13 @@ from .proc import (
     STDERR_TAIL_CHARS,
     Runner,
     execute,
+    redact_secrets,
     run_command,
     subprocess_env,
     systemctl_env,
     tail_text,
 )
-from .protocol import ProtocolError
+from .protocol import MAX_FRAME_BYTES, ProtocolError
 from .settings import (
     APPLY_LOCK_PATH,
     CONFIG_DIR,
@@ -197,8 +198,9 @@ class Actions:
         config_gid: int | None = None,
         subprocess_timeout_s: float = 10.0,
         lock_timeout_s: float = LOCK_TIMEOUT_S,
+        max_content_bytes: int | None = None,
+        max_frame_bytes: int = MAX_FRAME_BYTES,
         keep_revisions: int = KEEP_REVISIONS,
-        max_content_bytes: int = MAX_CONTENT_BYTES,
         runner: Runner | None = None,
         systemctl_bin: str = SYSTEMCTL_BIN,
     ) -> None:
@@ -209,6 +211,11 @@ class Actions:
         self._timeout_s = subprocess_timeout_s
         self._runner: Runner = run_command if runner is None else runner
         self._systemctl_bin = systemctl_bin
+        resolved_max_content = (
+            effective_max_content_bytes(max_frame_bytes)
+            if max_content_bytes is None
+            else max_content_bytes
+        )
         self._store = ConfigStore(
             probe_bin=probe_bin,
             config_target=config_target,
@@ -219,7 +226,7 @@ class Actions:
             subprocess_timeout_s=subprocess_timeout_s,
             lock_timeout_s=lock_timeout_s,
             keep_revisions=keep_revisions,
-            max_content_bytes=max_content_bytes,
+            max_content_bytes=resolved_max_content,
             runner=self._runner,
         )
 
@@ -236,6 +243,8 @@ class Actions:
         spec = REGISTRY.get(action)
         if spec is None:
             raise UnknownActionError(f"unknown action {action!r}")
+        if not spec.implemented:
+            raise UnsupportedError(f"action {action!r} is not implemented yet")
         self._check_params(spec, params)
         if action == "ping":
             return self._ping()
@@ -249,7 +258,10 @@ class Actions:
             return self._store.revisions()
         if action == "config.rollback":
             return self._config_rollback(params)
-        return self._restart_probe()
+        if action == "system.restart_probe":
+            return self._restart_probe()
+        # 登记了但分派链没覆盖：明确拒绝，绝不兜底调用 restart。
+        raise UnsupportedError(f"action {action!r} is registered but has no dispatch branch")
 
     def _check_params(self, spec: ActionSpec, params: Mapping[str, Any]) -> None:
         if not isinstance(params, Mapping):
@@ -273,7 +285,7 @@ class Actions:
         argv = [self._probe_bin, "--check-config", real]
         completed = self._run(argv, env=subprocess_env())
         exit_code = completed.returncode
-        stderr_tail = tail_text(completed.stderr or b"")
+        stderr_tail = redact_secrets(tail_text(completed.stderr or b""))
         if exit_code not in (0, 2):
             raise UpstreamFailedError(
                 f"probe --check-config exited with {exit_code}: {stderr_tail[-512:]}"
@@ -339,7 +351,7 @@ class Actions:
         argv = [self._systemctl_bin, "restart", PROBE_UNIT]
         completed = self._run(argv, env=systemctl_env())
         exit_code = completed.returncode
-        stderr_tail = tail_text(completed.stderr or b"")
+        stderr_tail = redact_secrets(tail_text(completed.stderr or b""))
         if exit_code != 0:
             raise UpstreamFailedError(
                 f"systemctl restart {PROBE_UNIT} exited with {exit_code}: {stderr_tail[-512:]}"

@@ -14,6 +14,8 @@ from probe_helper.actions import (
     REGISTRY,
     SPECS,
     Actions,
+    ActionSpec,
+    InvalidContentError,
     InvalidParamsError,
     PathNotAllowedError,
     UnknownActionError,
@@ -24,7 +26,8 @@ from probe_helper.actions import (
     subprocess_env,
     tail_text,
 )
-from probe_helper.configstore import sha256_hex
+from probe_helper.configstore import effective_max_content_bytes, sha256_hex
+from probe_helper.proc import redact_secrets
 from probe_helper.settings import PROBE_UNIT, SYSTEMCTL_BIN
 from tests.conftest import FakeRunner, SequencedRunner
 
@@ -103,6 +106,52 @@ def test_unknown_actions_are_rejected(config_dir: Path, runner: FakeRunner, acti
     assert runner.calls == []
 
 
+def test_registered_but_undispatched_action_never_restarts(
+    config_dir: Path,
+    runner: FakeRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """登记了但分派链没覆盖时必须显式拒绝，绝不能兜底调用 systemctl restart。"""
+
+    monkeypatch.setitem(
+        REGISTRY,
+        "config.future",
+        ActionSpec(
+            name="config.future",
+            params=frozenset(),
+            implemented=True,
+            description="reserved for a later phase",
+        ),
+    )
+    actions = make_actions(config_dir, runner, allow_restart=True)
+    with pytest.raises(UnsupportedError) as excinfo:
+        actions.invoke("config.future", {})
+    assert excinfo.value.code == "unsupported"
+    assert excinfo.value.status == 501
+    assert runner.calls == []
+
+
+def test_registered_but_unimplemented_action_is_unsupported(
+    config_dir: Path,
+    runner: FakeRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        REGISTRY,
+        "config.reserved",
+        ActionSpec(
+            name="config.reserved",
+            params=frozenset(),
+            implemented=False,
+            description="registered only",
+        ),
+    )
+    actions = make_actions(config_dir, runner, allow_restart=True)
+    with pytest.raises(UnsupportedError):
+        actions.invoke("config.reserved", {})
+    assert runner.calls == []
+
+
 def test_ping_has_no_subprocess(config_dir: Path, runner: FakeRunner) -> None:
     result = make_actions(config_dir, runner).invoke("ping", {})
     assert result["pong"] is True
@@ -144,6 +193,23 @@ def test_config_validate_exit_2_is_a_normal_result(config_dir: Path) -> None:
     assert result["exit_code"] == 2
     assert result["valid"] is False
     assert "bad config" in result["stderr_tail"]
+
+
+def test_config_validate_masks_secret_lines(config_dir: Path) -> None:
+    stderr = (
+        b'{"error":"api_key=abc123 is invalid"}\n'
+        b"token: token-value\n"
+        b"a normal detail line\n"
+    )
+    runner = FakeRunner(returncode=2, stderr=stderr)
+    result = make_actions(config_dir, runner).invoke(
+        "config.validate", {"path": str(config_dir / "probe.json")}
+    )
+    tail = result["stderr_tail"]
+    assert "abc123" not in tail
+    assert "token-value" not in tail
+    assert "a normal detail line" in tail
+    assert tail.count("[redacted") == 2
 
 
 def test_config_validate_unexpected_exit_raises_upstream_failed(config_dir: Path) -> None:
@@ -246,6 +312,34 @@ def test_tail_text_handles_invalid_utf8() -> None:
     assert tail_text(b"abcdef", limit=3) == "def"
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "PROBE_API_TOKEN=abc",
+        "client_secret: abc",
+        "PASSWORD=hunter2",
+        "api_key=abc",
+        "api-key=abc",
+        "API-KEY=abc",
+        "upstream said token expired",
+    ],
+)
+def test_redact_secrets_masks_matching_lines(line: str) -> None:
+    redacted = redact_secrets(f"before\n{line}\nafter\n")
+    assert redacted.startswith("before\n")
+    assert redacted.endswith("after\n")
+    assert line not in redacted
+    assert "[redacted" in redacted
+
+
+def test_redact_secrets_keeps_line_count_and_empty_text() -> None:
+    assert redact_secrets("") == ""
+    text = "token=a\nplain\nsecret=b"
+    redacted = redact_secrets(text)
+    assert redacted.count("\n") == text.count("\n")
+    assert "plain" in redacted
+
+
 def test_subprocess_env_only_passes_allowlisted_vars(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PROBE_API_TOKEN", "token-value")
     monkeypatch.setenv("HOME", "/root")
@@ -285,6 +379,17 @@ def test_config_validate_content_returns_only_contract_fields(
     assert runner.last_argv[1] == "--check-config"
     # 正式文件不参与校验，也不会被改动
     assert (config_dir / "probe.json").read_bytes() == CONFIG_SEED
+
+
+def test_config_validate_content_limit_follows_the_frame_limit(
+    config_dir: Path, runner: FakeRunner, tmp_path: Path
+) -> None:
+    actions = make_store_actions(config_dir, runner, tmp_path, max_frame_bytes=2048)
+    limit = effective_max_content_bytes(2048)
+    assert actions.invoke("config.validate_content", {"content": "x" * limit})["valid"] is True
+    with pytest.raises(InvalidContentError) as excinfo:
+        actions.invoke("config.validate_content", {"content": "x" * (limit + 1)})
+    assert str(limit) in excinfo.value.message
 
 
 def test_config_apply_writes_only_the_fixed_target(

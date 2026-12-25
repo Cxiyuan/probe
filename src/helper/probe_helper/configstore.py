@@ -34,17 +34,31 @@ from .errors import (
     RevisionConflictError,
     UpstreamFailedError,
 )
-from .proc import Runner, execute, run_command, subprocess_env, tail_text
+from .proc import (
+    Runner,
+    execute,
+    redact_secrets,
+    run_command,
+    subprocess_env,
+    tail_text,
+)
+from .protocol import MAX_FRAME_BYTES
 from .settings import APPLY_LOCK_PATH, CONFIG_TARGET, DRAFTS_DIR, REVISIONS_DIR
 
 LOG = logging.getLogger("probe_helper")
 
-# 单个草稿/配置正文的硬上限；帧上限（HELPER_MAX_FRAME_BYTES）是另一道独立的闸门。
+# 单个草稿/配置正文的硬上限；有效上限还要受帧上限约束（见
+# ``effective_max_content_bytes``），否则这个数字只是不可达的装饰。
 MAX_CONTENT_BYTES: Final = 1024 * 1024
+# 帧里除正文外的固定开销：id/action/params 键、expected_revision、restart 与换行。
+FRAME_ENVELOPE_BYTES: Final = 1024
+# JSON 字符串最坏情况转义：一个控制字符（1 字节 UTF-8）→ ``\u00XX``（6 字节）。
+_JSON_ESCAPE_WORST_CASE: Final = 6
 # 保留的备份个数（只数 sha256 目录名，其它条目一律忽略）。
 KEEP_REVISIONS: Final = 20
-# apply 锁的等待预算：超过就回 409 apply_busy，让 BFF 稍后重试。
-LOCK_TIMEOUT_S: Final = 10.0
+# apply 锁的等待预算：默认比子进程硬上限（10s）多 5s，正常排队应当等到前一个
+# apply 做完，而不是必然 409；真等不到才回 409 apply_busy 让 BFF 稍后重试。
+LOCK_TIMEOUT_S: Final = 15.0
 REVISION_HEX_LEN: Final = 64
 REVISION_FILE: Final = "probe.json"
 _REVISION_HEX_CHARS: Final = frozenset("0123456789abcdef")
@@ -70,6 +84,19 @@ def is_revision(value: object) -> bool:
 
 def sha256_hex(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def effective_max_content_bytes(max_frame_bytes: int) -> int:
+    """把帧上限换算成正文上限：正文必须真正装得进一帧。
+
+    最坏情况是正文全是控制字符：每个 UTF-8 字节在 JSON 里变成 ``\\u00XX``（6 字节），
+    再留 ``FRAME_ENVELOPE_BYTES`` 给 id/action/params 键与 expected_revision。
+    默认 64 KiB 帧 → 10752 字节，远小于 1 MiB 的硬顶；需要更大的配置就调大
+    ``HELPER_MAX_FRAME_BYTES``，而不是让上限继续不可达。
+    """
+
+    usable = max_frame_bytes - FRAME_ENVELOPE_BYTES
+    return max(1, min(MAX_CONTENT_BYTES, usable // _JSON_ESCAPE_WORST_CASE))
 
 
 def utc_timestamp(timestamp: float) -> str:
@@ -100,7 +127,8 @@ class ConfigStore:
         config_gid: int | None = None,
         subprocess_timeout_s: float = 10.0,
         lock_timeout_s: float = LOCK_TIMEOUT_S,
-        max_content_bytes: int = MAX_CONTENT_BYTES,
+        # 默认值直接从默认帧上限推导：1 MiB 的硬顶在一帧里根本装不下。
+        max_content_bytes: int = effective_max_content_bytes(MAX_FRAME_BYTES),
         keep_revisions: int = KEEP_REVISIONS,
         runner: Runner | None = None,
         mono: Callable[[], float] = time.monotonic,
@@ -148,6 +176,9 @@ class ConfigStore:
         """写路径本体：rollback 把备份字节直接交到这里，不重新编码/不再限长。"""
 
         with self._apply_lock():
+            # ``/xbits/etc`` 是部署提供的：目录缺失时用 0700 建出来会让非 root 的
+            # probe 无法遍历，所以这里直接 502，绝不自动创建。
+            self._require_dir(os.path.dirname(self._config_target) or "/")
             current = self._read_file(self._config_target)
             current_revision = "" if current is None else sha256_hex(current)
             if expected is not None and expected != current_revision:
@@ -175,7 +206,7 @@ class ConfigStore:
                 if backup_is_new and backup is not None:
                     self._discard_revision_file(backup)
                 raise
-            self._prune_revisions()
+            self._prune_revisions(sha256_hex(raw))
         result: dict[str, Any] = {
             "path": self._config_target,
             "revision": sha256_hex(raw),
@@ -193,11 +224,16 @@ class ConfigStore:
         return result
 
     def revisions(self) -> dict[str, Any]:
-        """``config.revisions``：按 created_at 倒序，不返回任何内容。"""
+        """``config.revisions``：按 created_at 倒序，不返回任何内容。
 
-        current = self._read_file(self._config_target)
-        active = "" if current is None else sha256_hex(current)
-        return {"revisions": self._list_revisions(), "active": active}
+        与 apply 共用同一把锁：否则列表与 active 可能来自两个不同时刻（apply 在
+        备份与 replace 之间被读到，就会看到“新备份 + 旧 active”的不一致快照）。
+        """
+
+        with self._apply_lock():
+            current = self._read_file(self._config_target)
+            active = "" if current is None else sha256_hex(current)
+            return {"revisions": self._list_revisions(), "active": active}
 
     def rollback(self, revision: object) -> dict[str, Any]:
         """``config.rollback``：把备份内容当新内容 apply 一次（产生新 revision 记录）。"""
@@ -246,7 +282,8 @@ class ConfigStore:
                 env=subprocess_env(),
             )
             exit_code = completed.returncode
-            stderr_tail = tail_text(completed.stderr or b"")
+            # 回传前按行掩码疑似密钥：probe 的报错经常把值原样打出来。
+            stderr_tail = redact_secrets(tail_text(completed.stderr or b""))
             if exit_code not in _CHECK_OK_EXIT_CODES:
                 raise UpstreamFailedError(
                     f"probe --check-config exited with {exit_code}: {stderr_tail[-512:]}"
@@ -293,7 +330,7 @@ class ConfigStore:
 
     def _install(self, raw: bytes) -> None:
         directory = os.path.dirname(self._config_target) or "/"
-        self._ensure_dir(directory)
+        self._require_dir(directory)
         self._write_atomic(
             directory=directory,
             name=os.path.basename(self._config_target),
@@ -337,7 +374,9 @@ class ConfigStore:
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
-        self._fsync_dir(directory)
+        # replace 已经成功：此后目录 fsync 失败最多只丢“目录项持久化”的保证，
+        # 目标内容已经由上面的 fsync(fd) 落盘，绝不能再抛错让调用方回滚记账。
+        self._fsync_dir(directory, fatal=False)
         return target
 
     def _chown(self, fd: int) -> None:
@@ -370,7 +409,14 @@ class ConfigStore:
             view = view[written:]
 
     @staticmethod
-    def _fsync_dir(directory: str) -> None:
+    def _fsync_dir(directory: str, *, fatal: bool) -> None:
+        """fsync 目录；``fatal=False`` 表示 replace 已成功，失败只能告警。
+
+        ``os.replace`` 之后磁盘上的目标已经是新内容。此时若抛错，``_apply_bytes``
+        的失败清理会删掉刚记录的旧内容备份，把“写成功但报 502”变成“既没回滚又丢了
+        回滚点”。所以这一步只能是尽力而为（EIO/文件系统不支持都只记日志）。
+        """
+
         try:
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except OSError:
@@ -379,9 +425,10 @@ class ConfigStore:
         try:
             os.fsync(fd)
         except OSError as exc:
-            raise UpstreamFailedError(
-                f"cannot fsync {directory}: {exc.strerror or exc}"
-            ) from exc
+            message = f"cannot fsync {directory}: {exc.strerror or exc}"
+            if fatal:
+                raise UpstreamFailedError(message) from exc
+            LOG.warning("%s (the config was already replaced; continuing)", message)
         finally:
             os.close(fd)
 
@@ -459,25 +506,47 @@ class ConfigStore:
             entries.append((name, info))
         return entries
 
-    def _prune_revisions(self) -> None:
+    def _prune_revisions(self, active_revision: str) -> None:
+        """只保留最新 ``keep_revisions`` 个，但 active revision 永远是回滚点。
+
+        active 是当前 ``/xbits/etc/probe.json`` 的内容哈希；如果它恰好是最旧的备份
+        （例如 apply A → B → A），按 mtime 裁剪会把它删掉，等于把唯一的回滚点丢掉。
+        """
+
         entries = self._revision_entries()
         surplus = len(entries) - self._keep_revisions
         if surplus <= 0:
             return
         entries.sort(key=lambda item: (item[1].st_mtime, item[0]))
-        for name, _info in entries[:surplus]:
-            self._remove_revision(name)
+        removed = 0
+        for name, _info in entries:
+            if removed >= surplus:
+                break
+            if name == active_revision:
+                LOG.info("keeping active revision %s while pruning", name)
+                continue
+            if self._remove_revision(name):
+                removed += 1
 
-    def _remove_revision(self, name: str) -> None:
+    def _remove_revision(self, name: str) -> bool:
+        """删一条备份；返回“备份文件已经不在”（用于裁剪计数）。"""
+
         directory = os.path.join(self._revisions_dir, name)
-        with contextlib.suppress(OSError):
+        file_gone = False
+        try:
             os.unlink(os.path.join(directory, REVISION_FILE))
+            file_gone = True
+        except FileNotFoundError:
+            file_gone = True
+        except OSError as exc:
+            LOG.warning("cannot prune revision %s: %s", name, exc.strerror or exc)
         try:
             os.rmdir(directory)
         except OSError as exc:
             LOG.warning("cannot prune revision %s: %s", name, exc.strerror or exc)
         else:
             LOG.info("pruned revision %s", name)
+        return file_gone
 
     @staticmethod
     def _discard_revision_file(path: str) -> None:
@@ -551,9 +620,9 @@ class ConfigStore:
                 if not chunk:
                     break
                 total += len(chunk)
-                if total > self._max_content_bytes:
+                if total > MAX_CONTENT_BYTES:
                     raise UpstreamFailedError(
-                        f"{path} is larger than {self._max_content_bytes} bytes"
+                        f"{path} is larger than {MAX_CONTENT_BYTES} bytes"
                     )
                 chunks.append(chunk)
             return b"".join(chunks)
@@ -580,6 +649,22 @@ class ConfigStore:
         if not stat.S_ISDIR(info.st_mode):
             raise UpstreamFailedError(f"refusing to use a non directory path: {path}")
 
+    @staticmethod
+    def _require_dir(path: str) -> None:
+        """``/xbits/etc`` 必须已经存在：由 helper 建 0700 目录会挡住 probe 遍历。"""
+
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError as exc:
+            raise UpstreamFailedError(
+                f"config directory does not exist: {path} (it is deployment-provided, "
+                "the helper must not create it)"
+            ) from exc
+        except OSError as exc:
+            raise UpstreamFailedError(f"cannot stat {path}: {exc.strerror or exc}") from exc
+        if not stat.S_ISDIR(info.st_mode):
+            raise UpstreamFailedError(f"refusing to use a non directory path: {path}")
+
     # ---- 参数校验 -------------------------------------------------------
 
     @staticmethod
@@ -594,14 +679,20 @@ class ConfigStore:
     def _optional_revision(cls, value: object) -> str | None:
         if value is None:
             return None
+        if value == "":
+            # ``previous_revision`` 在目标不存在时是 ""；把它对称地定义为
+            # “目标必须不存在”，BFF 才能把首 apply 的返回值直接用于下一次写。
+            return ""
         return cls._required_revision(value)
 
 
 __all__ = [
+    "FRAME_ENVELOPE_BYTES",
     "KEEP_REVISIONS",
     "LOCK_TIMEOUT_S",
     "MAX_CONTENT_BYTES",
     "ConfigStore",
+    "effective_max_content_bytes",
     "invalid_config_message",
     "is_revision",
     "sha256_hex",

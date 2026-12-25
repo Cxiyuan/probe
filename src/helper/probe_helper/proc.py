@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from typing import Final, Protocol
@@ -16,6 +17,11 @@ from .errors import UpstreamFailedError, UpstreamTimeoutError
 
 # 子进程输出的回传上限：只回尾部，避免把整份配置/日志塞进 64 KiB 帧。
 STDERR_TAIL_CHARS: Final = 4096
+# stderr 里只要出现这些词，整行都不回传：probe 经常把配置值原样打出来。
+_SECRET_LINE_PATTERN: Final = re.compile(
+    r"token|secret|password|api[_-]?key", re.IGNORECASE
+)
+_REDACTED_LINE: Final = "[redacted: line matched token/secret/password/api_key]"
 # 单进程环境白名单；helper 是 root，不能把整套环境透给子进程。
 _SUBPROCESS_PATH: Final = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _ENV_ALLOWLIST: Final = ("PROBE_API_TOKEN",)
@@ -103,10 +109,26 @@ def tail_text(raw: bytes, *, limit: int = STDERR_TAIL_CHARS) -> str:
     return text[-limit:] if len(text) > limit else text
 
 
+def redact_secrets(text: str) -> str:
+    """按行掩码疑似密钥，保留行数与换行，方便 BFF 定位第几行出错。"""
+
+    if not text:
+        return text
+    redacted: list[str] = []
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        ending = line[len(body):]
+        redacted.append(
+            (_REDACTED_LINE if _SECRET_LINE_PATTERN.search(body) else body) + ending
+        )
+    return "".join(redacted)
+
+
 __all__ = [
     "STDERR_TAIL_CHARS",
     "Runner",
     "execute",
+    "redact_secrets",
     "run_command",
     "subprocess_env",
     "systemctl_env",
