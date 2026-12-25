@@ -278,6 +278,32 @@
       349 个测试（本轮 +38，基线 311）、总覆盖率 93.75%（`routes/audit.py` 39 行为 100%，
       `store.py` 98%、`manger/app.py` 92%），ruff/mypy/compileall/`--check` 冒烟全过，
       run 51806612297（push）/ 51806618800（PR），head `153dc56`，PR #104。
+- [x] T-43.1（W22 BFF QA 第二轮，AC-26/AC-75/AC-93 补强）：不改端点集合、不改既有字段：
+      1. `.github/workflows/ui.yml` 的 `push`/`pull_request` paths 增加 `src/manger/**`：
+         BFF 模型/端点变化也会跑 `openapi-contract`/typecheck，杜绝契约静默漂移。
+      2. 审计补 500：`audit_writes` 的 `await call_next` 包 try/except，未处理异常先记
+         `500/error` 再**原样** raise（`/boom` 用例用 `raise_server_exceptions=False`）。
+      3. `since_ms` 上限 2^63-1：超界回 `400 invalid_since`（否则 SQLite 绑定抛
+         OverflowError 变成 500）。
+      4. 审计翻页：`(ts_ms, id)` 逆向游标 `before_ts_ms`+`before_id`（成对才生效），
+         取 `limit+1` 判 `has_more`；响应追加 `has_more`/`next_cursor`（`events` 不变），
+         非法/只给一半 → `400 invalid_argument`。
+      5. 只审计**已登记** action 的写路径：未知写路径不再兜底 `http.<method>`、不落库
+         （本机进程可用 404/415 灌满表）；已登记路径被 Host/Origin/415 门拒绝仍留痕。
+      6. `/rules/export` 先 `ExportDocument.model_validate` 再
+         `model_dump_json(by_alias, indent=2)`：probe 多给的字段被 `Rule` 白名单丢弃，
+         导出文件保证能被模型反序列化（`Content-Disposition`/`application/json` 不变）。
+      7. helper `path_not_allowed` → `400 invalid_argument`（detail 保留 helper code/message）。
+      S3 顺手补：带 query 的写请求 `path` 断言、Host/Origin/415 门的 `audit_events` 断言、
+      v3 老库 → `initialize()` 升级用例。
+      375 passed / 94.18% 覆盖率（基线 359 @ `fc9fb31`，本轮 +16：新增 9 个用例函数 + 7 个参数化 case），ruff/mypy/compileall/`--check` 全过，
+      run 51820281901（push）/ 51820316320（PR），head `6d12978`，PR #112（未合并）；
+      ci 51820281911（push）/ 51820316360（PR）全绿。
+      已知红：`ui` 的 `openapi-contract`（51820281931/51820316309）——新增
+      `has_more`/`next_cursor` 让 `ui/src/api/schema.d.ts` 漂移，这是本轮把 `src/manger/**`
+      纳入 ui.yml 触发面后**第一次真的抓到契约漂移**；按「只改 src/manger/** 与 ui.yml」
+      的约束未在本分支重新生成，UI 侧 `npm run sync:openapi` 后即转绿
+      （`ui-ci`/`ui-real-bff` 已绿，运行时旧客户端不受影响：`events` 形状不变）。
 - [ ] T-44 多管理员与角色（单管理员够用时不做）。
 
 ## T.5 前端协作交付物

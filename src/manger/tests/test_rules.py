@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
+from manger.schemas import ExportDocument
 from tests.conftest import API, CSRF_HEADER, FakeProbe
 
 GOOD_RULE: dict[str, Any] = {
@@ -118,11 +119,62 @@ def test_export(client: TestClient, csrf: str) -> None:
     _create(client, csrf, GOOD_RULE)
     response = client.get(f"{API}/rules/export")
     assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
     assert "attachment" in response.headers["content-disposition"]
     document = json.loads(response.text)
     assert document["schema"] == "probe.rules/v1"
     assert document["count"] == 1
     assert document["rules"][0]["dst_port"] == 443
+
+
+def test_export_matches_export_document(client: TestClient, csrf: str) -> None:
+    """导出文件必须能被 ``ExportDocument`` 反序列化（字段完整、类型对）。"""
+
+    _create(client, csrf, GOOD_RULE)
+    response = client.get(f"{API}/rules/export")
+    assert response.status_code == 200
+    document = json.loads(response.text)
+    assert set(document) == {"schema", "exported_at", "count", "rules"}
+    assert isinstance(document["exported_at"], str) and document["exported_at"]
+
+    parsed = ExportDocument.model_validate(document)
+    assert parsed.count == 1
+    assert parsed.exported_at == document["exported_at"]
+    assert parsed.rules[0].id == 1
+    # 带着缩进与换行输出（下载文件可读），而不是单行 JSON。
+    assert "\n  \"schema\"" in response.text
+
+
+def test_export_drops_unknown_rule_fields(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    # probe 多给的字段不能漏进导出文件：响应模型是白名单。
+    fake_probe.rules[7] = {
+        "id": 7,
+        "src_ip": "any",
+        "dst_ip": "any",
+        "dst_port": "any",
+        "proto": "tcp",
+        "created_at": "2024-01-01T00:00:00Z",
+        "updated_at": "2024-01-01T00:00:00Z",
+        "comment": "not part of the contract",
+        "token": "leak",
+    }
+    response = client.get(f"{API}/rules/export")
+    assert response.status_code == 200
+    document = json.loads(response.text)
+    assert document["count"] == 1
+    assert set(document["rules"][0]) == {
+        "id",
+        "src_ip",
+        "dst_ip",
+        "dst_port",
+        "proto",
+        "created_at",
+        "updated_at",
+    }
+    assert "leak" not in response.text
+    ExportDocument.model_validate(document)
 
 
 def test_import_dry_run(client: TestClient, csrf: str, fake_probe: FakeProbe) -> None:

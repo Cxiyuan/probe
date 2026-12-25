@@ -460,6 +460,27 @@ def test_validate_invalid_params_maps_to_400(
     assert error["detail"] == {"helper_code": "invalid_params", "helper_message": message}
 
 
+def test_validate_path_not_allowed_maps_to_400(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
+) -> None:
+    # helper 把越出白名单的路径当参数错（不是 helper 故障）：不能落到默认 502。
+    message = "revision path escapes /var/lib/probe/revisions"
+    fake_helper.errors["config.validate_content"] = ("path_not_allowed", message)
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"content": DRAFT_CONTENT},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_argument"
+    assert error["message"] == message
+    assert error["detail"] == {
+        "helper_code": "path_not_allowed",
+        "helper_message": message,
+    }
+
+
 def test_validate_unknown_helper_error_maps_to_502(
     config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
 ) -> None:

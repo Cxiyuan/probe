@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 from typing import Any
 
@@ -93,8 +92,10 @@ async def create_rule(request: Request, body: dict[str, Any] = Body(...)) -> dic
     return await forward(state.probe, "POST", "/api/v1/filters", json_body=body)
 
 
-# 导出端点直接回 ``Response``（自带缩进与 Content-Disposition），FastAPI 对 ``Response``
-# 实例不做序列化，所以 ``response_model`` 只负责把 OpenAPI 的 2xx 收窄成具名模型。
+# 导出端点必须先过 ``ExportDocument`` 再序列化：带着 ``response_model`` 直接返回
+# ``Response`` 时 FastAPI 不做任何校验，probe 多给的字段、改名的字段会原样漏到文件里，
+# 契约与 OpenAPI 声称的形状就会静默分叉。用模型构造 + ``model_dump_json`` 保证
+# ``schema/exported_at/count/rules`` 与 ``Rule`` 字段白名单严格一致。
 @router.get("/rules/export", response_model=ExportDocument)
 async def export_rules(request: Request) -> Response:
     state = get_state(request)
@@ -102,15 +103,16 @@ async def export_rules(request: Request) -> Response:
     rules = payload.get("rules", [])
     if not isinstance(rules, list):
         rules = []
-    document = {
-        "schema": EXPORT_SCHEMA,
-        "exported_at": datetime.now(tz=UTC).isoformat(),
-        "count": len(rules),
-        "rules": rules,
-    }
-    content = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)
+    document = ExportDocument.model_validate(
+        {
+            "schema": EXPORT_SCHEMA,
+            "exported_at": datetime.now(tz=UTC).isoformat(),
+            "count": len(rules),
+            "rules": rules,
+        }
+    )
     return Response(
-        content=content,
+        content=document.model_dump_json(by_alias=True, indent=2),
         media_type="application/json",
         headers={"Content-Disposition": 'attachment; filename="probe-rules.json"'},
     )

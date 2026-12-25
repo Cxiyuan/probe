@@ -392,10 +392,14 @@ class StateStore:
         since_ms: int | None = None,
         action: str | None = None,
         result: str | None = None,
+        before_ts_ms: int | None = None,
+        before_id: int | None = None,
     ) -> list[AuditRow]:
-        """按 ``ts_ms`` 倒序（同毫秒按写入顺序倒序）取审计事件。
+        """按 ``ts_ms`` 倒序（同毫秒按 id 倒序）取审计事件。
 
-        过滤条件全部可组合；``limit`` 在这里只做防御性夹取，合法区间由路由校验。
+        过滤条件全部可组合；``before_ts_ms`` + ``before_id`` 是 ``(ts_ms, id)``
+        逆向游标（两者必须同时给），用于翻过 ``limit`` 上限看更早的事件。
+        ``limit`` 在这里只做防御性夹取，合法区间由路由校验。
         """
 
         clauses: list[str] = []
@@ -409,6 +413,10 @@ class StateStore:
         if result:
             clauses.append("result = ?")
             params.append(result)
+        if before_ts_ms is not None and before_id is not None:
+            # 严格早于游标：同毫秒内按 id 继续向前，不重复也不丢行。
+            clauses.append("(ts_ms < ? OR (ts_ms = ? AND id < ?))")
+            params.extend([before_ts_ms, before_ts_ms, before_id])
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(limit, 1000)))
         with self._cursor() as cursor:
