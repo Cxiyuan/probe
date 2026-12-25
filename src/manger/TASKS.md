@@ -329,7 +329,7 @@
       389 passed / 94.18% 覆盖率（基线 375 @ `6d12978`，本轮 +14：新增 2 个用例函数 +
       映射表 19→31 即 +12 个参数化 case），`test_audit.py` 25 个用例函数 / 64 case；
       ruff/mypy（50 files）/compileall/`--check` 全过，run 51831825980（push）/
-      51831906642（PR），head `05b7ccc`，PR #115（未合并）；ui 51831825990（push）/
+      51831906642（PR），head `05b7ccc`，PR #115 → `53b5066`（已合并）；ui 51831825990（push）/
       51831907216（PR）全绿（本轮不动 OpenAPI，`openapi-contract` 无漂移）。
 - [ ] T-44 多管理员与角色（单管理员够用时不做）。
 
