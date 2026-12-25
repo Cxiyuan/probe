@@ -498,6 +498,7 @@ class Actions:
 
 
 __all__ = [
+    "MAX_PROBE_VERSION_CHARS",
     "REGISTRY",
     "SPECS",
     "STDERR_TAIL_CHARS",
@@ -507,7 +508,6 @@ __all__ = [
     "ConfigInvalidError",
     "InvalidContentError",
     "InvalidParamsError",
-    "MAX_PROBE_VERSION_CHARS",
     "PathNotAllowedError",
     "RevisionConflictError",
     "Runner",

@@ -313,12 +313,12 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
   `HELPER_ALLOW_RESTART`/`HELPER_ALLOW_CONFIG_APPLY` 合法（重启开启时还要求
   `/usr/bin/systemctl` 可执行）、帧上限/超时范围、日志级别；
 - 通过 → 退出 0 并在 stdout 打印配置摘要 JSON（`status/service/version/socket/
-  peer/probe/config/version/upgrade/limits/actions/unsupported_actions/
+  peer/probe/config/versions/upgrade/limits/actions/unsupported_actions/
   apply_enabled/restart_enabled/upgrade_enabled`），
   其中 `config` 含 `group/group_gid/target/revisions_dir/drafts_dir/lock/
   keep_revisions/max_content_bytes`，`max_content_bytes` 是按当前
   `HELPER_MAX_FRAME_BYTES` 推导出的**有效**上限（§2/§7）；
-  `version` 与 `upgrade` 两段见 §14.6（`version.probe_version` 恒为 `null`，
+  `versions` 与 `upgrade` 两段见 §14.6（`versions.probe_version` 恒为 `null`，
   `upgrade.implemented` 恒为 `false`）；**不创建 socket、不建目录、不调用 probe**；
 - 失败 → stderr 一行 `error: ...`，退出 2（与 BFF 的 `manger --check` 对齐）。
 
@@ -555,7 +555,7 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `helper_version` | string | 包 `__version__`（`probe_helper/__init__.py`），与 `--check` 的 `version.helper_version` 同源 |
+| `helper_version` | string | 包 `__version__`（`probe_helper/__init__.py`），与 `--check` 的 `versions.helper_version` 同源 |
 | `probe_bin` | string | `HELPER_PROBE_BIN`（`Settings.validate()` 已保证绝对路径 + 可执行） |
 | `probe_version` | string \| null | `[probe_bin, "--version"]` 的**第一行** stdout（去空白，≤200 字符） |
 | `probe_error` | object \| null | `{code,message}`，`code` ∈ `upstream_failed` / `upstream_timeout`；成功时恒为 `null`（字段始终存在） |
@@ -681,9 +681,8 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 ### 14.6 `--check` 增补（§8 的增量）
 
 ```json
-"version": {
+"versions": {
   "helper_version": "0.1.0",
-  "protocol": "probe-helper-0.1.0",
   "probe_bin": "/usr/local/bin/probe",
   "probe_version": null
 },
@@ -698,7 +697,10 @@ T-41 骨架（本 PR）：新增 `version` 动作、`upgrade.probe` 的注册/�
 "upgrade_enabled": false
 ```
 
-- `version.probe_version` 恒为 `null`：`--check` **不调用** probe（§8），否则部署自检
+- 段名是 `versions`（复数）而不是 `version`：顶层的 `version` 字段已经是 **service
+  版本字符串**（既有 `--check` 契约），同一个字典不能有重复键；也不把它从 string
+  改成 object 去打破已有消费者。`versions.helper_version` 与顶层 `version` 同源。
+- `versions.probe_version` 恒为 `null`：`--check` **不调用** probe（§8），否则部署自检
   会依赖 probe 可执行；真实 probe 版本只在 `version` 动作里查。
 - `upgrade.implemented=false` 是明确信号：动作已登记、参数可校验，但本期仍 501；
   因此 `unsupported_actions` 从 `[]` 变成 `["upgrade.probe"]`（BFF/脚本据此禁用按钮）。

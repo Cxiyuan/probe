@@ -91,9 +91,11 @@ def describe(settings: Settings, policy: PeerPolicy) -> dict[str, Any]:
         },
         # 版本清单（T-41）：--check 本身**不调用** probe（DESIGN §8），否则部署自检
         # 会依赖 probe 可执行；probe 版本只在 version 动作里查。
-        "version": {
+        # 段名是 ``versions`` 而不是 ``version``：顶层 ``version`` 已经是 service 版本
+        # 字符串（既有 --check 契约），同一个字典里不能有重复键，也不把它从 string
+        # 改成 object 去打破已有消费者。
+        "versions": {
             "helper_version": __version__,
-            "protocol": PROTOCOL,
             "probe_bin": settings.probe_bin,
             "probe_version": None,
         },

@@ -143,8 +143,8 @@ jobs:
                  and .upgrade.releases_dir == "/var/lib/probe-helper/releases"
                  and .upgrade.max_artifact_bytes == 67108864
                  and .upgrade.implemented == false
-                 and (.version.helper_version | length) > 0
-                 and .version.probe_version == null
+                 and (.versions.helper_version | length) > 0
+                 and .versions.probe_version == null
                  and .config.group == $gid
                  and .config.target == "/xbits/etc/probe.json"
                  and .config.revisions_dir == "/xbits/etc/.revisions"

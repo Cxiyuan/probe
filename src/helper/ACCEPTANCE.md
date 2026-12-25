@@ -147,7 +147,7 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 | HA-24 | `version` 动作返回 `helper_version`/`probe_bin`/`probe_version`/`probe_error`/`socket`/`actions`/`upgrade_enabled`；`probe --version` 失败/超时/空输出时动作**仍成功**（`probe_version=null` + `probe_error.code`），且不改任何文件 | 脚本 section `j` + `tests/test_version_upgrade.py` |
 | HA-25 | `upgrade.probe` 默认（`HELPER_ALLOW_UPGRADE=0`）回 `501 unsupported`，不产生子进程、不写盘；开关打开后**仍是 501**（message 含“not implemented / nothing was written”） | `tests/test_version_upgrade.py` |
 | HA-26 | `upgrade.probe` 入参错误码：`sha256` 非 64 位小写 hex / 非字符串 / `restart` 非布尔 / 空 artifact / > 64 MiB → `invalid_params`（400）；相对路径、`..`、realpath 越界、末段符号链接、目录本身、文件缺失 → `path_not_allowed`（400） | `tests/test_version_upgrade.py` |
-| HA-27 | `--check` 含 `version`/`upgrade` 段与 `upgrade_enabled`：`version.probe_version=null`、`upgrade.implemented=false`、`unsupported_actions=["upgrade.probe"]`；不创建升级目录、不调用 probe | `tests/test_check.py` + 脚本 section `0` |
+| HA-27 | `--check` 含 `versions`/`upgrade` 段与 `upgrade_enabled`：`versions.probe_version=null`、`upgrade.implemented=false`、`unsupported_actions=["upgrade.probe"]`；不创建升级目录、不调用 probe | `tests/test_check.py` + 脚本 section `0` |
 | HA-28 | 部署侧（人工）：`/var/lib/probe-helper/{updates,releases}` 由部署创建为 `0700 root:root`；把 `/var/lib/probe-helper` 加进 unit 的 `ReadWritePaths` 属于**实现阶段**（DESIGN §14.5），本期不加 | 人工（`stat -c '%a %U %G'`） |
 
 ## 3. 预期输出（摘要）
@@ -340,7 +340,7 @@ stderr 一行 `error: ...`，逐项对照：
 
 ```bash
 # helper --check 的版本/升级段（本期 probe_version 恒为 null：--check 不跑 probe）
-/opt/probe-helper/venv/bin/probe-helper --check | jq '.version, .upgrade, .unsupported_actions'
+/opt/probe-helper/venv/bin/probe-helper --check | jq '.versions, .upgrade, .unsupported_actions'
 # 真实 probe 的版本输出：helper 的 version 动作跑的就是这一条
 /usr/local/bin/probe --version; echo "exit=$?"
 # 本期不应出现 /var/lib/probe-helper（实现阶段才会加进 ReadWritePaths）
@@ -348,7 +348,7 @@ systemctl show probe-helper.service -p ReadWritePaths --no-pager
 ls -ld /var/lib/probe-helper /var/lib/probe-helper/updates 2>&1 || true
 ```
 
-- `version.probe_version` 为空且 `probe_error.code=upstream_failed`：probe `--version`
+- `versions.probe_version` 为空且 `probe_error.code=upstream_failed`：probe `--version`
   非 0 退出或没有输出（例如装了个不认 `--version` 的旧二进制）。`--check` 的
   `probe.bin` 只校验“存在 + 可执行”，不会跑它。
 - `probe_error.code=upstream_timeout`：probe 在 `HELPER_SUBPROCESS_TIMEOUT_S`（默认 10s）

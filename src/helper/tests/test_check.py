@@ -93,10 +93,10 @@ def test_check_exits_zero_and_reports_summary(
     assert payload["unsupported_actions"] == ["upgrade.probe"]
     assert payload["apply_enabled"] is True
     assert payload["upgrade_enabled"] is False
-    assert payload["version"]["helper_version"] == __version__
-    assert payload["version"]["probe_bin"] == str(probe_stub)
+    assert payload["versions"]["helper_version"] == __version__
+    assert payload["versions"]["probe_bin"] == str(probe_stub)
     # --check 不调用 probe：probe 版本只在 version 动作里查（DESIGN §8）。
-    assert payload["version"]["probe_version"] is None
+    assert payload["versions"]["probe_version"] is None
     assert payload["upgrade"] == {
         "enabled": False,
         "updates_dir": UPDATES_DIR,
