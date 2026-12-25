@@ -217,7 +217,10 @@ def test_logs_stream_returns_sse(
         assert response.headers["content-type"].startswith("text/event-stream")
         assert response.headers["cache-control"] == "no-cache"
         assert response.headers["x-accel-buffering"] == "no"
-        assert response.text == SSE_FRAME
+        # httpx 的流式响应必须先 read() 才能取正文（content/text 不会自动读）。
+        body = response.read().decode("utf-8")
+
+    assert body == SSE_FRAME
     assert stream.disconnect_checks == 1
     # 校验与过滤口径必须与 GET /logs 一致：level→min_rank、q→小写子串。
     assert captured == {
