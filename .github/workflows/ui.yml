@@ -71,7 +71,7 @@ jobs:
       - name: Install Playwright browser
         run: npx playwright install --with-deps chromium
 
-      - name: E2E (five closed loops)
+      - name: E2E (closed loops, MSW)
         run: npm run e2e
 
       - name: Build

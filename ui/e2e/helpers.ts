@@ -22,7 +22,7 @@ export async function useAnonymousMockSession(page: Page): Promise<void> {
   }, MOCK_AUTH_KEY)
 }
 
-/** 五个页面各存一张全页截图，CI 里作为 test-results artifact 上传。 */
+/** 每个闭环页面各存一张全页截图，CI 里作为 test-results artifact 上传。 */
 export async function captureScreen(page: Page, name: string): Promise<void> {
   await page.screenshot({
     path: `test-results/screens/${name}.png`,

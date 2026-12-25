@@ -5,7 +5,8 @@ export interface MockRoute {
   body: unknown
 }
 
-type MockRouteValue = MockRoute | ((path: string) => MockRoute)
+type MockRouteValue =
+  MockRoute | ((path: string, init?: RequestInit) => MockRoute)
 
 /**
  * 只替换 fetch 的极简路由 mock：
@@ -31,7 +32,7 @@ export function mockFetch(routes: Record<string, MockRouteValue>) {
         )
       }
 
-      const result = typeof route === "function" ? route(path) : route
+      const result = typeof route === "function" ? route(path, init) : route
       return new Response(JSON.stringify(result.body), {
         status: result.status ?? 200,
         headers: { "Content-Type": "application/json" },
