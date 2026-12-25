@@ -1,0 +1,395 @@
+# probe-helper 真机验收（T-38）
+
+本文件是 root helper（`src/helper/`，PR #83/#87/#90）的**部署侧验收清单**。
+可执行部分在 `deploy/verify-helper.sh`；需要 root / systemd / 真实 probe / 重启
+动作的条目**不能在 CI 复现**，由 owner/QA 在验收机执行并在本文件“结果记录”处留档。
+
+> 适用系统：Linux + systemd。脚本使用 `stat -c`、`systemctl`、`SO_PEERCRED`，
+> 不支持 macOS/FreeBSD。
+>
+> 安全前提：`verify-helper.sh` 只以 root 在验收机本地运行。默认**只读**；
+> `config.apply` 与 `system.restart_probe` 必须显式传 `--apply-test` /
+> `--restart-test`，并在终端二次输入确认词（`--yes` 仅用于一次性验收机）。
+
+## 1. 一键执行
+
+### 1.1 只读验收（生产机可随时跑）
+
+```bash
+sudo /opt/probe-helper/deploy/verify-helper.sh
+```
+
+覆盖：systemd 单元与加固、socket 文件与权限、配置/备份目录 chown、
+`ping`（probe-ui 与未授权身份）、`config.validate`（合法与越界路径）、
+`config.validate_content`（加固下的 `probe --check-config`）、`config.revisions`
+（active 与 `sha256sum`）、`helper --check`、journal 提示性扫描。
+**不调用** `config.apply` / `system.restart_probe`。
+
+### 1.2 完整验收（仅一次性验收机）
+
+```bash
+sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test
+```
+
+脚本会：
+
+1. 把当前配置备份到 `/var/tmp/probe-helper-accept/apply-<UTC 时间>.xxxx/probe.json`
+   （目录 0700，`cp -a` 保留属主/权限），并打印回滚命令；
+2. 用**同样的内容**调 `config.apply`（`restart=false`），校验返回的
+   `revision` / `previous_revision` / `backup`、磁盘字节与 `revisions` 列表
+   ——语义不变，只新增一条内容相同的 revision；
+3. 经 `system.restart_probe` 重启 `probe.service`，然后本机 curl
+   `http://127.0.0.1:<api.port>/api/v1/health` 直到 200 且 `status=ok`；
+   helper 返回 `unsupported`（`HELPER_ALLOW_RESTART=0`）时改用
+   `systemctl restart probe.service` 并给出 WARN。
+
+非交互自动化（一次性机）加 `--yes`：
+
+```bash
+sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
+```
+
+### 1.3 参数
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--socket PATH` | `/run/probe-helper.sock`（未显式给出时取 env 文件） | helper socket |
+| `--unit NAME` | `probe-helper.service` | helper 的 systemd 单元 |
+| `--probe-unit NAME` | `probe.service` | probe 的 systemd 单元 |
+| `--user NAME\|UID` | `probe-ui`（未显式给出时取 env 文件 `HELPER_ALLOWED_UID`） | 被允许调用 helper 的用户 |
+| `--probe-bin PATH` | `/usr/local/bin/probe` | probe 二进制期望路径 |
+| `--config PATH` | `/xbits/etc/probe.json` | `config.validate*` 的目标 |
+| `--config-group GROUP` | env 文件 `HELPER_CONFIG_GROUP` / `probe` | 配置文件的属组期望 |
+| `--helper-bin PATH` | `/opt/probe-helper/venv/bin/probe-helper` | helper 可执行文件 |
+| `--env-file PATH` | `/etc/probe-helper/env` | systemd EnvironmentFile（可不存在） |
+| `--unit-file PATH` | 自动探测 `/opt/probe-helper/deploy/probe-helper.service` | 与线上单元比对的副本 |
+| `--api-url URL` | 从配置的 `api.host`/`api.port` 推导 | health 基地址 |
+| `--token-file PATH` | `PROBE_API_TOKEN` / env 文件 | probe Bearer token（不进 argv） |
+| `--apply-test` | 关 | 执行写路径验收（会写配置） |
+| `--restart-test` | 关 | 执行重启 + health 验收 |
+| `--yes` | 关 | 跳过危险动作的交互确认 |
+| `--verbose` | 关 | 打印每个请求/响应 |
+
+### 1.4 输出与退出码
+
+- `[PASS]`：通过；`[FAIL]`：硬失败；`[WARN]`：需人工复核但不判失败；
+  `[SKIP]`：未启用/环境不满足（例如未传 `--apply-test`、没有 `nobody` 用户）。
+- 退出码：`0` 无 FAIL；`1` 至少一个 FAIL（末尾汇总失败项）；`2` 用法/前置条件错误
+  （非 root、缺命令、socket 路径非绝对路径等）。
+- 脚本只读 `/etc/probe-helper/env`（按 `KEY=VALUE` 解析，不 `source`），
+  所有用户输入只作为 argv 元素或 JSON 值传递，不拼接 shell 命令。
+
+## 2. 验收清单
+
+每条标准都标注自动化手段：脚本 section、CI step，或“人工”。脚本 section
+编号与 `verify-helper.sh` 的输出一致。
+
+### A. 前置（部署与自检）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| HA-01 | `helper --check` 退出 0：socket 路径、`config.target=/xbits/etc/probe.json`、`probe.bin` 可执行、`HELPER_CONFIG_GROUP` 与 `HELPER_ALLOWED_UID/GID` 可解析、7 个动作全部登记、`apply_enabled`/`restart_enabled` 有值 | 脚本 section `0` |
+| HA-02 | 非法部署参数必须让 `--check` 退出 2（组名不存在、probe 不存在、相对 socket、restart=1 但无 systemctl） | 既有 `tests/test_check.py` + CI `Config smoke` |
+| HA-03 | 危险动作默认关闭：不带 `--apply-test`/`--restart-test` 时脚本不发出 `config.apply` / `system.restart_probe` | 人工审查脚本代码（默认分支） |
+
+### B. systemd 加固（section a）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| HA-04 | `systemctl is-active probe-helper.service` = `active`，`LoadState=loaded` | 脚本 a |
+| HA-05 | `systemctl show` 的 `User=root`、`Group=root`、`ProtectSystem=strict`、`RestrictAddressFamilies=AF_UNIX`、`MemoryDenyWriteExecute=yes`、`SystemCallFilter=@system-service`、`CapabilityBoundingSet={CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER}`、`ReadWritePaths={/xbits/etc,/run}` | 脚本 a |
+| HA-06 | 线上单元文件（`FragmentPath`）含 10 条加固指令；与仓库副本逐字节一致（不一致为 WARN，需说明差异） | 脚本 a + `src/helper/deploy/probe-helper.service` |
+| HA-07 | 重启后加固项仍然生效（systemd 解析的不是旧 drop-in） | 人工：`systemctl cat probe-helper` + 脚本 a |
+
+### C. socket 与 SO_PEERCRED（section b / c）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| HA-08 | socket 存在、是 `socket` 类型、不是符号链接、权限 `0660`、属主 uid=`HELPER_ALLOWED_UID`（非 root）、属组 gid=`HELPER_ALLOWED_GID` | 脚本 b |
+| HA-09 | 以 `probe-ui` 身份 `ping` 返回 `ok=true`、`result.pong=true`，带 `version` | 脚本 c |
+| HA-10 | 以 `nobody` 身份**连接被拒**：默认部署是 socket 模式 `0660` 的 DAC 拒绝（`EACCES`）；若能看到 helper 响应，则必须是 `error.code=peer_not_allowed` | 脚本 c（两种拒绝都算通过，并打印实际闸门） |
+| HA-11 | `HELPER_ALLOW_ROOT=0` 时 root 调用被 `peer_not_allowed` 拒绝（SO_PEERCRED 分支本身） | 人工/条件，见 §4.2 的一次性 helper；脚本 c 节在 allow_root=0 时自动覆盖 |
+
+### D. 配置校验（section d / e）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| HA-12 | `config.validate /xbits/etc/probe.json` → `ok=true`、`result.valid=true`、`result.exit_code=0` | 脚本 d |
+| HA-13 | `/etc/passwd`、`../etc/x.json`、`/xbits/etc/../probe.json`、不存在的 `/xbits/etc/*.json` → `ok=false`、`error.code=path_not_allowed` | 脚本 d |
+| HA-14 | `config.validate_content` 用当前配置正文 → `valid=true`、`exit_code=0`：证明 `MemoryDenyWriteExecute=yes` / `SystemCallFilter=@system-service` / `CapabilityBoundingSet` 没有阻断 `probe --check-config` 子进程 | 脚本 e |
+| HA-15 | `config.revisions` 可读，`result.active` 等于 `sha256sum <config>`（helper 与磁盘看到同一份配置） | 脚本 f |
+
+### E. 写路径与重启（一次性验收机）
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| HA-16 | `config.apply` 同内容：`revision` 未变、`previous_revision` = apply 前 sha256、`backup` 文件内容等于 apply 前内容、apply 后配置字节不变、`revisions.active` 与列表都含该 revision | 脚本 g（`--apply-test`） |
+| HA-17 | apply 失败时目标文件保持旧内容（`revision_conflict` / `config_invalid` / `apply_busy` 不写盘） | 既有 `tests/test_config_store.py` + 人工注入 |
+| HA-18 | `HELPER_ALLOW_RESTART=1` 时 `system.restart_probe` 返回 `{unit, exit_code:0}`；`systemctl` 在 seccomp/capability 限制下可用 | 脚本 h（`--restart-test`） |
+| HA-19 | 重启后本机 `GET /api/v1/health` 返回 200 且 `status=ok`（需要 Bearer 时用 `--token-file`） | 脚本 h |
+| HA-20 | helper journal 最近 50 行无 `Traceback` / `EPERM` / `Permission denied`（提示性，不硬失败） | 脚本 i |
+
+### F. CI 与本地
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| HA-21 | `verify-helper.sh` 是 executable，`bash -n` 通过；runner 自带 `shellcheck` 时 `shellcheck --severity=warning -x` 通过 | `helper.yml` step `Verify script syntax` |
+| HA-22 | 既有 helper 质量门禁不变：ruff / mypy / compileall / `--check` 冒烟 / socket ping 冒烟 / pytest（覆盖率 ≥ 85%） | `helper.yml` |
+| HA-23 | CI **不执行**需要 root 的检查（真实 chown 到 `probe-ui`、`systemctl restart probe.service`、health） | 人工审查 workflow |
+
+## 3. 预期输出（摘要）
+
+只读验收成功时大致如下（顺序可变）：
+
+```text
+probe-helper 真机验收（T-38）
+  socket   : /run/probe-helper.sock
+  ...
+== 0. helper 自检（--check） ==
+[PASS] helper --check 退出 0
+[PASS] socket 路径与脚本一致
+[PASS] 动作清单包含全部 7 个动作
+[PASS] config.apply 开关（HELPER_ALLOW_CONFIG_APPLY）=true
+[PASS] restart 开关（HELPER_ALLOW_RESTART）=false
+...
+== a. systemd 单元与加固 ==
+[PASS] unit probe-helper.service is-active=active
+[PASS] systemd ProtectSystem=strict
+[PASS] systemd CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+...
+== c. SO_PEERCRED 鉴权 ==
+[PASS] 以 probe-ui ping 成功（version=0.1.0）
+[PASS] 以 nobody 连接被 socket 模式 0660 拒绝（DAC：EACCES/EPERM）
+...
+== 汇总 ==
+PASS 31  FAIL 0  WARN 1  SKIP 4
+```
+
+未开 `--restart-test` 时 `restart_enabled=false` 与 `skip` 是预期；WARN 需按
+§4 逐条确认。`--apply-test` / `--restart-test` 追加 section g / h。
+
+## 4. 失败排查
+
+### 4.1 socket 不存在 / 权限不对
+
+```bash
+systemctl status probe-helper.service --no-pager
+journalctl -u probe-helper.service -n 50 --no-pager
+ls -l /run/probe-helper.sock
+stat -c '%a %U %G %F' /run/probe-helper.sock   # 期望 660 root probe-ui socket
+```
+
+- **socket 不存在**：helper 没起来。看 `journalctl` 第一条错误；常见是
+  `HELPER_ALLOWED_UID/GID`、`HELPER_CONFIG_GROUP` 写了不存在的名字（`--check` 退出 2），
+  或 `HELPER_SOCKET_PATH` 的父目录不存在。
+- **权限不是 0660**：`server._bind()` 先 `umask 0177` 再 `chmod` + `chown`；出现 0600
+  说明进程在 `chmod` 前失败（看 journal），或用 `--check` 确认 `socket.mode`。
+- **属主/属组不对**：非 root 运行时 helper 只告警、不 chown（`server._chown_if_allowed`）。
+  生产必须以 root 启动（`User=root`）。
+- **socket 路径是普通文件**：helper 拒绝替换非 socket 路径（`refusing to replace
+  non-socket path`），人工确认后删除。
+
+### 4.2 未授权对端（为什么 `nobody` 常看到 EACCES 而不是 `peer_not_allowed`）
+
+helper 有两道闸门：
+
+1. **文件系统**：socket `0660 root:probe-ui`。不在 `probe-ui` 组的进程在
+   `connect()` 就被内核拒绝（`EACCES`），根本到不了 SO_PEERCRED。
+2. **SO_PEERCRED**：连接建立后按内核记录的 euid/egid 判定，允许 `probe-ui`
+   （`HELPER_ALLOWED_UID/GID`）与 root（`HELPER_ALLOW_ROOT=1`）。
+
+因此默认部署里 `nobody` 触发的是第 1 道闸门，脚本按“连接被拒”判 PASS。
+要直接覆盖第 2 道闸门，在验收机用**独立 socket** 起一个临时 helper（不影响生产实例）：
+
+```bash
+SOCK=/run/probe-helper-accept.sock
+env HELPER_SOCKET_PATH="$SOCK" HELPER_ALLOW_ROOT=0 \
+    /opt/probe-helper/venv/bin/probe-helper &
+helper_pid=$!
+for _ in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
+printf '{"id":"peer","action":"ping"}\n' | python3 -c '
+import socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+    conn.settimeout(5)
+    conn.connect(sys.argv[1])
+    conn.sendall(sys.stdin.buffer.read())
+    print(conn.recv(4096).decode().strip())
+' "$SOCK"
+kill -TERM "$helper_pid"; wait "$helper_pid" || true
+```
+
+预期（拒绝发生在读帧之前，所以 `id=null`）：
+
+```json
+{"id":null,"ok":false,"result":null,"error":{"code":"peer_not_allowed","message":"peer credentials are not allowed"}}
+```
+
+> 临时实例与生产实例共用 `/run/probe-helper/{drafts,apply.lock}`；只做 `ping`
+> 不会写配置。若不想共用，先停生产 helper 再测。
+
+**脚本身份约定**：`verify-helper.sh` 以 root 运行，并用 root 身份发起
+`config.validate*` / `config.revisions` / `config.apply` / `system.restart_probe`
+（与 BFF 的 `HELPER_ALLOW_ROOT=1` 默认部署一致）。如果生产设了
+`HELPER_ALLOW_ROOT=0`，脚本的 c 节会验证“root 被 peer_not_allowed 拒绝”，
+但 d../h 节会 SKIP；此时请用 `probe-ui` 身份手动执行这些动作（或临时把
+`HELPER_ALLOW_ROOT` 设为 1 完成验收后再改回）。
+
+### 4.3 `probe --check-config` 被加固阻断（EPERM / 超时）
+
+症状：`config.validate` 或 `config.validate_content` 返回
+`error.code=upstream_failed`，message 含 `EPERM`、`Operation not permitted`、
+`timed out`，或 `exit 2` 但 `stderr_tail` 为空。
+
+```bash
+systemctl show probe-helper.service -p MemoryDenyWriteExecute,SystemCallFilter,CapabilityBoundingSet,ReadWritePaths --no-pager
+/usr/local/bin/probe --check-config /xbits/etc/probe.json; echo "exit=$?"
+```
+
+- 先在**加固之外**验证 probe 本身能跑（上一行命令）。若直接跑也失败，是配置/probe
+  的问题，不是 seccomp。
+- `MemoryDenyWriteExecute=yes` 会阻止 `PROT_WRITE|PROT_EXEC`；probe 是 C++，正常不需要
+  JIT。若确认是它导致，先临时改 `no`，记录后再决定是否保留。
+- `SystemCallFilter=@system-service` 是白名单。用 `journalctl -k | tail`、
+  `ausearch` 或 `dmesg` 看被拒 syscall；临时放宽为 `SystemCallFilter=` 验证，
+  再把缺的 syscall 补进过滤集合，**不要直接删掉加固**。
+- `ReadWritePaths=/xbits/etc /run` 之外 helper 只能读；`probe --check-config` 读草稿
+  （`/run/probe-helper/drafts`，0600 root）与配置，不需要额外写权限。
+- `CapabilityBoundingSet` 只有 `CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER`：写
+  `/xbits/etc` 够用；不要加 `CAP_SYS_ADMIN` 之类。
+
+### 4.4 chown 属组不存在（`HELPER_CONFIG_GROUP`）
+
+```bash
+getent group probe || echo "组不存在"
+grep HELPER_CONFIG_GROUP /etc/probe-helper/env
+/opt/probe-helper/venv/bin/probe-helper --check; echo "exit=$?"   # 组名错 → exit 2
+```
+
+- 组名写错时 `--check` 直接退出 2（**故意**：不要等到 apply 时才发现 probe 读不到）。
+- 修复：`groupadd probe` 或在 `/etc/probe-helper/env` 改成实际组名，然后
+  `systemctl daemon-reload && systemctl restart probe-helper`。
+- 已经存在的 `/xbits/etc/probe.json` 不会被启动流程重 chown；下一次
+  `config.apply` 才会按 `0640 root:<group>` 重写。手动修复：
+
+  ```bash
+  chown root:probe /xbits/etc/probe.json
+  chmod 640 /xbits/etc/probe.json
+  ```
+
+- 脚本 section b2 会分别检查配置文件（640 root:<group>）、`.revisions`（0700 root）、
+  `drafts`（0700 root）。
+
+### 4.5 restart 开关 / seccomp（`system.restart_probe`）
+
+```bash
+grep HELPER_ALLOW_RESTART /etc/probe-helper/env
+ls -l /usr/bin/systemctl
+systemctl cat probe-helper.service | grep -E 'RestrictAddressFamilies|SystemCallFilter|CapabilityBoundingSet'
+journalctl -u probe-helper -n 50 --no-pager
+```
+
+- `error.code=unsupported`：`HELPER_ALLOW_RESTART` 不是 `1/true/yes/on`，或改动 env
+  后没重启 helper。改完 `systemctl restart probe-helper` 再验。
+- `error.code=upstream_failed` 且 message 含 `EPERM`：`systemctl` 通过 systemd 的
+  UNIX socket 提交作业，需要 `RestrictAddressFamilies=AF_UNIX`（单元已设置）与
+  `@system-service` 允许相关 syscall；先临时放宽 `SystemCallFilter` 定位，再收窄。
+- `HELPER_ALLOW_RESTART=1` 但 `/usr/bin/systemctl` 不存在 → `--check` 退出 2。
+- `probe.service` 名字不是常量 `probe.service` 时 helper 固定重启该名字；改名需要
+  改代码常量（不是部署参数）。
+
+### 4.6 `helper --check` 退出 2
+
+stderr 一行 `error: ...`，逐项对照：
+
+| 消息关键词 | 处理 |
+| --- | --- |
+| `HELPER_SOCKET_PATH must be absolute` / `at most 100 bytes` | 改 env 文件；socket 路径 ≤100 字节 |
+| `socket directory does not exist` | 部署先建 `/run` 或自定义父目录；`RuntimeDirectory` 只提供 `/run/probe-helper` |
+| `unknown user/group` / `HELPER_CONFIG_GROUP` | 建用户/组或改 env |
+| `probe binary not found` / `not executable` | 装 probe 或用 `HELPER_PROBE_BIN` 指向真实路径 |
+| `HELPER_ALLOW_RESTART=1 but /usr/bin/systemctl is not executable` | 装 systemd 工具链或关掉重启开关 |
+| `max_frame_bytes` / `request_timeout_s` / `subprocess_timeout_s` | 取值范围见 DESIGN §9 |
+
+### 4.7 health 检查失败（401 / 000 / 非 JSON）
+
+- `401`：probe 开了 Bearer。用 `--token-file /path/to/token` 或导出 `PROBE_API_TOKEN`
+  （脚本把 token 写进 0600 的 curl 配置，不出现在 argv）。token 必须与 probe 的
+  `PROBE_API_TOKEN`（或配置 `api.token`）一致。
+- `000`：连不上。确认 `probe.service` 已起来、`api.host=127.0.0.1`、
+  `api.port` 与配置一致；`--api-url` 可显式覆盖。
+- 200 但 `status` 不是 `ok`：确认打的是 probe（不是反代/别的服务）。
+- 重启后 probe 可能需要几秒；脚本轮询约 15s，仍失败时看
+  `journalctl -u probe.service -n 50`。
+
+## 5. 破坏性测试（仅限一次性验收机）
+
+`config.apply` 的写路径验收**不要在生产机执行**。脚本即使 apply 相同内容，
+也会新增一条 revision 并重写文件（原子替换），仅用于一次性验收机。
+
+脚本自动备份到 `/var/tmp/probe-helper-accept/apply-<UTC>.xxxx/probe.json`
+（0700 目录，`cp -a`）。手动等价操作：
+
+```bash
+install -d -m 700 /root/probe-helper-accept-backup
+cp -a /xbits/etc/probe.json /root/probe-helper-accept-backup/probe.json
+sha256sum /xbits/etc/probe.json
+```
+
+回滚（任选其一）：
+
+```bash
+# 1) 直接从本机备份恢复（保留属主/权限）
+cp -a /root/probe-helper-accept-backup/probe.json /xbits/etc/probe.json
+systemctl restart probe.service
+
+# 2) 走 BFF（用 apply 前 config.revisions 的 active revision）
+curl -fsS -X POST -b cookie.txt -H 'X-CSRF-Token: ...' \
+    http://127.0.0.1:8080/api/ui/v1/config/revisions/<sha256>/rollback
+
+# 3) 用 helper 的 config.rollback（脚本打印的 revision 即 apply 前 active）
+```
+
+注意：
+
+- helper 的 apply 是“校验 → 备份旧内容 → 原子替换”；apply 失败（422/409）时目标文件
+  保持旧内容，不会留下 tmp。
+- `restart` 参数必须显式布尔；脚本固定传 `restart=false`，不触发重启。
+- 备份按内容寻址：`/xbits/etc/.revisions/<sha256>/probe.json`，只保留最新 20 个，
+  active revision 不会被裁掉。
+- 本脚本的 apply 测试不会改变配置语义（内容字节相同），因此即使不恢复也不影响
+  probe 行为；但为可审计性仍应保留备份。
+
+## 6. CI 与真机边界（本 PR 实际执行范围）
+
+| 检查 | 开发机 | CI（`helper.yml`） | 验收机（root/systemd） |
+| --- | --- | --- | --- |
+| `bash -n` + shellcheck | 仅静态检查 | ✅ `Verify script syntax` | — |
+| 既有 helper 单测/质量门禁 | 不跑（本任务约束） | ✅ ruff/mypy/compileall/冒烟/pytest | — |
+| `helper --check` 真实部署 | 不跑 | 用 stub 冒烟 | ✅ 脚本 0 |
+| 真实 socket `0660 root:probe-ui` + chown | 不跑 | 只验证同 uid 下的 0660 | ✅ 脚本 a/b/b2 |
+| `SO_PEERCRED` 未授权拒绝 | 不跑 | 注入 fake peer | ✅ 脚本 c / HA-11 |
+| `probe --check-config` 在 seccomp 下 | 不跑 | stub probe | ✅ 脚本 e |
+| `config.apply` 写真实 `/xbits/etc` | 不跑 | 临时目录注入 | ✅ 脚本 g（一次性机） |
+| `systemctl restart probe.service` | 不跑 | 不跑 | ✅ 脚本 h（一次性机） |
+| probe `/api/v1/health` | 不跑 | 不跑 | ✅ 脚本 h（一次性机） |
+
+说明：`.github/workflows/helper.yml` 只做脚本语法与既有质量门禁，
+**不执行**任何需要 root 的真实检查；真实条目由本文件 §2 E 节在验收机执行。
+
+## 7. 结果记录
+
+执行后把下表填进本文件（或附在 PR 评论）：
+
+```text
+日期：____-__-__
+验收机：<hostname / OS / probe 版本>
+helper commit：<sha>
+命令：sudo deploy/verify-helper.sh [--apply-test --restart-test --yes]
+结果：PASS __  FAIL __  WARN __  SKIP __
+HA-04..HA-15：____
+HA-16..HA-19（一次性机）：____
+HA-20：____（journal 摘要）
+备份路径 / revision：____
+异常与处理：____
+验收人：____
+```

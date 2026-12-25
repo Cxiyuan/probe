@@ -43,7 +43,7 @@ jobs:
           set -euo pipefail
           tracked="$(git ls-files src/helper)"
           test -n "${tracked}"
-          bad="$(printf '%s\n' "${tracked}" | grep -vE '\.(py|md|toml|txt|service)$' || true)"
+          bad="$(printf '%s\n' "${tracked}" | grep -vE '\.(py|md|toml|txt|service|sh)$' || true)"
           if [ -n "${bad}" ]; then
             echo "unexpected tracked files under src/helper:" >&2
             echo "${bad}" >&2
@@ -52,6 +52,23 @@ jobs:
           if printf '%s\n' "${tracked}" | grep -qE '__pycache__|\.venv/|\.pyc$|^src/helper/(build|dist)/'; then
             echo "build artifacts must not be tracked" >&2
             exit 1
+          fi
+
+      - name: Verify script syntax (bash -n, optional shellcheck)
+        working-directory: .
+        run: |
+          set -euo pipefail
+          script=src/helper/deploy/verify-helper.sh
+          # 脚本必须在部署机上可直接执行（git 的 executable bit 要保留）。
+          test -x "${script}"
+          bash -n "${script}"
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --version >/dev/null
+            # 只把 warning/error 当门禁；style/info 不阻塞（真机验收脚本有大量说明性写法）。
+            shellcheck -x --severity=warning "${script}"
+            echo "shellcheck passed"
+          else
+            echo "shellcheck not installed on this runner; bash -n only"
           fi
 
       - name: Privilege guard

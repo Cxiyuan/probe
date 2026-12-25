@@ -1,0 +1,1539 @@
+#!/usr/bin/env bash
+# probe-helper 真机验收脚本（T-38）。
+#
+# 在部署机以 root 运行，逐项验证：
+#   0. helper --check 自检（socket 路径、probe 二进制、属组、动作清单、开关）；
+#   a. systemd 单元状态与加固项（User/Group/ProtectSystem/RestrictAddressFamilies/
+#      CapabilityBoundingSet/MemoryDenyWriteExecute/SystemCallFilter/ReadWritePaths）；
+#   b. /run/probe-helper.sock 的存在性、类型与 `0660 root:<allowed_gid>`；
+#   b2. 文件属主（配置 0640 root:<HELPER_CONFIG_GROUP>、.revisions/drafts 0700 root）；
+#   c. SO_PEERCRED：以 --user 身份 ping 成功，未授权身份被拒；
+#   d. config.validate：合法配置 exit 0，越界/不存在路径返回 path_not_allowed；
+#   e. config.validate_content：在 systemd 加固下跑通 probe --check-config；
+#   f. config.revisions：active 与 sha256sum 一致；
+#   g. --apply-test：备份 → 用同样内容 apply → 校验 revision/备份（可选）；
+#   h. --restart-test：经 helper 重启 probe（开关关闭时直连 systemctl）→ health（可选）；
+#   i. journalctl 最近 50 行的 traceback/EPERM（提示性，不判失败）。
+#
+# 默认只读：不调用 config.apply / system.restart_probe。危险动作必须显式传
+# --apply-test / --restart-test，并在终端里二次输入确认词（--yes 跳过确认，
+# 只用于一次性验收机的自动化）。
+#
+# 依赖：bash、coreutils（stat/sha256sum/mktemp）、systemctl、python3
+# （优先 /opt/probe-helper/venv/bin/python，其次系统 python3）；restart 用 curl。
+# 不安装任何额外依赖；不 source 任何用户输入；不组合 shell 命令字符串
+# （所有外部命令都是 list argv，用户输入只作为 argv 元素或 JSON 值传递）。
+#
+# Linux only（stat -c / systemctl / SO_PEERCRED）。退出码：0 全部通过（WARN/SKIP
+# 不算失败），1 有 FAIL，2 用法/前置条件错误。
+
+set -euo pipefail
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+SOCKET_PATH=/run/probe-helper.sock
+UNIT=probe-helper.service
+PROBE_UNIT=probe.service
+HELPER_USER=probe-ui
+PROBE_BIN=/usr/local/bin/probe
+CONFIG_PATH=/xbits/etc/probe.json
+CONFIG_GROUP=""
+HELPER_BIN=/opt/probe-helper/venv/bin/probe-helper
+HELPER_ENV_FILE=/etc/probe-helper/env
+UNIT_FILE=""
+API_URL=""
+TOKEN_FILE=""
+APPLY_TEST=0
+RESTART_TEST=0
+ASSUME_YES=0
+VERBOSE=0
+SOCKET_SET=0
+USER_SET=0
+PROBE_BIN_SET=0
+CONFIG_GROUP_SET=0
+HELPER_BIN_SET=0
+
+PYTHON=""
+TMPDIR_RUN=""
+TMPDIR_READY=0
+CLIENT_TIMEOUT=15
+CLIENT_RC=0
+CLIENT_ERR=""
+RESP=""
+JV=""
+
+HELPER_TARGET=""
+REVISIONS_DIR=/xbits/etc/.revisions
+DRAFTS_DIR=/run/probe-helper/drafts
+EXPECTED_UID=""
+EXPECTED_GID=""
+CONFIG_GID=""
+MAX_CONTENT_BYTES=""
+APPLY_ENABLED=""
+RESTART_ENABLED=""
+ALLOW_ROOT=""
+ROOT_ALLOWED=1
+CHECK_JSON=""
+
+PASS_COUNT=0
+FAIL_COUNT=0
+WARN_COUNT=0
+SKIP_COUNT=0
+FAILURES=()
+
+usage() {
+    cat <<'EOF'
+用法：verify-helper.sh [选项]
+
+只读验收（默认）：
+  verify-helper.sh
+
+一次性验收机上的完整验收（会写盘 / 重启 probe，需要二次确认）：
+  verify-helper.sh --apply-test --restart-test
+
+选项：
+  --socket PATH         helper socket（默认 /run/probe-helper.sock，
+                        未显式指定时尝试从 --env-file 的 HELPER_SOCKET_PATH 读取）
+  --unit NAME           helper 的 systemd 单元（默认 probe-helper.service）
+  --probe-unit NAME     probe 的 systemd 单元（默认 probe.service）
+  --user NAME|UID       被允许调用 helper 的用户（默认 probe-ui）
+  --probe-bin PATH      probe 二进制期望路径（默认 /usr/local/bin/probe）
+  --config PATH         被校验的配置路径（默认 /xbits/etc/probe.json）
+  --config-group GROUP  配置文件的属组期望（默认取 helper --check 的 HELPER_CONFIG_GROUP）
+  --helper-bin PATH     probe-helper 可执行文件（默认 /opt/probe-helper/venv/bin/probe-helper）
+  --env-file PATH       helper 的 EnvironmentFile（默认 /etc/probe-helper/env，可不存在）
+  --unit-file PATH      与线上单元比对的仓库副本（默认探测
+                        /opt/probe-helper/deploy/probe-helper.service）
+  --api-url URL         probe API 基地址（默认从配置的 api.host/api.port 推导）
+  --token-file PATH     probe Bearer token 文件（默认读 PROBE_API_TOKEN /
+                        env 文件里的 PROBE_API_TOKEN；token 不进 argv）
+  --apply-test          执行 config.apply 写路径验收（会写配置，默认关闭）
+  --restart-test        执行 system.restart_probe + /api/v1/health 验收（默认关闭）
+  --yes                 跳过危险动作的交互确认（仅用于一次性验收机）
+  --verbose             打印每个请求/响应的摘要
+  -h, --help            显示本帮助
+
+退出码：0 无 FAIL；1 至少一个 FAIL；2 用法或前置条件错误。
+EOF
+}
+
+die() {
+    printf 'error: %s\n' "$*" >&2
+    exit 2
+}
+
+section() {
+    printf '\n== %s ==\n' "$*"
+}
+
+note() {
+    printf '         %s\n' "$*"
+}
+
+pass() {
+    PASS_COUNT=$((PASS_COUNT + 1))
+    printf '[PASS] %s\n' "$*"
+}
+
+fail() {
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    FAILURES+=("$*")
+    printf '[FAIL] %s\n' "$*"
+}
+
+warn() {
+    WARN_COUNT=$((WARN_COUNT + 1))
+    printf '[WARN] %s\n' "$*"
+}
+
+skip() {
+    SKIP_COUNT=$((SKIP_COUNT + 1))
+    printf '[SKIP] %s\n' "$*"
+}
+
+# ---------------------------------------------------------------------------
+# 参数
+# ---------------------------------------------------------------------------
+
+normalized=()
+for arg in "$@"; do
+    case "$arg" in
+        --*=*)
+            normalized+=("${arg%%=*}" "${arg#*=}")
+            ;;
+        *)
+            normalized+=("$arg")
+            ;;
+    esac
+done
+if [ "${#normalized[@]}" -gt 0 ]; then
+    set -- "${normalized[@]}"
+else
+    set --
+fi
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --socket)
+            [ "$#" -ge 2 ] || die "--socket 需要一个值"
+            SOCKET_PATH="$2"
+            SOCKET_SET=1
+            shift 2
+            ;;
+        --unit)
+            [ "$#" -ge 2 ] || die "--unit 需要一个值"
+            UNIT="$2"
+            shift 2
+            ;;
+        --probe-unit)
+            [ "$#" -ge 2 ] || die "--probe-unit 需要一个值"
+            PROBE_UNIT="$2"
+            shift 2
+            ;;
+        --user)
+            [ "$#" -ge 2 ] || die "--user 需要一个值"
+            HELPER_USER="$2"
+            USER_SET=1
+            shift 2
+            ;;
+        --probe-bin)
+            [ "$#" -ge 2 ] || die "--probe-bin 需要一个值"
+            PROBE_BIN="$2"
+            PROBE_BIN_SET=1
+            shift 2
+            ;;
+        --config)
+            [ "$#" -ge 2 ] || die "--config 需要一个值"
+            CONFIG_PATH="$2"
+            shift 2
+            ;;
+        --config-group)
+            [ "$#" -ge 2 ] || die "--config-group 需要一个值"
+            CONFIG_GROUP="$2"
+            CONFIG_GROUP_SET=1
+            shift 2
+            ;;
+        --helper-bin)
+            [ "$#" -ge 2 ] || die "--helper-bin 需要一个值"
+            HELPER_BIN="$2"
+            HELPER_BIN_SET=1
+            shift 2
+            ;;
+        --env-file)
+            [ "$#" -ge 2 ] || die "--env-file 需要一个值"
+            HELPER_ENV_FILE="$2"
+            shift 2
+            ;;
+        --unit-file)
+            [ "$#" -ge 2 ] || die "--unit-file 需要一个值"
+            UNIT_FILE="$2"
+            shift 2
+            ;;
+        --api-url)
+            [ "$#" -ge 2 ] || die "--api-url 需要一个值"
+            API_URL="$2"
+            shift 2
+            ;;
+        --token-file)
+            [ "$#" -ge 2 ] || die "--token-file 需要一个值"
+            TOKEN_FILE="$2"
+            shift 2
+            ;;
+        --apply-test)
+            APPLY_TEST=1
+            shift
+            ;;
+        --restart-test)
+            RESTART_TEST=1
+            shift
+            ;;
+        --yes)
+            ASSUME_YES=1
+            shift
+            ;;
+        --verbose)
+            VERBOSE=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            usage >&2
+            die "未知参数：$1"
+            ;;
+    esac
+done
+
+# ---------------------------------------------------------------------------
+# 前置条件
+# ---------------------------------------------------------------------------
+
+[ "$(id -u)" -eq 0 ] || die "必须以 root 运行（id -u = $(id -u)）"
+
+case "$SOCKET_PATH" in
+    /*) ;;
+    *) die "--socket 必须是绝对路径：$SOCKET_PATH" ;;
+esac
+
+for tool in systemctl stat sha256sum mktemp id date; do
+    command -v "$tool" >/dev/null 2>&1 || die "缺少命令：$tool"
+done
+
+pick_python() {
+    local candidate
+    for candidate in /opt/probe-helper/venv/bin/python /usr/bin/python3 /usr/local/bin/python3; do
+        if [ -x "$candidate" ]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    candidate=$(command -v python3 2>/dev/null || true)
+    if [ -n "$candidate" ]; then
+        printf '%s' "$candidate"
+        return 0
+    fi
+    return 1
+}
+
+PYTHON=$(pick_python) || die "找不到 python3（/opt/probe-helper/venv/bin/python 或系统 python3）"
+
+TMPDIR_RUN=$(mktemp -d "${TMPDIR:-/tmp}/verify-helper.XXXXXX")
+TMPDIR_READY=1
+# shellcheck disable=SC2317,SC2329  # 由 trap 调用
+cleanup() {
+    if [ "$TMPDIR_READY" -eq 1 ] && [ -n "$TMPDIR_RUN" ]; then
+        rm -rf "$TMPDIR_RUN"
+    fi
+}
+trap cleanup EXIT
+
+# 读 EnvironmentFile 里的单个键（不 source：env 文件是数据，不是脚本）。
+# 只接受 KEY=VALUE 行，去掉成对引号。
+env_file_value() {
+    local key="$1" line value
+    [ -f "$HELPER_ENV_FILE" ] && [ -r "$HELPER_ENV_FILE" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            "$key"=*) ;;
+            *) continue ;;
+        esac
+        value=${line#*=}
+        case "$value" in
+            \"*\") value=${value#\"}; value=${value%\"} ;;
+            \'*\') value=${value#\'}; value=${value%\'} ;;
+        esac
+        printf '%s' "$value"
+        return 0
+    done < "$HELPER_ENV_FILE"
+    return 1
+}
+
+# 部署参数以 EnvironmentFile 为准：命令行显式给定才覆盖。
+if [ "$SOCKET_SET" -eq 0 ]; then
+    value=$(env_file_value HELPER_SOCKET_PATH || true)
+    if [ -n "$value" ]; then SOCKET_PATH="$value"; fi
+fi
+case "$SOCKET_PATH" in
+    /*) ;;
+    *) die "HELPER_SOCKET_PATH 必须是绝对路径：$SOCKET_PATH" ;;
+esac
+if [ "$PROBE_BIN_SET" -eq 0 ]; then
+    value=$(env_file_value HELPER_PROBE_BIN || true)
+    if [ -n "$value" ]; then PROBE_BIN="$value"; fi
+fi
+if [ "$USER_SET" -eq 0 ]; then
+    value=$(env_file_value HELPER_ALLOWED_UID || true)
+    if [ -n "$value" ]; then HELPER_USER="$value"; fi
+fi
+if [ "$CONFIG_GROUP_SET" -eq 0 ]; then
+    value=$(env_file_value HELPER_CONFIG_GROUP || true)
+    if [ -n "$value" ]; then CONFIG_GROUP="$value"; fi
+fi
+
+if [ "$HELPER_BIN_SET" -eq 0 ] && [ ! -x "$HELPER_BIN" ]; then
+    value=$(command -v probe-helper 2>/dev/null || true)
+    if [ -n "$value" ]; then HELPER_BIN="$value"; fi
+fi
+
+# ---------------------------------------------------------------------------
+# 权限/命名解析（用 python 处理 “名字或数字” 的两种写法）
+# ---------------------------------------------------------------------------
+
+resolve_uid_spec() {
+    "$PYTHON" -c 'import pwd, sys
+spec = sys.argv[1].strip()
+try:
+    print(int(spec) if spec.isdigit() else pwd.getpwnam(spec).pw_uid)
+except (KeyError, ValueError):
+    raise SystemExit(1)' "$1" 2>/dev/null || true
+}
+
+resolve_gid_spec() {
+    "$PYTHON" -c 'import grp, sys
+spec = sys.argv[1].strip()
+try:
+    print(int(spec) if spec.isdigit() else grp.getgrnam(spec).gr_gid)
+except (KeyError, ValueError):
+    raise SystemExit(1)' "$1" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# 内嵌 helper 客户端：一行 JSON 帧，无第三方依赖
+#   call 模式：python -c CLIENT <socket> <action> [query]，params 从 stdin 读
+#              HELPER_CONTENT_FILE 非空时把文件文本塞进 params.content
+#   query 模式：python -c CLIENT --query <expr>，从 stdin 读响应 JSON
+# 退出码：0 有响应（ok/失败信封都算）；2 参数错误；3 连接错误；4 响应不是 JSON
+# ---------------------------------------------------------------------------
+
+PY_CLIENT=$(cat <<'PY'
+"""最小 probe-helper 客户端（protocol: 单行 JSON，UTF-8，\n 结尾）。"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+
+
+def walk(payload: object, expr: str) -> object:
+    current: object = payload
+    for part in expr.strip(".").split("."):
+        if not isinstance(current, dict):
+            return None
+        current = current.get(part)
+        if current is None:
+            return None
+    return current
+
+
+def emit_query(payload: object, expr: str) -> int:
+    value = walk(payload, expr)
+    if value is None:
+        return 5
+    if isinstance(value, str):
+        sys.stdout.write(value if value.endswith("\n") else value + "\n")
+    else:
+        sys.stdout.write(json.dumps(value, ensure_ascii=False) + "\n")
+    return 0
+
+
+def read_params() -> dict[str, object]:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        params: dict[str, object] = {}
+    else:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("params must be a JSON object")
+        params = parsed
+    content_file = os.environ.get("HELPER_CONTENT_FILE", "")
+    if content_file:
+        # newline=""：保留 CRLF/LF 原样，apply 同内容时 revision 才不会变。
+        with open(content_file, "r", encoding="utf-8", newline="") as handle:
+            params["content"] = handle.read()
+    return params
+
+
+def main() -> int:
+    argv = sys.argv
+    if len(argv) >= 3 and argv[1] == "--query":
+        try:
+            payload = json.loads(sys.stdin.read())
+        except json.JSONDecodeError as exc:
+            print(f"client_error query_json {exc}", file=sys.stderr)
+            return 4
+        return emit_query(payload, argv[2])
+    if len(argv) < 3:
+        print("usage: client <socket> <action> [query]", file=sys.stderr)
+        return 2
+    socket_path, action = argv[1], argv[2]
+    query = argv[3] if len(argv) >= 4 else ""
+    try:
+        timeout = float(os.environ.get("HELPER_TIMEOUT_S", "10"))
+    except ValueError:
+        timeout = 10.0
+    try:
+        params = read_params()
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"client_error params {exc}", file=sys.stderr)
+        return 2
+    request = {
+        "id": f"verify-{os.getpid()}-{os.urandom(3).hex()}",
+        "action": action,
+        "params": params,
+    }
+    frame = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+    chunks = bytearray()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(timeout)
+            connection.connect(socket_path)
+            connection.sendall(frame)
+            while True:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+                if b"\n" in chunks:
+                    break
+                if len(chunks) > 2 * 1024 * 1024:
+                    break
+    except OSError as exc:
+        errno = getattr(exc, "errno", None)
+        print(
+            "client_error connect "
+            f"errno={errno if errno is not None else 0} "
+            f"type={type(exc).__name__} message={exc}",
+            file=sys.stderr,
+        )
+        return 3
+    frame_bytes = bytes(chunks).split(b"\n", 1)[0]
+    if not frame_bytes:
+        print("client_error empty_response", file=sys.stderr)
+        return 4
+    try:
+        payload = json.loads(frame_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"client_error bad_response {exc}", file=sys.stderr)
+        return 4
+    if query:
+        return emit_query(payload, query)
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY
+)
+
+# 发送一帧：$1=action $2=params JSON $3=query（可空） $4=content 文件（可空）
+# 结果写入 RESP / CLIENT_RC / CLIENT_ERR；函数本身总是返回 0。
+helper_call() {
+    local action="$1" params="${2:-}" query="${3:-}" content_file="${4:-}"
+    local -a command=("$PYTHON" -c "$PY_CLIENT" "$SOCKET_PATH" "$action")
+    local errfile="$TMPDIR_RUN/client.err"
+    if [ -n "$query" ]; then
+        command+=("$query")
+    fi
+    RESP=""
+    CLIENT_ERR=""
+    CLIENT_RC=0
+    RESP=$(printf '%s' "$params" \
+        | HELPER_TIMEOUT_S="$CLIENT_TIMEOUT" HELPER_CONTENT_FILE="$content_file" \
+          "${command[@]}" 2>"$errfile") || CLIENT_RC=$?
+    if [ -f "$errfile" ]; then
+        CLIENT_ERR=$(cat -- "$errfile" 2>/dev/null || true)
+    fi
+    if [ "$VERBOSE" -eq 1 ]; then
+        note "→ ${action} ${params} (rc=${CLIENT_RC})"
+        if [ -n "$RESP" ]; then note "← ${RESP}"; fi
+        if [ -n "$CLIENT_ERR" ]; then note "! ${CLIENT_ERR}"; fi
+    fi
+    return 0
+}
+
+run_as_user() {
+    local user="$1"
+    shift
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$user" -- "$@"
+    elif command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid="$user" --regid="$(id -g "$user")" --init-groups -- "$@"
+    else
+        return 127
+    fi
+}
+
+# 以指定用户发一帧（用于 SO_PEERCRED 验收）；结果同上。
+helper_call_as() {
+    local user="$1" action="$2" params="${3:-}" query="${4:-}"
+    local -a command=("$PYTHON" -c "$PY_CLIENT" "$SOCKET_PATH" "$action")
+    local errfile="$TMPDIR_RUN/client-as.err"
+    if [ -n "$query" ]; then
+        command+=("$query")
+    fi
+    RESP=""
+    CLIENT_ERR=""
+    CLIENT_RC=0
+    RESP=$(printf '%s' "$params" \
+        | run_as_user "$user" env "HELPER_TIMEOUT_S=$CLIENT_TIMEOUT" "HELPER_CONTENT_FILE=" \
+          "${command[@]}" 2>"$errfile") || CLIENT_RC=$?
+    if [ -f "$errfile" ]; then
+        CLIENT_ERR=$(cat -- "$errfile" 2>/dev/null || true)
+    fi
+    return 0
+}
+
+json_get() {
+    local expr="$1" payload="$2"
+    JV=""
+    JV=$(printf '%s' "$payload" | "$PYTHON" -c "$PY_CLIENT" --query "$expr" 2>/dev/null) || return 1
+    return 0
+}
+
+get_field() {
+    local expr="$1" payload="$2"
+    if json_get "$expr" "$payload"; then
+        printf '%s' "$JV"
+    fi
+}
+
+# 断言 JSON 字段等于期望值；总是返回 0（失败计数在 fail 里）。
+assert_json_eq() {
+    local label="$1" payload="$2" expr="$3" expected="$4"
+    if ! json_get "$expr" "$payload"; then
+        fail "$label（缺少字段 $expr）"
+    elif [ "$JV" = "$expected" ]; then
+        pass "$label"
+    else
+        fail "$label（期望 '$expected'，实际 '$JV'）"
+    fi
+}
+
+assert_helper_error() {
+    local label="$1" action="$2" params="$3" expected="$4"
+    helper_call "$action" "$params"
+    if [ "$CLIENT_RC" -ne 0 ]; then
+        fail "$label（客户端失败：${CLIENT_ERR}）"
+        return 0
+    fi
+    local code
+    code=$(get_field "error.code" "$RESP")
+    if json_get "ok" "$RESP" && [ "$JV" = "false" ] && [ "$code" = "$expected" ]; then
+        pass "$label → $code"
+    else
+        fail "$label（期望 error.code=$expected，实际 ok=$(get_field "ok" "$RESP") code=${code:-<none>}）"
+    fi
+}
+
+json_obj() {
+    "$PYTHON" -c 'import json, sys
+print(json.dumps({sys.argv[1]: sys.argv[2]}))' "$1" "$2"
+}
+
+sha256_file() {
+    sha256sum "$1" | cut -d' ' -f1
+}
+
+# ---------------------------------------------------------------------------
+# k. helper --check 自检（同时给后续检查提供部署期望值）
+# ---------------------------------------------------------------------------
+
+load_helper_env() {
+    HELPER_ENV=("PATH=$PATH")
+    local line key value
+    [ -f "$HELPER_ENV_FILE" ] && [ -r "$HELPER_ENV_FILE" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ''|'#'*) continue ;;
+            [A-Za-z_]*=*) ;;
+            *) continue ;;
+        esac
+        key=${line%%=*}
+        value=${line#*=}
+        case "$key" in
+            *[!A-Za-z0-9_]*) continue ;;
+        esac
+        case "$value" in
+            \"*\") value=${value#\"}; value=${value%\"} ;;
+            \'*\') value=${value#\'}; value=${value%\'} ;;
+        esac
+        HELPER_ENV+=("$key=$value")
+    done < "$HELPER_ENV_FILE"
+    return 0
+}
+
+check_helper_selfcheck() {
+    section "0. helper 自检（--check）"
+    if [ ! -x "$HELPER_BIN" ]; then
+        if [ "$HELPER_BIN_SET" -eq 1 ]; then
+            fail "helper 可执行文件不可执行：$HELPER_BIN"
+        else
+            warn "未找到 probe-helper（$HELPER_BIN）；跳过 --check 自检，使用回退期望值"
+        fi
+        return 0
+    fi
+    local output="" rc=0
+    output=$(env "${HELPER_ENV[@]}" "$HELPER_BIN" --check \
+        2>"$TMPDIR_RUN/check.err") || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        fail "helper --check 退出码 $rc：$(tail -n 3 "$TMPDIR_RUN/check.err" 2>/dev/null | tr '\n' ' ')"
+        note "常见原因：HELPER_PROBE_BIN 不存在、HELPER_CONFIG_GROUP/ALLOWED_UID 组名打错、"
+        note "HELPER_ALLOW_RESTART=1 但 /usr/bin/systemctl 不可执行（见 ACCEPTANCE.md）。"
+        return 0
+    fi
+    CHECK_JSON="$output"
+    pass "helper --check 退出 0"
+    assert_json_eq "socket 路径与脚本一致" "$CHECK_JSON" "socket.path" "$SOCKET_PATH"
+    HELPER_TARGET=$(get_field "config.target" "$CHECK_JSON")
+    if [ -n "$HELPER_TARGET" ] && [ "$HELPER_TARGET" != "$CONFIG_PATH" ]; then
+        if [ "$APPLY_TEST" -eq 1 ]; then
+            fail "config.apply 固定落点是 $HELPER_TARGET，但 --config=$CONFIG_PATH；apply 验收会拒绝执行"
+        else
+            warn "--config=$CONFIG_PATH 与 apply 固定落点 $HELPER_TARGET 不同（只影响 validate 验收）"
+        fi
+    fi
+    if [ "$PROBE_BIN_SET" -eq 1 ]; then
+        assert_json_eq "probe 二进制与 --probe-bin 一致" "$CHECK_JSON" "probe.bin" "$PROBE_BIN"
+    else
+        PROBE_BIN=$(get_field "probe.bin" "$CHECK_JSON")
+    fi
+    local actions required missing=""
+    actions=$(get_field "actions" "$CHECK_JSON")
+    for required in ping config.validate config.validate_content config.apply \
+        config.revisions config.rollback system.restart_probe; do
+        case "$actions" in
+            *"\"$required\""*) ;;
+            *) missing="$missing $required" ;;
+        esac
+    done
+    if [ -z "$missing" ]; then
+        pass "动作清单包含全部 7 个动作"
+    else
+        fail "动作清单缺少：$missing"
+    fi
+    EXPECTED_UID=$(get_field "peer.allowed_uid" "$CHECK_JSON")
+    EXPECTED_GID=$(get_field "peer.allowed_gid" "$CHECK_JSON")
+    ALLOW_ROOT=$(get_field "peer.allow_root" "$CHECK_JSON")
+    if [ "$ALLOW_ROOT" = "false" ]; then ROOT_ALLOWED=0; fi
+    CONFIG_GID=$(get_field "config.group_gid" "$CHECK_JSON")
+    MAX_CONTENT_BYTES=$(get_field "config.max_content_bytes" "$CHECK_JSON")
+    APPLY_ENABLED=$(get_field "apply_enabled" "$CHECK_JSON")
+    RESTART_ENABLED=$(get_field "restart_enabled" "$CHECK_JSON")
+    REVISIONS_DIR=$(get_field "config.revisions_dir" "$CHECK_JSON")
+    DRAFTS_DIR=$(get_field "config.drafts_dir" "$CHECK_JSON")
+    if [ -z "$REVISIONS_DIR" ]; then REVISIONS_DIR=/xbits/etc/.revisions; fi
+    if [ -z "$DRAFTS_DIR" ]; then DRAFTS_DIR=/run/probe-helper/drafts; fi
+    if [ -z "$APPLY_ENABLED" ]; then
+        fail "helper --check 缺少 apply_enabled"
+    else
+        pass "config.apply 开关（HELPER_ALLOW_CONFIG_APPLY）=$APPLY_ENABLED"
+    fi
+    if [ -z "$RESTART_ENABLED" ]; then
+        fail "helper --check 缺少 restart_enabled"
+    else
+        pass "restart 开关（HELPER_ALLOW_RESTART）=$RESTART_ENABLED"
+    fi
+    if [ -z "$ALLOW_ROOT" ]; then
+        fail "helper --check 缺少 peer.allow_root"
+    fi
+    note "apply_enabled=$APPLY_ENABLED restart_enabled=$RESTART_ENABLED allow_root=$ALLOW_ROOT"
+    note "max_content_bytes=${MAX_CONTENT_BYTES:-?} revisions=$REVISIONS_DIR drafts=$DRAFTS_DIR"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# a. systemd 单元与加固
+# ---------------------------------------------------------------------------
+
+show_prop() {
+    systemctl show --no-pager -p "$2" --value "$1" 2>/dev/null || true
+}
+
+normalize_words() {
+    printf '%s\n' "$1" | tr ' ' '\n' | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ $//'
+}
+
+assert_prop_eq() {
+    local label="$1" expected="$2" actual="$3"
+    if [ "$actual" = "$expected" ]; then
+        pass "systemd $label=$expected"
+    else
+        fail "systemd $label：期望 '$expected'，实际 '${actual:-<空>}'"
+    fi
+}
+
+assert_prop_set() {
+    local label="$1" expected="$2" actual="$3"
+    if [ "$(normalize_words "$expected")" = "$(normalize_words "$actual")" ]; then
+        pass "systemd $label=$expected"
+    else
+        fail "systemd $label：期望 '$expected'，实际 '${actual:-<空>}'"
+    fi
+}
+
+check_unit() {
+    section "a. systemd 单元与加固"
+    local state load
+    state=$(systemctl is-active "$UNIT" 2>/dev/null || true)
+    if [ "$state" = "active" ]; then
+        pass "unit $UNIT is-active=active"
+    else
+        fail "unit $UNIT is-active=${state:-<空>}（期望 active）"
+    fi
+    load=$(show_prop "$UNIT" LoadState)
+    if [ "$load" = "loaded" ]; then
+        pass "unit $UNIT LoadState=loaded"
+    else
+        fail "unit $UNIT LoadState=${load:-<空>}（期望 loaded）"
+    fi
+    assert_prop_eq "User" "root" "$(show_prop "$UNIT" User)"
+    assert_prop_eq "Group" "root" "$(show_prop "$UNIT" Group)"
+    assert_prop_eq "ProtectSystem" "strict" "$(show_prop "$UNIT" ProtectSystem)"
+    assert_prop_eq "RestrictAddressFamilies" "AF_UNIX" "$(show_prop "$UNIT" RestrictAddressFamilies)"
+    assert_prop_eq "MemoryDenyWriteExecute" "yes" "$(show_prop "$UNIT" MemoryDenyWriteExecute)"
+    assert_prop_eq "SystemCallFilter" "@system-service" "$(show_prop "$UNIT" SystemCallFilter)"
+    assert_prop_set "CapabilityBoundingSet" "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER" \
+        "$(show_prop "$UNIT" CapabilityBoundingSet)"
+    assert_prop_set "ReadWritePaths" "/xbits/etc /run" "$(show_prop "$UNIT" ReadWritePaths)"
+
+    local fragment expected_line missing=""
+    fragment=$(show_prop "$UNIT" FragmentPath)
+    if [ -z "$fragment" ] || [ ! -f "$fragment" ]; then
+        fail "unit 文件：FragmentPath 不存在（${fragment:-<空>}）"
+        return 0
+    fi
+    pass "unit 文件：$fragment"
+    while IFS= read -r expected_line; do
+        [ -n "$expected_line" ] || continue
+        if ! grep -qxF -- "$expected_line" "$fragment"; then
+            missing="$missing
+  $expected_line"
+        fi
+    done <<'EOF'
+User=root
+Group=root
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+ReadWritePaths=/xbits/etc /run
+RuntimeDirectory=probe-helper
+NoNewPrivileges=yes
+EOF
+    if [ -z "$missing" ]; then
+        pass "unit 文件含 10/10 加固指令"
+    else
+        fail "unit 文件缺少加固指令：$missing"
+    fi
+
+    local shipped=""
+    if [ -n "$UNIT_FILE" ]; then
+        shipped="$UNIT_FILE"
+    elif [ -f /opt/probe-helper/deploy/probe-helper.service ]; then
+        shipped=/opt/probe-helper/deploy/probe-helper.service
+    fi
+    if [ -z "$shipped" ]; then
+        skip "与仓库单元副本比对（未提供 --unit-file，/opt 下也没有 deploy 副本）"
+    elif [ ! -f "$shipped" ]; then
+        fail "单元副本不存在：$shipped"
+    elif cmp -s "$shipped" "$fragment"; then
+        pass "线上单元与仓库副本逐字节一致（$shipped）"
+    else
+        warn "线上单元与仓库副本不同（$shipped）；请确认差异是有意的"
+        note "diff：diff -u '$shipped' '$fragment'"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# b. socket 文件与权限
+# ---------------------------------------------------------------------------
+
+check_socket() {
+    section "b. socket 文件与权限"
+    if [ ! -e "$SOCKET_PATH" ]; then
+        fail "socket 不存在：$SOCKET_PATH（helper 未启动或 HELPER_SOCKET_PATH 不一致）"
+        return 0
+    fi
+    if [ -L "$SOCKET_PATH" ]; then
+        fail "socket 路径是符号链接：$SOCKET_PATH"
+        return 0
+    fi
+    local mode uid gid ftype
+    mode=$(stat -c '%a' "$SOCKET_PATH" 2>/dev/null || true)
+    uid=$(stat -c '%u' "$SOCKET_PATH" 2>/dev/null || true)
+    gid=$(stat -c '%g' "$SOCKET_PATH" 2>/dev/null || true)
+    ftype=$(stat -c '%F' "$SOCKET_PATH" 2>/dev/null || true)
+    if [ "$ftype" = "socket" ]; then
+        pass "socket 类型：socket"
+    else
+        fail "socket 类型：期望 socket，实际 '${ftype:-<空>}'"
+    fi
+    if [ "$mode" = "660" ]; then
+        pass "socket 权限：0660"
+    else
+        fail "socket 权限：期望 0660，实际 ${mode:-<空>}"
+    fi
+    if [ -z "$EXPECTED_UID" ] || [ "$EXPECTED_UID" = "0" ]; then
+        fail "socket 属主 uid：helper 的 allowed_uid 为 ${EXPECTED_UID:-<未知>}（期望非 root 的 ${HELPER_USER}）"
+    elif [ "$uid" = "$EXPECTED_UID" ]; then
+        pass "socket 属主 uid=$uid（$(stat -c '%U' "$SOCKET_PATH" 2>/dev/null || true)）"
+    else
+        fail "socket 属主 uid：期望 $EXPECTED_UID（$(stat -c '%U' "$SOCKET_PATH" 2>/dev/null || true)），实际 $uid"
+    fi
+    if [ -z "$EXPECTED_GID" ]; then
+        warn "socket 属组：allowed_gid 未知，跳过（helper --check 未提供且无法解析 $HELPER_USER）"
+    elif [ "$gid" = "$EXPECTED_GID" ]; then
+        pass "socket 属组 gid=$gid（$(stat -c '%G' "$SOCKET_PATH" 2>/dev/null || true)）"
+    else
+        fail "socket 属组：期望 $EXPECTED_GID（$(stat -c '%G' "$SOCKET_PATH" 2>/dev/null || true)），实际 $gid"
+    fi
+    note "stat：$(stat -c '%a %U %G %F' "$SOCKET_PATH" 2>/dev/null || true)"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# b2. 文件属主（chown）
+# ---------------------------------------------------------------------------
+
+check_ownership() {
+    section "b2. 文件属主（chown）"
+    if [ ! -e "$CONFIG_PATH" ]; then
+        fail "配置文件不存在：$CONFIG_PATH（部署必须先提供）"
+    else
+        local mode uid gid
+        mode=$(stat -c '%a' "$CONFIG_PATH" 2>/dev/null || true)
+        uid=$(stat -c '%u' "$CONFIG_PATH" 2>/dev/null || true)
+        gid=$(stat -c '%g' "$CONFIG_PATH" 2>/dev/null || true)
+        if [ "$mode" = "640" ]; then
+            pass "配置文件权限：0640"
+        else
+            fail "配置文件权限：期望 0640，实际 ${mode:-<空>}"
+        fi
+        if [ "$uid" = "0" ]; then
+            pass "配置文件属主：root"
+        else
+            fail "配置文件属主：期望 root(0)，实际 uid=$uid"
+        fi
+        if [ -z "$CONFIG_GID" ]; then
+            fail "配置文件属组：无法解析 HELPER_CONFIG_GROUP（${CONFIG_GROUP:-<未配置>}）"
+            note "组名不存在时 helper --check 会退出 2；apply 后 probe 读不到 0640 文件。"
+        elif [ "$gid" = "$CONFIG_GID" ]; then
+            pass "配置文件属组 gid=$gid（$(stat -c '%G' "$CONFIG_PATH" 2>/dev/null || true)）"
+        else
+            fail "配置文件属组：期望 $CONFIG_GID（$(stat -c '%G' "$CONFIG_PATH" 2>/dev/null || true)），实际 $gid"
+            note "旧文件可能保留部署前的属组；下一次 config.apply 会重新 chown 到目标属组。"
+        fi
+        note "stat：$(stat -c '%a %U %G' "$CONFIG_PATH" 2>/dev/null || true)"
+    fi
+
+    if [ -d "$REVISIONS_DIR" ]; then
+        local rev_mode rev_uid
+        rev_mode=$(stat -c '%a' "$REVISIONS_DIR" 2>/dev/null || true)
+        rev_uid=$(stat -c '%u' "$REVISIONS_DIR" 2>/dev/null || true)
+        if [ "$rev_mode" = "700" ] && [ "$rev_uid" = "0" ]; then
+            pass "revisions 目录：0700 root（$REVISIONS_DIR）"
+        else
+            fail "revisions 目录：期望 0700 root，实际 ${rev_mode:-?} uid=$rev_uid（$REVISIONS_DIR）"
+        fi
+    else
+        skip "revisions 目录不存在（尚未执行过 apply，属正常）；$REVISIONS_DIR"
+    fi
+
+    if [ -d "$DRAFTS_DIR" ]; then
+        local draft_mode draft_uid
+        draft_mode=$(stat -c '%a' "$DRAFTS_DIR" 2>/dev/null || true)
+        draft_uid=$(stat -c '%u' "$DRAFTS_DIR" 2>/dev/null || true)
+        if [ "$draft_mode" = "700" ] && [ "$draft_uid" = "0" ]; then
+            pass "drafts 目录：0700 root（$DRAFTS_DIR）"
+        else
+            fail "drafts 目录：期望 0700 root，实际 ${draft_mode:-?} uid=$draft_uid（$DRAFTS_DIR）"
+        fi
+    else
+        warn "drafts 目录不存在：$DRAFTS_DIR（helper 启动时应创建；若单元未启动可忽略）"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# d. SO_PEERCRED
+# ---------------------------------------------------------------------------
+
+check_peer() {
+    section "c. SO_PEERCRED 鉴权"
+    local user_uid
+    user_uid=$(resolve_uid_spec "$HELPER_USER")
+    if [ -z "$user_uid" ]; then
+        fail "用户不存在或无法解析：$HELPER_USER"
+        return 0
+    fi
+    if ! id -u "$HELPER_USER" >/dev/null 2>&1; then
+        warn "--user=$HELPER_USER 是数字 uid，无法用 runuser/setpriv 降权做 ping；跳过"
+        skip "以 $HELPER_USER ping"
+        skip "未授权身份被拒"
+        return 0
+    fi
+
+    helper_call_as "$HELPER_USER" ping '{}'
+    if [ "$CLIENT_RC" -eq 127 ]; then
+        fail "无法降权到 $HELPER_USER：runuser/setpriv 不可用"
+    elif [ "$CLIENT_RC" -ne 0 ]; then
+        fail "以 $HELPER_USER ping 失败：${CLIENT_ERR}"
+    elif json_get "ok" "$RESP" && [ "$JV" = "true" ] && [ "$(get_field "result.pong" "$RESP")" = "true" ]; then
+        pass "以 $HELPER_USER ping 成功（version=$(get_field "result.version" "$RESP")）"
+    else
+        fail "以 $HELPER_USER ping 被拒：code=$(get_field "error.code" "$RESP") message=$(get_field "error.message" "$RESP")"
+    fi
+
+    local nobody="nobody"
+    if ! id -u "$nobody" >/dev/null 2>&1; then
+        skip "系统没有 $nobody 用户，跳过未授权对端检查"
+    else
+        helper_call_as "$nobody" ping '{}'
+        if [ "$CLIENT_RC" -eq 0 ]; then
+            local code
+            code=$(get_field "error.code" "$RESP")
+            if [ "$code" = "peer_not_allowed" ]; then
+                pass "以 $nobody 连接被 SO_PEERCRED 拒绝（peer_not_allowed）"
+            elif json_get "ok" "$RESP" && [ "$JV" = "true" ]; then
+                fail "以 $nobody ping 竟然成功：peer 鉴权失效"
+            else
+                fail "以 $nobody 连接返回非预期结果：$(printf '%s' "$RESP" | cut -c1-200)"
+            fi
+        elif [ "$CLIENT_RC" -eq 127 ]; then
+            fail "无法降权到 $nobody：runuser/setpriv 不可用"
+        else
+            case "$CLIENT_ERR" in
+                *"client_error connect"*"errno=13 type="*|*"client_error connect"*"errno=1 type="*)
+                    pass "以 $nobody 连接被 socket 模式 0660 拒绝（DAC：EACCES/EPERM）"
+                    note "SO_PEERCRED 是第二道闸门；默认部署里未授权用户在 connect() 就被模式挡住，"
+                    note "看不到 peer_not_allowed。要直接验证 peer 分支：见 ACCEPTANCE.md HA-16。"
+                    ;;
+                *"client_error connect"*"errno=2 type="*|*"client_error connect"*"errno=111 type="*)
+                    fail "以 $nobody 连接失败：socket 不存在或 helper 未监听（${CLIENT_ERR}）"
+                    ;;
+                *)
+                    fail "以 $nobody 连接出现非预期错误：${CLIENT_ERR}"
+                    ;;
+            esac
+        fi
+    fi
+
+    # HELPER_ALLOW_ROOT=0 时，root 绕过 DAC 直接进 SO_PEERCRED 判定，可覆盖 peer 拒绝分支。
+    if [ "$ALLOW_ROOT" = "false" ]; then
+        helper_call ping '{}'
+        if [ "$CLIENT_RC" -eq 0 ] && [ "$(get_field "error.code" "$RESP")" = "peer_not_allowed" ]; then
+            pass "HELPER_ALLOW_ROOT=0：root 被 peer_not_allowed 拒绝（SO_PEERCRED 分支已覆盖）"
+        else
+            fail "HELPER_ALLOW_ROOT=0 但 root 调用未被 peer_not_allowed 拒绝（code=$(get_field "error.code" "$RESP")）"
+        fi
+    else
+        skip "HELPER_ALLOW_ROOT=${ALLOW_ROOT:-<未知>}：root 属允许对端，不测 root 被拒分支（见 ACCEPTANCE.md HA-16）"
+    fi
+    if [ "$ROOT_ALLOWED" -eq 0 ]; then
+        warn "HELPER_ALLOW_ROOT=0：脚本以 root 发起动作会被拒绝，d..h 节将 SKIP；"
+        note "请按 ACCEPTANCE.md HA-11 用 probe-ui 身份手动验收，或临时把 HELPER_ALLOW_ROOT 设为 1。"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# e. config.validate
+# ---------------------------------------------------------------------------
+
+check_validate() {
+    section "d. config.validate"
+    if [ "$ROOT_ALLOWED" -eq 0 ]; then
+        skip "HELPER_ALLOW_ROOT=0：以 root 调用会被 peer_not_allowed 拒绝，跳过本节"
+        return 0
+    fi
+    local params
+    params=$(json_obj path "$CONFIG_PATH")
+    helper_call config.validate "$params"
+    if [ "$CLIENT_RC" -ne 0 ]; then
+        fail "config.validate $CONFIG_PATH（客户端失败：${CLIENT_ERR}）"
+    else
+        local code
+        code=$(get_field "error.code" "$RESP")
+        if json_get "ok" "$RESP" && [ "$JV" = "true" ] \
+            && [ "$(get_field "result.valid" "$RESP")" = "true" ] \
+            && [ "$(get_field "result.exit_code" "$RESP")" = "0" ]; then
+            pass "config.validate $CONFIG_PATH → valid=true exit_code=0"
+        else
+            fail "config.validate $CONFIG_PATH → ok=$(get_field "ok" "$RESP") code=${code:-<none>} valid=$(get_field "result.valid" "$RESP") exit_code=$(get_field "result.exit_code" "$RESP")"
+            if [ "$code" = "upstream_failed" ] || [ "$code" = "config_invalid" ]; then
+                note "message：$(get_field "error.message" "$RESP" | cut -c1-300)"
+                note "若 message 含 EPERM：先确认 probe 能在加固下执行（MemoryDenyWriteExecute/"
+                note "SystemCallFilter）；见 ACCEPTANCE.md 的 EPERM 排查。"
+            fi
+        fi
+    fi
+
+    assert_helper_error "config.validate /etc/passwd → path_not_allowed" \
+        config.validate "$(json_obj path /etc/passwd)" path_not_allowed
+    assert_helper_error "config.validate ../etc/x.json → path_not_allowed" \
+        config.validate "$(json_obj path ../etc/x.json)" path_not_allowed
+    assert_helper_error "config.validate /xbits/etc/../probe.json → path_not_allowed" \
+        config.validate "$(json_obj path /xbits/etc/../probe.json)" path_not_allowed
+    assert_helper_error "config.validate 不存在文件 → path_not_allowed" \
+        config.validate "$(json_obj path "/xbits/etc/verify-helper-missing-$$.json")" path_not_allowed
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# f. config.validate_content（验证 probe 子进程在 systemd 加固下可用）
+# ---------------------------------------------------------------------------
+
+check_validate_content() {
+    section "e. config.validate_content"
+    if [ "$ROOT_ALLOWED" -eq 0 ]; then
+        skip "HELPER_ALLOW_ROOT=0：以 root 调用会被 peer_not_allowed 拒绝，跳过本节"
+        return 0
+    fi
+    if [ ! -r "$CONFIG_PATH" ]; then
+        fail "无法读取配置：$CONFIG_PATH"
+        return 0
+    fi
+    local size=0
+    size=$(stat -c '%s' "$CONFIG_PATH" 2>/dev/null || true)
+    if [ -n "$MAX_CONTENT_BYTES" ] && [ -n "$size" ] && [ "$size" -gt "$MAX_CONTENT_BYTES" ]; then
+        fail "配置 $size 字节超过 helper 正文上限 $MAX_CONTENT_BYTES 字节，无法经 validate_content 校验"
+        return 0
+    fi
+    helper_call config.validate_content '{}' "" "$CONFIG_PATH"
+    if [ "$CLIENT_RC" -ne 0 ]; then
+        fail "config.validate_content（客户端失败：${CLIENT_ERR}）"
+        return 0
+    fi
+    local code
+    code=$(get_field "error.code" "$RESP")
+    if json_get "ok" "$RESP" && [ "$JV" = "true" ] \
+        && [ "$(get_field "result.valid" "$RESP")" = "true" ] \
+        && [ "$(get_field "result.exit_code" "$RESP")" = "0" ]; then
+        pass "config.validate_content（${size} 字节）→ valid=true exit_code=0"
+        note "probe --check-config 在 MemoryDenyWriteExecute/SystemCallFilter 下可正常执行"
+    else
+        fail "config.validate_content → ok=$(get_field "ok" "$RESP") code=${code:-<none>} valid=$(get_field "result.valid" "$RESP") exit_code=$(get_field "result.exit_code" "$RESP")"
+        note "message：$(get_field "error.message" "$RESP" | cut -c1-300)"
+        if [ "$code" = "upstream_failed" ]; then
+            note "EPERM/超时通常来自 systemd 加固或 probe 二进制缺失；见 ACCEPTANCE.md。"
+        fi
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# g. config.revisions（只读）
+# ---------------------------------------------------------------------------
+
+check_revisions() {
+    section "f. config.revisions"
+    if [ "$ROOT_ALLOWED" -eq 0 ]; then
+        skip "HELPER_ALLOW_ROOT=0：以 root 调用会被 peer_not_allowed 拒绝，跳过本节"
+        return 0
+    fi
+    if [ ! -r "$CONFIG_PATH" ]; then
+        fail "无法读取配置：$CONFIG_PATH"
+        return 0
+    fi
+    helper_call config.revisions '{}'
+    if [ "$CLIENT_RC" -ne 0 ]; then
+        fail "config.revisions（客户端失败：${CLIENT_ERR}）"
+        return 0
+    fi
+    if ! json_get "ok" "$RESP" || [ "$JV" != "true" ]; then
+        fail "config.revisions → ok=$(get_field "ok" "$RESP") code=$(get_field "error.code" "$RESP")"
+        return 0
+    fi
+    local active expected
+    active=$(get_field "result.active" "$RESP")
+    expected=$(sha256_file "$CONFIG_PATH")
+    if [ "$active" = "$expected" ]; then
+        pass "config.revisions active 与 sha256sum $CONFIG_PATH 一致（$active）"
+    else
+        fail "config.revisions active=${active:-<空>}，sha256sum=${expected}"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# h. --apply-test（破坏性，默认关闭）
+# ---------------------------------------------------------------------------
+
+confirm_action() {
+    local word="$1" description="$2" answer=""
+    printf '\n[warn] %s\n' "$description"
+    printf '输入 %s 继续，其它任意输入取消：' "$word"
+    read -r answer || true
+    [ "$answer" = "$word" ]
+}
+
+check_apply() {
+    section "g. config.apply 写路径（--apply-test）"
+    if [ "$APPLY_TEST" -eq 0 ]; then
+        skip "config.apply 写路径（未指定 --apply-test）"
+        return 0
+    fi
+    if [ "$ROOT_ALLOWED" -eq 0 ]; then
+        skip "HELPER_ALLOW_ROOT=0：以 root 调用会被 peer_not_allowed 拒绝，跳过本节"
+        return 0
+    fi
+
+    if [ -n "$HELPER_TARGET" ] && [ "$HELPER_TARGET" != "$CONFIG_PATH" ]; then
+        fail "config.apply 固定写 $HELPER_TARGET，与 --config=$CONFIG_PATH 不同，拒绝执行"
+        return 0
+    fi
+    if [ ! -r "$CONFIG_PATH" ]; then
+        fail "无法读取配置：$CONFIG_PATH"
+        return 0
+    fi
+    if [ -z "$APPLY_ENABLED" ]; then
+        fail "无法确认 config.apply 开关（helper --check 未提供 apply_enabled），拒绝写盘"
+        return 0
+    fi
+    if [ "$APPLY_ENABLED" != "true" ]; then
+        warn "HELPER_ALLOW_CONFIG_APPLY=0：跳过 apply 写路径验收"
+        return 0
+    fi
+    if [ "$ASSUME_YES" -ne 1 ] && [ ! -t 0 ]; then
+        fail "--apply-test 需要交互确认；非交互环境请显式加 --yes"
+        return 0
+    fi
+    if ! confirm_action "apply" "将把 $CONFIG_PATH 的当前内容重新 apply 一次（会写盘并新增一条 revision）。"; then
+        skip "config.apply 测试已取消"
+        return 0
+    fi
+
+    local backup_root="${VERIFY_BACKUP_ROOT:-/var/tmp/probe-helper-accept}"
+    if ! mkdir -p "$backup_root" || ! chmod 700 "$backup_root"; then
+        fail "无法创建备份目录：$backup_root"
+        return 0
+    fi
+    local stamp backup_dir before
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    backup_dir=$(mktemp -d "$backup_root/apply-$stamp.XXXXXX")
+    if ! cp -a "$CONFIG_PATH" "$backup_dir/probe.json"; then
+        fail "无法备份配置到 $backup_dir/probe.json"
+        return 0
+    fi
+    before=$(sha256_file "$CONFIG_PATH")
+    note "已备份当前配置：$backup_dir/probe.json（sha256=$before）"
+
+    local params
+    params=$("$PYTHON" -c 'import json, sys
+print(json.dumps({"expected_revision": sys.argv[1], "restart": False}))' "$before")
+    CLIENT_TIMEOUT=45
+    helper_call config.apply "$params" "" "$CONFIG_PATH"
+    CLIENT_TIMEOUT=15
+    if [ "$CLIENT_RC" -ne 0 ]; then
+        fail "config.apply（客户端失败：${CLIENT_ERR}）"
+        note "本地备份仍在：$backup_dir/probe.json"
+        return 0
+    fi
+    if ! json_get "ok" "$RESP" || [ "$JV" != "true" ]; then
+        fail "config.apply → ok=$(get_field "ok" "$RESP") code=$(get_field "error.code" "$RESP") message=$(get_field "error.message" "$RESP")"
+        note "本地备份仍在：$backup_dir/probe.json"
+        return 0
+    fi
+    local revision previous backup restarted after
+    revision=$(get_field "result.revision" "$RESP")
+    previous=$(get_field "result.previous_revision" "$RESP")
+    backup=$(get_field "result.backup" "$RESP")
+    restarted=$(get_field "result.restarted" "$RESP")
+    after=$(sha256_file "$CONFIG_PATH")
+    if [ "$revision" = "$before" ]; then
+        pass "apply 同内容 → revision 未变（$revision）"
+    else
+        fail "apply 同内容 → revision 变了：before=$before after=$revision"
+    fi
+    if [ "$previous" = "$before" ]; then
+        pass "apply 同内容 → previous_revision=$before"
+    else
+        fail "apply 同内容 → previous_revision=${previous:-<空>}（期望 $before）"
+    fi
+    if [ "$restarted" = "false" ]; then
+        pass "apply restart=false → restarted=false（未触发重启）"
+    else
+        fail "apply restart=false → restarted=${restarted:-<空>}（期望 false）"
+    fi
+    if [ -n "$backup" ] && [ -f "$backup" ]; then
+        if [ "$(sha256_file "$backup")" = "$before" ]; then
+            pass "apply 备份文件内容正确（$backup）"
+        else
+            fail "apply 备份文件 sha256 与 before 不一致：$backup"
+        fi
+    else
+        fail "apply 未返回可用备份：${backup:-<空>}"
+    fi
+    if [ "$after" = "$before" ]; then
+        pass "apply 后配置字节未变（语义不变，sha256=$after）"
+    else
+        fail "apply 后配置内容变化：before=$before after=$after"
+    fi
+
+    helper_call config.revisions '{}'
+    if [ "$CLIENT_RC" -eq 0 ] && json_get "ok" "$RESP" && [ "$JV" = "true" ]; then
+        local active list
+        active=$(get_field "result.active" "$RESP")
+        list=$(get_field "result.revisions" "$RESP")
+        if [ "$active" = "$before" ]; then
+            pass "apply 后 config.revisions.active=$before"
+        else
+            fail "apply 后 config.revisions.active=${active:-<空>}（期望 $before）"
+        fi
+        case "$list" in
+            *"\"$before\""*) pass "apply 后 revisions 列表包含 $before" ;;
+            *) fail "apply 后 revisions 列表不含 $before" ;;
+        esac
+    else
+        fail "apply 后读取 config.revisions 失败：code=$(get_field "error.code" "$RESP")"
+    fi
+
+    note "回滚命令（内容相同，通常无需执行）："
+    note "  cp -a '$backup_dir/probe.json' '$CONFIG_PATH'"
+    note "  或 BFF：POST /api/ui/v1/config/revisions/$before/rollback"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# h. --restart-test + probe health
+# ---------------------------------------------------------------------------
+
+probe_api_url() {
+    if [ -n "$API_URL" ]; then
+        printf '%s' "$API_URL"
+        return 0
+    fi
+    local derived=""
+    derived=$("$PYTHON" - "$CONFIG_PATH" <<'PY' 2>/dev/null || true
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        config = json.load(handle)
+except Exception:
+    raise SystemExit(1)
+api = config.get("api")
+if not isinstance(api, dict):
+    api = {}
+host = api.get("host") or "127.0.0.1"
+port = api.get("port") or 8787
+print(f"http://{host}:{port}")
+PY
+)
+    if [ -z "$derived" ]; then derived="http://127.0.0.1:8787"; fi
+    printf '%s' "$derived"
+}
+
+check_health() {
+    local url="$1"
+    if ! command -v curl >/dev/null 2>&1; then
+        fail "curl 不存在，无法检查 $url/api/v1/health"
+        return 0
+    fi
+    local token="" body="$TMPDIR_RUN/health.json" config="$TMPDIR_RUN/curl.conf"
+    if [ -n "$TOKEN_FILE" ]; then
+        if [ ! -f "$TOKEN_FILE" ] || [ ! -r "$TOKEN_FILE" ]; then
+            fail "token 文件不可读：$TOKEN_FILE"
+            return 0
+        fi
+        token=$(tr -d '\r\n' < "$TOKEN_FILE")
+    elif [ -n "${PROBE_API_TOKEN:-}" ]; then
+        token="$PROBE_API_TOKEN"
+    else
+        token=$(env_file_value PROBE_API_TOKEN || true)
+    fi
+    "$PYTHON" - "$url" "$token" "$body" > "$config" <<'PY'
+import sys
+
+url, token, body = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+def quote(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+lines = [
+    f"url = {quote(url)}",
+    "silent",
+    "show-error",
+    "max-time = 2",
+    f"output = {quote(body)}",
+    'write-out = "%{http_code}"',
+]
+if token:
+    lines.append(f"header = {quote('Authorization: Bearer ' + token)}")
+print("\n".join(lines))
+PY
+    local attempt=1 code="000"
+    while [ "$attempt" -le 30 ]; do
+        code="000"
+        code=$(curl --config "$config" 2>"$TMPDIR_RUN/curl.err") || code="000"
+        if [ "$code" = "200" ]; then break; fi
+        sleep 0.5
+        attempt=$((attempt + 1))
+    done
+    if [ "$code" != "200" ]; then
+        local detail=""
+        if [ -f "$TMPDIR_RUN/curl.err" ]; then detail=$(tail -n 2 "$TMPDIR_RUN/curl.err" | tr '\n' ' '); fi
+        fail "probe health：HTTP $code（$url/api/v1/health）${detail:+— $detail}"
+        note "401 表示 probe 需要 Bearer：用 --token-file 或 PROBE_API_TOKEN 提供。"
+        return 0
+    fi
+    local payload="" status
+    if [ -f "$body" ]; then payload=$(cat -- "$body" 2>/dev/null || true); fi
+    status=$(get_field "status" "$payload")
+    if [ "$status" = "ok" ]; then
+        pass "probe health 200 status=ok version=$(get_field "version" "$payload")（$url）"
+    else
+        fail "probe health 返回 200 但不是预期 JSON（status=${status:-<空>}）：$(printf '%s' "$payload" | cut -c1-160)"
+    fi
+    return 0
+}
+
+check_restart() {
+    section "h. restart 与 probe health（--restart-test）"
+    if [ "$RESTART_TEST" -eq 0 ]; then
+        skip "system.restart_probe / health（未指定 --restart-test）"
+        return 0
+    fi
+    if [ "$ROOT_ALLOWED" -eq 0 ]; then
+        skip "HELPER_ALLOW_ROOT=0：以 root 调用会被 peer_not_allowed 拒绝，跳过本节"
+        return 0
+    fi
+
+    if [ "$ASSUME_YES" -ne 1 ] && [ ! -t 0 ]; then
+        fail "--restart-test 需要交互确认；非交互环境请显式加 --yes"
+        return 0
+    fi
+    if ! confirm_action "restart" "将重启 $PROBE_UNIT（probe 抓包/API 会短暂中断）。"; then
+        skip "restart 测试已取消"
+        return 0
+    fi
+    if [ "$RESTART_ENABLED" = "true" ]; then
+        CLIENT_TIMEOUT=30
+        helper_call system.restart_probe '{}'
+        CLIENT_TIMEOUT=15
+        if [ "$CLIENT_RC" -ne 0 ]; then
+            fail "system.restart_probe（客户端失败：${CLIENT_ERR}）"
+            return 0
+        fi
+        if json_get "ok" "$RESP" && [ "$JV" = "true" ]; then
+            pass "system.restart_probe 成功（systemctl 在 seccomp/capability 限制下可用）"
+        else
+            local code message
+            code=$(get_field "error.code" "$RESP")
+            message=$(get_field "error.message" "$RESP")
+            if [ "$code" = "unsupported" ]; then
+                warn "helper 报 unsupported（HELPER_ALLOW_RESTART 未生效），改用 systemctl 直接重启"
+                if systemctl restart "$PROBE_UNIT"; then
+                    pass "systemctl restart $PROBE_UNIT 成功（绕过 helper）"
+                else
+                    fail "systemctl restart $PROBE_UNIT 失败"
+                    return 0
+                fi
+            else
+                fail "system.restart_probe 失败：code=${code:-<none>} message=$(printf '%s' "$message" | cut -c1-300)"
+                note "若含 EPERM：检查 SystemCallFilter=@system-service / RestrictAddressFamilies；"
+                note "见 ACCEPTANCE.md 的 restart 开关 / seccomp 排查。"
+                return 0
+            fi
+        fi
+    else
+        warn "HELPER_ALLOW_RESTART=0：helper 的重启动作关闭，改用 systemctl 直接重启"
+        if systemctl restart "$PROBE_UNIT"; then
+            pass "systemctl restart $PROBE_UNIT 成功（绕过 helper）"
+        else
+            fail "systemctl restart $PROBE_UNIT 失败"
+            return 0
+        fi
+    fi
+    check_health "$(probe_api_url)"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# i. journal（提示性）
+# ---------------------------------------------------------------------------
+
+check_journal() {
+    section "i. journal（提示性）"
+    if ! command -v journalctl >/dev/null 2>&1; then
+        skip "journalctl 不存在"
+        return 0
+    fi
+    local log
+    log=$(journalctl -u "$UNIT" -n 50 --no-pager 2>/dev/null || true)
+    if [ -z "$log" ]; then
+        warn "journalctl -u $UNIT 无输出（无日志或 journal 不可读）"
+        return 0
+    fi
+    local hits
+    hits=$(printf '%s\n' "$log" | grep -inE 'traceback|EPERM|permission denied' || true)
+    if [ -z "$hits" ]; then
+        pass "最近 50 行无 traceback/EPERM/Permission denied"
+        return 0
+    fi
+    warn "journal 最近 50 行出现 traceback/EPERM（提示性，不判失败）："
+    local line count=0
+    while IFS= read -r line; do
+        if [ "$count" -ge 5 ]; then break; fi
+        note "$line"
+        count=$((count + 1))
+    done <<< "$hits"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+printf 'probe-helper 真机验收（T-38）\n'
+printf '  socket   : %s\n' "$SOCKET_PATH"
+printf '  unit     : %s\n' "$UNIT"
+printf '  probe    : %s %s\n' "$PROBE_UNIT" "$PROBE_BIN"
+printf '  user     : %s\n' "$HELPER_USER"
+printf '  config   : %s\n' "$CONFIG_PATH"
+printf '  helper   : %s\n' "$HELPER_BIN"
+printf '  env file : %s\n' "$HELPER_ENV_FILE"
+printf '  python   : %s\n' "$PYTHON"
+flag_state() {
+    if [ "$1" -eq 1 ]; then printf on; else printf off; fi
+}
+printf '  apply    : %s   restart: %s   yes: %s\n' \
+    "$(flag_state "$APPLY_TEST")" "$(flag_state "$RESTART_TEST")" "$(flag_state "$ASSUME_YES")"
+
+load_helper_env
+check_helper_selfcheck
+
+if [ -z "$EXPECTED_UID" ]; then
+    EXPECTED_UID=$(resolve_uid_spec "$HELPER_USER")
+fi
+if [ -z "$EXPECTED_GID" ]; then
+    EXPECTED_GID=$(resolve_gid_spec "$HELPER_USER")
+    if [ -z "$EXPECTED_GID" ] && id -u "$HELPER_USER" >/dev/null 2>&1; then
+        EXPECTED_GID=$(id -g "$HELPER_USER")
+    fi
+fi
+if [ -z "$CONFIG_GID" ] && [ -n "$CONFIG_GROUP" ]; then
+    CONFIG_GID=$(resolve_gid_spec "$CONFIG_GROUP")
+fi
+if [ -z "$PROBE_BIN" ]; then PROBE_BIN=/usr/local/bin/probe; fi
+
+check_unit
+check_socket
+check_ownership
+check_peer
+check_validate
+check_validate_content
+check_revisions
+check_apply
+check_restart
+check_journal
+
+printf '\n== 汇总 ==\n'
+printf 'PASS %d  FAIL %d  WARN %d  SKIP %d\n' \
+    "$PASS_COUNT" "$FAIL_COUNT" "$WARN_COUNT" "$SKIP_COUNT"
+if [ "$FAIL_COUNT" -gt 0 ]; then
+    printf '\n失败项：\n'
+    if [ "${#FAILURES[@]}" -gt 0 ]; then
+        for failure in "${FAILURES[@]}"; do
+            printf '  - %s\n' "$failure"
+        done
+    fi
+    printf '\n验收未通过：修复上面的 FAIL 后重跑；排查见 ACCEPTANCE.md。\n'
+    exit 1
+fi
+if [ "$WARN_COUNT" -gt 0 ]; then
+    printf '\n无 FAIL；WARN 需人工复核（见 ACCEPTANCE.md 对应条目）。\n'
+else
+    printf '\n验收通过：全部检查项 PASS（SKIP 项按说明确认即可）。\n'
+fi
+exit 0
