@@ -37,12 +37,14 @@
 | socket 文件 | `0660 root:probe-ui`，由进程 `bind` 后立即 `chmod` + `chown` |
 | 帧 | 单请求单响应，JSON 一行，`\n` 结尾，UTF-8 |
 | 帧上限 | 64 KiB（`HELPER_MAX_FRAME_BYTES`，允许 1 KiB..1 MiB） |
+| 正文上限 | `min(1 MiB, (帧上限 - 1024 B) × 7/8)`；默认 64 KiB 帧 → 56448 B（§7） |
 | 连接语义 | 一个连接一个请求；响应写完即关（不给流水线/长连接留状态） |
 | 读超时 | 5s（`HELPER_REQUEST_TIMEOUT_S`）：指“从 accept 到读完整帧” |
 | 动作硬上限 | 10s（`HELPER_SUBPROCESS_TIMEOUT_S`）：子进程总时长 |
 
-> 5s 是对端的**读帧**预算，动作本身最多 10s；BFF 侧客户端超时应取 15s
-> （T-35 实现时按此设置），否则冷启动的 `--check-config` 会被客户端先掐断。
+> 5s 是对端的**读帧**预算，动作本身最多 10s；apply/rollback 还可能排队等锁
+> （锁预算 15s），所以 BFF 侧 apply/rollback 的客户端超时应取 30s，其余动作 15s。
+> 否则排队中的写请求会被客户端先掐断，而 helper 稍后才完成写入。
 
 请求：
 
@@ -82,10 +84,10 @@
 | `unknown_action` | 404 | 不在白名单 |
 | `invalid_params` | 400 | 参数缺失/多余/类型错 |
 | `invalid_params` | 400 | 参数缺失/多余/类型错；`content` 非字符串；`revision` 不是 64 位小写 hex |
-| `invalid_content` | 400 | `content` 为空 / 超过 1 MiB / 不是合法 UTF-8 文本 |
+| `invalid_content` | 400 | `content` 为空 / 超过帧推导的有效上限（默认 56448 B）/ 不是合法 UTF-8 文本 |
 | `revision_conflict` | 409 | `expected_revision` 与当前内容不符 |
 | `config_invalid` | 422 | `probe --check-config` 拒绝新内容（`stderr_tail` 拼进 message） |
-| `apply_busy` | 409 | 10s 内拿不到 `/run/probe-helper/apply.lock` |
+| `apply_busy` | 409 | 15s 内拿不到 `/run/probe-helper/apply.lock` |
 | `path_not_allowed` | 400 | 路径越界、`..`、非 `.json`、不存在、非普通文件 |
 | `peer_not_allowed` | 403 | `SO_PEERCRED` 判定失败 |
 | `request_timeout` | 408 | 读帧超时 |
@@ -135,8 +137,10 @@
 - `config.apply` / `config.rollback` **没有** `path` 参数：正式落点固定，越界无处可传。
 - `restart` 只接受 JSON `true`/`false`；省略等价于 `false`，`1`/`"true"`/`null` 一律
   `invalid_params`（不做宽松转换）。
-- 写路径的 `content` 上限是 1 MiB，但实际能传多大同时受帧上限
-  `HELPER_MAX_FRAME_BYTES`（默认 64 KiB）限制；BFF 要推大草稿必须把它调到 ≥ 正文+帧头。
+- 写路径的 `content` 上限由帧上限推导：`min(1 MiB, (HELPER_MAX_FRAME_BYTES -
+  1024 B) × 7/8)`（1024 B 是帧封套预算，1/8 留给缩进/换行/引号等正常转义），默认
+  64 KiB 帧 → 56448 B。BFF 要推大草稿必须调大 `HELPER_MAX_FRAME_BYTES`；只调
+  `MAX_CONTENT_BYTES` 没有意义，有效值见 `--check` 的 `config.max_content_bytes`。
 - `system.restart_probe` 的 argv 是常量 `["/usr/bin/systemctl","restart","probe.service"]`，
   unit 名不可由参数覆盖；重启开关关闭时**完全没有子进程**产生。
 - `ping` 不触发任何子进程，可用于 BFF 启动时的自检（T-38 之后接入）。
@@ -199,7 +203,8 @@ stderr 尾部（截断）。**不写**配置正文、不写 `PROBE_API_TOKEN`、
 | `config.revisions` | `{}` | `{revisions:[{revision,size,created_at}], active}` |
 | `config.rollback` | `{"revision": "<sha256>", "restart"?}` | `config.apply` 的结果 + `rolled_back_from` |
 
-`content`：1 B..1 MiB（按 UTF-8 字节计）的字符串。空/超限 → `invalid_content`(400)；
+`content`：1 B..`config.max_content_bytes`（按 UTF-8 字节计；默认 64 KiB 帧时
+56448 B，即 §2 的帧推导上限）。空/超限 → `invalid_content`(400)；
 不是字符串 → `invalid_params`(400)。helper 不做 JSON 语义解析——那是 probe 的职责，
 helper 只把它安全地交给 `probe --check-config`，从而不可能与 probe 的 schema 漂移。
 
@@ -219,12 +224,16 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
 目标**固定** `/xbits/etc/probe.json`（`CONFIG_TARGET`）：动作参数里没有 `path`，
 传了就 `invalid_params`（参数集合是闭集）。序列（全程在 helper 内，无 shell）：
 
-1. 取 `/run/probe-helper/apply.lock`（`0600`）的 `flock(LOCK_EX)`，等待上限 10s，
+1. 取 `/run/probe-helper/apply.lock`（`0600`）的 `flock(LOCK_EX)`，等待上限 15s
+   （比子进程硬上限 10s 多 5s，正常排队应能等到前一个 apply 做完），
    拿不到 → `409 apply_busy`（阻塞但有界，不用无限期等）；
-2. 读当前内容（`O_NOFOLLOW`、只接受普通文件、>1 MiB 直接 502），
-   `current_revision = sha256(current)`；目标不存在时 `current_revision=""` 且不产生备份；
+2. 确认 `/xbits/etc` **已存在**（部署提供；缺失 → 502，helper 绝不用 0700 自动创建，
+   否则非 root 的 probe 无法遍历）；读当前内容（`O_NOFOLLOW`、只接受普通文件、
+   >1 MiB 直接 502），`current_revision = sha256(current)`；目标不存在时
+   `current_revision=""` 且不产生备份；
 3. 传了 `expected_revision` 且 ≠ `current_revision` → `409 revision_conflict`（不落盘，
-   不调用 probe）；
+   不调用 probe）；`expected_revision=""` 的语义是“目标必须不存在”，与
+   `previous_revision=""` 对称，供首 apply 使用；
 4. 按 §7.1 校验新内容；`valid=false` → `422 config_invalid`，`stderr_tail` 拼进
    `error.message`（封套只有 `{code,message}`，这是唯一能带出定位信息的位置），**不落盘**；
 5. 备份当前内容到 `/xbits/etc/.revisions/<current_revision>/probe.json`
@@ -233,21 +242,27 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
 6. 写 `<dir>/.probe.json.tmp-<pid>-<rand>`（`0600`、`O_EXCL|O_NOFOLLOW`、`fsync`），
    **在 tmp 上**先 `fchown(0, HELPER_CONFIG_GROUP)` + `fchmod(0640)`，再 `os.replace`
    原子替换，最后 `fsync(目录)`。权限在替换前就设好，目标从出现的第一刻就是
-   `0640 root:<HELPER_CONFIG_GROUP>`，不存在“先 0600 再 chmod”的窗口；
+   `0640 root:<HELPER_CONFIG_GROUP>`，不存在“先 0600 再 chmod”的窗口；replace
+   成功后的目录 fsync 失败（EIO/文件系统不支持）**只告警不抛**：内容已经落盘，
+   此时回 502 会让调用方删掉刚记录的旧内容备份；
 7. `.revisions/` 只保留最新 20 个（按备份文件 mtime 排序；只数 64 位小写 hex 目录名，
-   其它条目一律忽略、不删）；
+   其它条目一律忽略、不删）；**active revision 永不裁剪**，否则 apply A→B→A 后
+   唯一可回滚的 A 备份会被当成最旧条目删掉；
 8. `restart=true` 且 `HELPER_ALLOW_RESTART=1` → 执行 §4 的固定 restart；
    否则 `restarted=false`（请求了但开关关着**不是**错误，且不产生任何子进程）；
 9. 失败：tmp 删掉、本次新建的备份删掉、目标保持旧内容。唯一例外是第 8 步——
    配置已经落盘之后 restart 失败，会回 `502 upstream_failed`，message 里带新 revision
-   和“已应用”的事实；BFF 不能把它当成“没写成功”。
+   和“已应用”的事实；BFF 不能把它当成“没写成功”。第 6 步 replace 之后的目录 fsync
+   失败也只告警，理由同上：磁盘上已经是新内容，不能把“成功”报成“失败”。
 
 `revision` = 内容的 `sha256` 小写 hex（不含时间戳），同内容同 revision，因此备份是
 **内容寻址**的，rollback 可以按内容定位。
 
 ### 7.3 `config.revisions` / `config.rollback`
 
-- `config.revisions` 只列 `.revisions/` 下形如 `<sha256>/probe.json` 的条目，按
+- `config.revisions` 与 apply **共用同一把 apply 锁**（拿不到同样 409 `apply_busy`）：
+  保证 `active` 与列表来自同一时刻，不会读到“新备份 + 旧 active”的中间态。
+  它只列 `.revisions/` 下形如 `<sha256>/probe.json` 的条目，按
   `created_at`（备份文件 mtime，UTC ISO8601，秒精度）倒序；`size` 是备份字节数；
   `active` 是当前 `/xbits/etc/probe.json` 的 sha256（不存在时 `""`）；**不返回任何配置正文**。
 - `config.rollback` 的 `revision` 必须是 64 位小写 hex（否则 `invalid_params`）；
@@ -261,6 +276,9 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
   `501 unsupported`。同一个开关管同一条写路径，避免“关了 apply 但还能回滚”的口子。
 - 每次 apply/rollback 在 journald 追加一行：动作、目标、旧/新 revision、备份路径、
   是否重启；不落单独审计文件（F-33 再决定）。配置正文与 `PROBE_API_TOKEN` 永不入日志。
+- 返回给 BFF 的 `stderr_tail` 在离开 helper 前按行掩码：行内出现
+  `token|secret|password|api[_-]?key`（大小写不敏感）就整行替换为
+  `[redacted: ...]`，保留行数与换行；probe 的 422 报错经常把配置值原样打出来。
 - 对端 uid/pid 由 §3 的鉴权日志行（`action=... peer_uid=...`）给出，不与配置内容同行。
 
 ## 8. `--check` 契约
@@ -275,7 +293,8 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
 - 通过 → 退出 0 并在 stdout 打印配置摘要 JSON（`status/service/version/socket/
   peer/probe/config/limits/actions/unsupported_actions/apply_enabled/restart_enabled`），
   其中 `config` 含 `group/group_gid/target/revisions_dir/drafts_dir/lock/
-  keep_revisions/max_content_bytes`；**不创建 socket、不建目录、不调用 probe**；
+  keep_revisions/max_content_bytes`，`max_content_bytes` 是按当前
+  `HELPER_MAX_FRAME_BYTES` 推导出的**有效**上限（§2/§7）；**不创建 socket、不建目录、不调用 probe**；
 - 失败 → stderr 一行 `error: ...`，退出 2（与 BFF 的 `manger --check` 对齐）。
 
 ## 9. 部署
@@ -293,6 +312,10 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
 /xbits/etc/probe.json              # 唯一可写落点：0640 root:probe
 /xbits/etc/.revisions/<sha256>/    # 0700，备份 probe.json（0600），保留最新 20 个
 ```
+
+`/xbits/etc` 本身由部署/安装脚本创建（probe 需要能遍历），helper **不创建**它：
+目录缺失时 apply/rollback 直接 502，避免用 0700 root 建出一个 probe 读不到的上层目录。
+`--check` 也不创建任何目录。
 
 安装顺序：`probe.service` → `probe-helper.service` → `probe-ui.service`
 （unit 里 `After=probe.service`、`Before=probe-ui.service`）。
@@ -314,7 +337,7 @@ socket 在 `/run/probe-helper.sock`，不依赖这个目录的权限。收紧到
 | `HELPER_CONFIG_GROUP` | `probe` | 配置文件的属组（`0640 root:<group>`）；组名必须存在 |
 | `HELPER_ALLOW_CONFIG_APPLY` | `1` | 是否开放 `config.apply`/`config.rollback`（同一个开关） |
 | `HELPER_ALLOW_RESTART` | `0` | 是否开放 `system.restart_probe`（也是 apply 的 `restart=true` 前提） |
-| `HELPER_MAX_FRAME_BYTES` | `65536` | 帧上限，允许 1 KiB..1 MiB |
+| `HELPER_MAX_FRAME_BYTES` | `65536` | 帧上限，允许 1 KiB..1 MiB；同时决定 `content` 有效上限 |
 | `HELPER_REQUEST_TIMEOUT_S` | `5` | 读帧超时 |
 | `HELPER_SUBPROCESS_TIMEOUT_S` | `10` | 子进程硬上限 |
 | `HELPER_LOG_LEVEL` | `INFO` | DEBUG/INFO/WARNING/ERROR/CRITICAL |
@@ -346,14 +369,14 @@ systemd 加固与理由：
 
 | 威胁 | 处置 |
 | --- | --- |
-| BFF 被拿下 | 攻击者最多能调用 7 个动作：validate 任意 `/xbits/etc/*.json`、validate_content（1 MiB 上限）、apply/rollback（固定主配置 + 备份 + revision）、revisions（只列元数据）、restart（默认关闭）、ping；无 shell、无任意路径读写 |
+| BFF 被拿下 | 攻击者最多能调用 7 个动作：validate 任意 `/xbits/etc/*.json`、validate_content（有效上限随帧上限推导，默认 56448 B）、apply/rollback（固定主配置 + 备份 + revision）、revisions（只列元数据）、restart（默认关闭）、ping；无 shell、无任意路径读写 |
 | 本机其它用户 | socket `0660 root:probe-ui` + `SO_PEERCRED` 双闸门；未授权直接 403 |
 | 同组恶意进程伪装 BFF | 能调用白名单动作（设计上无法区分同 uid 的两个进程）；因此 apply/rollback 做备份 + revision（可审计、可回滚），BFF 侧再加 CSRF/会话校验 |
 | 路径穿越 / 符号链接 | `config.validate`：realpath + 前缀比较 + `.json` 双重校验，`..` 直接拒绝；写路径：落点是常量 + `O_NOFOLLOW`（目标/备份/锁都是），符号链接直接 502 |
 | 参数注入 | 动作参数封闭集合，argv 常量，草稿路径由 helper 自己生成（`--check-config <tmp>`，前缀 `-` 不可能出现在首字符），无 shell |
-| 大帧/慢连接 DoS | 64 KiB 帧上限（可配到 1 MiB）、1 MiB content 硬上限、5s 读超时、单线程串行、apply 锁 10s 有界等待 |
-| apply 并发 | `flock(LOCK_EX)` 串行化；等不到 → 409 `apply_busy`，不做队列/重试 |
-| 日志注入/泄密 | 不记录请求原文与配置正文；stderr 只留尾部并截断，备份路径只含 sha256 |
+| 大帧/慢连接 DoS | 64 KiB 帧上限（可配到 1 MiB）、正文上限由帧上限推导、5s 读超时、单线程串行、apply 锁 15s 有界等待 |
+| apply 并发 | `flock(LOCK_EX)` 串行化（revisions 也拿同一把锁）；等不到 → 409 `apply_busy`，不做队列/重试 |
+| 日志注入/泄密 | 不记录请求原文与配置正文；stderr 只留尾部并截断，回传前按行掩码 token/secret/password/api_key；备份路径只含 sha256 |
 | 重放 | 无状态；validate/ping 幂等；apply 用 `expected_revision` 做乐观并发，restart 由 BFF 会话 + CSRF 控制（T-38） |
 
 ## 11. 模块结构
@@ -394,10 +417,10 @@ guard 只扫它）；`errors.py` 让 `actions` 与 `configstore` 不互相 impor
 | `test_protocol.py` | 编解码、未知字段、坏 JSON、超长帧、`\n` 缺失、错误封套不变量、响应超限降级 |
 | `test_peer.py` | uid/gid/root 允许与拒绝、`struct ucred` 布局、名字解析失败 |
 | `test_paths.py` | 合法路径、`..`、符号链接越界、非 `.json`、目录外、目录本身、缺失文件 |
-| `test_actions.py` | 白名单拒绝未知动作、参数缺失/多余/可选键、写开关（`HELPER_ALLOW_CONFIG_APPLY`）、`restart` 开关与失败语义、mock subprocess 断言 argv 与 env、退出码映射、超时映射、stderr 截断 |
-| `test_config_store.py` | validate_content 成功/exit2/异常退出/超时/临时文件清理、content 边界（1 MiB、UTF-8 字节计数）、apply（校验→备份→原子替换→`0640`/`0600`/`0700`、revision 语义）、expected_revision 冲突、非法内容不动目标、replace 失败清理、符号链接/目录/超大目标拒绝、chown 分支、保留 20 个、锁冲突 `apply_busy` 与锁释放、revisions 列表/排序/忽略非 revision 条目、rollback（新 revision + 格式/未知/符号链接） |
+| `test_actions.py` | 白名单拒绝未知动作、参数缺失/多余/可选键、未实现/未分派动作显式 501（绝不兜底 restart）、写开关（`HELPER_ALLOW_CONFIG_APPLY`）、content 上限随帧上限推导、`restart` 开关与失败语义、mock subprocess 断言 argv 与 env、退出码映射、超时映射、stderr 截断与密钥掩码 |
+| `test_config_store.py` | validate_content 成功/exit2/异常退出/超时/临时文件清理、content 边界（帧推导上限、UTF-8 字节计数）、apply（校验→备份→原子替换→`0640`/`0600`/`0700`、revision 语义）、expected_revision 冲突（含 `""` 首次/再次写）、非法内容不动目标、replace 失败清理、目录 fsync EIO 保留旧备份、配置目录缺失不自动创建、符号链接/目录/超大目标拒绝、chown 分支、保留 20 个且跳过 active、锁冲突 `apply_busy`（含 revisions）与锁释放、revisions 列表/排序/忽略非 revision 条目、rollback（新 revision + 格式/未知/符号链接）、422 stderr 密钥掩码 |
 | `test_server.py` | 真实临时 UNIX socket 端到端：ping、config.validate、config.validate_content、config.apply + `revision_conflict`、config.revisions、未知动作、坏帧、超大帧、peer 拒绝（注入 fake `SO_PEERCRED`）、socket 权限 0660、SIGTERM 式 shutdown |
-| `test_check.py` | `--check` 合法 → 0 + JSON 摘要（含 `config`/`apply_enabled`）；非法 probe/uid/gid/组名/socket/开关 → 2；不创建 socket 与 runtime 目录 |
+| `test_check.py` | `--check` 合法 → 0 + JSON 摘要（含 `config`/`apply_enabled`/帧推导的 `max_content_bytes`）；非法 probe/uid/gid/组名/socket/开关 → 2；不创建 socket 与 runtime 目录 |
 
 `.github/workflows/helper.yml`：path filter `src/helper/**`，ubuntu-24.04、Python 3.12，
 守卫（tracked 文件后缀、无 `shell=True`/`setuid`、只许 `AF_UNIX`、unit 必须 `User=root`）
@@ -406,21 +429,23 @@ guard 只扫它）；`errors.py` 让 `actions` 与 `configstore` 不互相 impor
 （真实 chown 到 `probe-ui`、真实 `systemctl restart` 由 T-38 在验收机执行）。
 本机若是非 Linux，`SO_PEERCRED` 用例自动 skip——helper 只部署 Linux，CI 才是判据。
 
-本期 helper workflow 实跑（PR #87，run 51747604389）：**208 个用例通过，覆盖率
-91.47%**（门槛 85%），ruff/mypy/compileall、`--check` 冒烟（含 `config` 字段与非法
-`HELPER_CONFIG_GROUP` 反向断言）、真实 socket ping 冒烟均通过；需要 root 的部分
-（真实 chown 到 `probe` 组、真实 `systemctl restart probe.service`）留给 T-38 在
-验收机执行。
+本期 helper workflow 实跑（PR #90，run 51755186348）：**234 个用例通过，覆盖率
+91.36%**（门槛 85%），ruff/mypy/compileall、`--check` 冒烟（含 `config` 字段、
+帧推导的 `max_content_bytes` 与非法 `HELPER_CONFIG_GROUP` 反向断言）、真实 socket
+ping 冒烟均通过；需要 root 的部分（真实 chown 到 `probe` 组、真实
+`systemctl restart probe.service`）留给 T-38 在验收机执行。
 
 ## 13. 交接（T-35..T-38）
 
 - **T-35**：无 helper 依赖，已完成。
-- **T-36**：BFF `POST /config/validate` 走 `config.validate`；客户端超时 ≥ 15s，
-  把 `exit_code`/`valid`/`stderr_tail` 原样映射给前端（不要复刻 schema）。
+- **T-36**：BFF `POST /config/validate` 走 `config.validate`；客户端超时 ≥ 15s
+  （apply/rollback ≥ 30s，见 §2），把 `exit_code`/`valid`/`stderr_tail` 原样映射给
+  前端（不要复刻 schema）。
 - **T-37**：helper 侧已完成（§7）。BFF 侧要做的：
   `PUT /config/draft` 拿草稿 → `POST /config/validate`（可用 `config.validate_content`，
   免去 BFF 写临时文件）→ `POST /config/apply`（带 `content` 与最近一次读到的
-  `expected_revision`，把 `409 revision_conflict` 映射成“配置已被别人改过，请刷新”）
+  `expected_revision`，把 `409 revision_conflict` 映射成“配置已被别人改过，请刷新”；
+  首 apply 可传 `""` = 目标必须不存在，正好对上上次返回的 `previous_revision`）
   → `GET /config/revisions` → `POST /config/revisions/{rev}/rollback`。
   `501 unsupported` 只在 `HELPER_ALLOW_CONFIG_APPLY=0` 时出现，BFF 要透传成明确提示。
 - **T-38**：`POST /system/restart` 走 `system.restart_probe`；部署时设

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import json
+import logging
 import os
 import re
 import stat
@@ -20,8 +22,10 @@ from typing import Any
 import pytest
 
 from probe_helper.configstore import (
+    LOCK_TIMEOUT_S,
     MAX_CONTENT_BYTES,
     ConfigStore,
+    effective_max_content_bytes,
     is_revision,
     sha256_hex,
 )
@@ -34,6 +38,7 @@ from probe_helper.errors import (
     UpstreamFailedError,
     UpstreamTimeoutError,
 )
+from probe_helper.protocol import MAX_FRAME_BYTES
 from tests.conftest import FakeRunner
 
 OLD = b'{"capture":{"interface":"any"}}\n'
@@ -169,7 +174,7 @@ def test_validate_content_missing_binary_is_upstream_failed(paths: StorePaths) -
     ("content", "code"),
     [
         ("", "invalid_content"),
-        ("x" * (MAX_CONTENT_BYTES + 1), "invalid_content"),
+        ("x" * (effective_max_content_bytes(MAX_FRAME_BYTES) + 1), "invalid_content"),
         ("\ud800", "invalid_content"),
         (None, "invalid_params"),
         (b"{}", "invalid_params"),
@@ -186,12 +191,51 @@ def test_validate_content_rejects_bad_content(paths: StorePaths, content: object
 
 
 def test_content_limit_counts_utf8_bytes_not_characters(paths: StorePaths) -> None:
+    limit = effective_max_content_bytes(MAX_FRAME_BYTES)
+    assert limit % 2 == 0  # 默认 64 KiB 帧 → 56448，便于用 'é' 精确压边界
     store = build_store(paths, FakeRunner())
-    # 每个 'é' 是 2 字节：正好 1 MiB 合法，再多一个字符就超限。
-    at_limit = "é" * (MAX_CONTENT_BYTES // 2)
+    # 每个 'é' 是 2 字节：正好 limit 字节合法，再多一个字符就超限。
+    at_limit = "é" * (limit // 2)
+    assert len(at_limit.encode("utf-8")) == limit
     assert store.validate_content(at_limit)["valid"] is True
     with pytest.raises(InvalidContentError):
         store.validate_content(at_limit + "é")
+
+
+def test_default_content_limit_is_derived_from_the_frame() -> None:
+    limit = effective_max_content_bytes(MAX_FRAME_BYTES)
+    assert limit == 56448
+    assert 0 < limit < MAX_CONTENT_BYTES
+
+
+@pytest.mark.parametrize("frame_bytes", [1024, 2048, MAX_FRAME_BYTES, 1024 * 1024])
+def test_content_limit_fits_normal_pretty_printed_json(frame_bytes: int) -> None:
+    """正常缩进 JSON（换行/引号）在上限内必须能装进一帧。"""
+
+    limit = effective_max_content_bytes(frame_bytes)
+    # 模拟真实配置：大量换行 + 引号，按 indent=2 的形态。
+    body = '{\n' + ''.join(f'  "k{i}": "v{i}",\n' for i in range(max(1, limit // 24))) + '}\n'
+    content = body[:limit]
+    payload = {
+        "id": "i" * 128,
+        "action": "config.apply",
+        "params": {
+            "content": content,
+            "expected_revision": "a" * 64,
+            "restart": True,
+        },
+    }
+    encoded = json.dumps(payload).encode("utf-8") + b"\n"
+    assert len(encoded) <= frame_bytes
+
+
+def test_content_limit_is_the_effective_boundary(paths: StorePaths) -> None:
+    limit = effective_max_content_bytes(MAX_FRAME_BYTES)
+    store = build_store(paths, FakeRunner())
+    assert store.validate_content("x" * limit)["valid"] is True
+    with pytest.raises(InvalidContentError) as excinfo:
+        store.validate_content("x" * (limit + 1))
+    assert str(limit) in excinfo.value.message
 
 
 # ---- config.apply -----------------------------------------------------------
@@ -233,6 +277,33 @@ def test_apply_accepts_matching_expected_revision(paths: StorePaths) -> None:
     assert paths.target.read_bytes() == NEW
 
 
+def test_apply_accepts_empty_expected_revision_for_the_first_write(
+    paths: StorePaths,
+) -> None:
+    paths.target.unlink()
+    result = build_store(paths, FakeRunner()).apply(NEW.decode(), expected_revision="")
+    assert result["previous_revision"] == ""
+    assert result["backup"] is None
+    assert paths.target.read_bytes() == NEW
+
+
+def test_apply_rejects_empty_expected_revision_on_the_second_write(
+    paths: StorePaths,
+) -> None:
+    paths.target.unlink()
+    store = build_store(paths, FakeRunner())
+    first = store.apply(NEW.decode(), expected_revision="")
+    # previous_revision="" 已经过时：目标存在，必须 409 而不是覆盖。
+    runner = FakeRunner()
+    with pytest.raises(RevisionConflictError) as excinfo:
+        build_store(paths, runner).apply(
+            THIRD.decode(), expected_revision=first["previous_revision"]
+        )
+    assert excinfo.value.code == "revision_conflict"
+    assert paths.target.read_bytes() == NEW
+    assert runner.calls == []
+
+
 def test_apply_rejects_stale_expected_revision(paths: StorePaths) -> None:
     runner = FakeRunner()
     with pytest.raises(RevisionConflictError) as excinfo:
@@ -247,7 +318,7 @@ def test_apply_rejects_stale_expected_revision(paths: StorePaths) -> None:
 
 @pytest.mark.parametrize(
     "bad_revision",
-    ["", "A" * 64, "a" * 63, "a" * 65, "g" * 64, 42, ["a" * 64]],
+    ["A" * 64, "a" * 63, "a" * 65, "g" * 64, 42, ["a" * 64]],
 )
 def test_apply_rejects_malformed_expected_revision(
     paths: StorePaths, bad_revision: object
@@ -283,6 +354,25 @@ def test_config_invalid_message_only_keeps_the_stderr_tail(paths: StorePaths) ->
         build_store(paths, runner).apply(NEW.decode())
     assert len(excinfo.value.stderr_tail) == 4096
     assert len(excinfo.value.message) < 2048
+
+
+def test_config_invalid_masks_secret_lines(paths: StorePaths) -> None:
+    stderr = (
+        b'{"error":"invalid field"}\n'
+        b"PROBE_API_TOKEN=token-value\n"
+        b"password=hunter2\n"
+        b"api-key=abc123\n"
+        b"secret: s3cr3t\n"
+    )
+    with pytest.raises(ConfigInvalidError) as excinfo:
+        build_store(paths, FakeRunner(returncode=2, stderr=stderr)).apply(NEW.decode())
+
+    tail = excinfo.value.stderr_tail
+    for secret in ("token-value", "hunter2", "abc123", "s3cr3t"):
+        assert secret not in tail
+        assert secret not in excinfo.value.message
+    assert "invalid field" in tail
+    assert tail.count("[redacted") == 4
 
 
 def test_apply_upstream_failure_keeps_the_old_target(paths: StorePaths) -> None:
@@ -330,6 +420,46 @@ def test_apply_failure_while_writing_the_backup_leaves_no_empty_revision(
     assert paths.target.read_bytes() == OLD
     assert list_names(paths.config_dir) == [".revisions", "probe.json"]
     assert list_names(paths.revisions) == []
+
+
+def test_apply_dir_fsync_failure_keeps_backup(
+    paths: StorePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """replace 已成功：目录 fsync 报 EIO 只能告警，不能 502 后删掉旧内容备份。"""
+
+    real_fsync = os.fsync
+
+    def eio_on_directories(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "Input/output error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", eio_on_directories)
+    with caplog.at_level(logging.WARNING, logger="probe_helper"):
+        result = build_store(paths, FakeRunner()).apply(NEW.decode())
+
+    assert result["revision"] == sha256_hex(NEW)
+    assert result["previous_revision"] == sha256_hex(OLD)
+    assert paths.target.read_bytes() == NEW
+    backup = Path(str(result["backup"]))
+    assert backup.read_bytes() == OLD
+    assert list_names(paths.revisions) == [sha256_hex(OLD)]
+    assert any("cannot fsync" in record.getMessage() for record in caplog.records)
+
+
+def test_apply_refuses_a_missing_config_directory(paths: StorePaths) -> None:
+    paths.target.unlink()
+    paths.config_dir.rmdir()
+    runner = FakeRunner()
+    with pytest.raises(UpstreamFailedError) as excinfo:
+        build_store(paths, runner).apply(NEW.decode())
+
+    assert excinfo.value.status == 502
+    assert "config directory does not exist" in excinfo.value.message
+    assert not paths.config_dir.exists()
+    assert runner.calls == []
 
 
 def test_apply_creates_a_missing_target_without_a_backup(paths: StorePaths) -> None:
@@ -435,6 +565,36 @@ def test_apply_prunes_old_revisions_beyond_the_keep_limit(paths: StorePaths) -> 
     assert set(listed) == {old_names[-2], old_names[-1], sha256_hex(OLD)}
 
 
+def test_active_revision_is_not_pruned(paths: StorePaths) -> None:
+    paths.revisions.mkdir(parents=True)
+    active = sha256_hex(THIRD)
+    newest = sha256_hex(NEW)
+    # active 备份故意是最旧的一条：apply THIRD 后它仍必须留下。
+    for index, name in enumerate(("1" * 64, active, newest)):
+        directory = paths.revisions / name
+        directory.mkdir()
+        (directory / "probe.json").write_bytes(b"{}\n")
+        stamp = 1_000_000 + index
+        os.utime(directory / "probe.json", (stamp, stamp))
+
+    store = build_store(paths, FakeRunner(), keep_revisions=2)
+    result = store.apply(THIRD.decode())
+
+    assert result["revision"] == active
+    payload = store.revisions()
+    assert payload["active"] == active
+    listed = [str(item["revision"]) for item in payload["revisions"]]
+    assert sorted(listed) == sorted([active, sha256_hex(OLD)])
+    assert paths.target.read_bytes() == THIRD
+    assert not (paths.revisions / ("1" * 64)).exists()
+    assert not (paths.revisions / newest).exists()
+
+
+def test_default_lock_budget_leaves_room_for_a_full_subprocess_run() -> None:
+    assert LOCK_TIMEOUT_S == 15.0
+    assert LOCK_TIMEOUT_S > 10.0
+
+
 # ---- 锁 ---------------------------------------------------------------------
 
 
@@ -470,6 +630,20 @@ def test_apply_lock_is_released_after_a_failed_validation(paths: StorePaths) -> 
 def test_revisions_without_a_revisions_dir_is_empty(paths: StorePaths) -> None:
     payload = build_store(paths, FakeRunner()).revisions()
     assert payload == {"revisions": [], "active": sha256_hex(OLD)}
+
+
+def test_revisions_takes_the_apply_lock(paths: StorePaths) -> None:
+    paths.lock.parent.mkdir(parents=True)
+    holder = os.open(paths.lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with pytest.raises(ApplyBusyError) as excinfo:
+            build_store(paths, FakeRunner(), lock_timeout_s=0.0).revisions()
+        assert excinfo.value.status == 409
+    finally:
+        os.close(holder)
+    # 锁释放后同一个 store 仍然能读到一致快照
+    assert build_store(paths, FakeRunner()).revisions()["active"] == sha256_hex(OLD)
 
 
 def test_revisions_reports_empty_active_without_a_target(paths: StorePaths) -> None:

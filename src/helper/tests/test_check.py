@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from probe_helper.__main__ import describe, main
+from probe_helper.configstore import effective_max_content_bytes
 from probe_helper.peer import PeerPolicy, resolve_gid, resolve_uid
 from probe_helper.settings import (
     CONFIG_DIR,
@@ -87,7 +88,22 @@ def test_check_exits_zero_and_reports_summary(
     assert payload["config"]["revisions_dir"] == "/xbits/etc/.revisions"
     assert payload["config"]["drafts_dir"] == DRAFTS_DIR
     assert payload["config"]["keep_revisions"] == 20
+    assert payload["config"]["max_content_bytes"] == effective_max_content_bytes(64 * 1024)
+    assert payload["limits"]["max_frame_bytes"] == 64 * 1024
     assert payload["restart_enabled"] is False
+
+
+def test_check_reports_the_frame_derived_content_limit(
+    valid_env: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for frame in (1024, 2048, 64 * 1024, 1024 * 1024):
+        monkeypatch.setenv("HELPER_MAX_FRAME_BYTES", str(frame))
+        assert main(["--check"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        expected = effective_max_content_bytes(frame)
+        assert payload["config"]["max_content_bytes"] == expected
+        assert payload["limits"]["max_frame_bytes"] == frame
+        assert 0 < expected <= frame
 
 
 def test_check_does_not_create_the_socket(

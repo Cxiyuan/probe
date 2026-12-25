@@ -12,7 +12,7 @@ from typing import Any
 
 from . import PROTOCOL, SERVICE_NAME, __version__
 from .actions import SPECS, Actions
-from .configstore import KEEP_REVISIONS, MAX_CONTENT_BYTES
+from .configstore import KEEP_REVISIONS, effective_max_content_bytes
 from .errors import UpstreamFailedError
 from .peer import PeerPolicy
 from .server import Server
@@ -84,7 +84,7 @@ def describe(settings: Settings, policy: PeerPolicy) -> dict[str, Any]:
             "drafts_dir": DRAFTS_DIR,
             "lock": APPLY_LOCK_PATH,
             "keep_revisions": KEEP_REVISIONS,
-            "max_content_bytes": MAX_CONTENT_BYTES,
+            "max_content_bytes": effective_max_content_bytes(settings.max_frame_bytes),
         },
         "limits": {
             "max_frame_bytes": settings.max_frame_bytes,
@@ -127,6 +127,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         config_dir=settings.config_dir,
         config_gid=settings.config_gid(),
         subprocess_timeout_s=settings.subprocess_timeout_s,
+        max_frame_bytes=settings.max_frame_bytes,
     )
     try:
         actions.ensure_runtime_dirs()
