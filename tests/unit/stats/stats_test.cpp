@@ -251,7 +251,7 @@ void test_business_status() {
     probe::StatsSnapshot snapshot = stats->snapshot();
     CHECK_TRUE(snapshot.business.state == probe::BusinessState::kStopped);
     CHECK_TRUE(snapshot.business.capture_state == probe::CaptureRuntimeState::kStopped);
-    CHECK_FALSE(snapshot.business.control_enabled);
+    CHECK_TRUE(!snapshot.business.control_enabled);
     CHECK_EQ(snapshot.business.since_ms, static_cast<std::int64_t>(0));
 
     probe::BusinessStatus status;

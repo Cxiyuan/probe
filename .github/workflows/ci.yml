@@ -1523,6 +1523,9 @@ jobs:
             "${RUNNER_TEMP}/probe-business-c.log"
           grep -q 'probe stopped' "${RUNNER_TEMP}/probe-business-c.log"
           sudo rm -rf /xbits
+          # 后续既有场景默认“没有 connector”：清掉业务场景留下的状态文件，
+          # 避免 fresh C 让 probe 以 business=stopped 启动而看不到 capture started。
+          sudo rm -f /run/probe/egress/connector-state.json
 
           echo "== existing default config is not overwritten =="
           sudo rm -rf /xbits
