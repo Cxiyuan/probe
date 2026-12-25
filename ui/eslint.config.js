@@ -14,6 +14,9 @@ export default defineConfig([
     "test-results",
     "playwright-report",
     "blob-report",
+    // 真实 BFF 的 e2e 产物。
+    "test-results-real",
+    "playwright-report-real",
   ]),
   {
     files: ["**/*.{ts,tsx}"],
@@ -32,7 +35,12 @@ export default defineConfig([
   },
   {
     // Playwright 用例与配置跑在 Node 里（process.env、test-results 路径）。
-    files: ["e2e/**/*.ts", "playwright.config.ts"],
+    files: [
+      "e2e/**/*.ts",
+      "e2e-real/**/*.ts",
+      "playwright.config.ts",
+      "playwright.real.config.ts",
+    ],
     languageOptions: {
       globals: { ...globals.browser, ...globals.node },
     },
