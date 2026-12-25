@@ -55,6 +55,7 @@ private:
     OpResult start_business(std::string& error) override;
     void stop_capture_locked();
     void start_business_monitor();
+    void signal_business_monitor_stop();
     void stop_business_monitor();
 
     AppConfig config_;

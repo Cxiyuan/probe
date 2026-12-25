@@ -1,5 +1,6 @@
 #include "probe/business.hpp"
 
+#include <chrono>
 #include <exception>
 #include <utility>
 
@@ -12,16 +13,32 @@ namespace {
 constexpr std::size_t kMaxBusinessErrorBytes = 512;
 constexpr const char* kKafkaUnavailableReason = "kafka_unavailable";
 
+std::int64_t system_epoch_ms() noexcept {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
+
+std::int64_t steady_ms() noexcept {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+}
+
 }  // namespace
 
 BusinessController::BusinessController(const ConnectorStateConfig& config,
                                        BusinessControlOptions options, IStats& stats,
                                        ILogger& logger, IBusinessActions& actions)
     : config_(config),
-      options_(options),
+      options_(std::move(options)),
       stats_(stats),
       logger_(logger),
       actions_(actions) {
+    if (!options_.epoch_ms) {
+        options_.epoch_ms = &system_epoch_ms;
+    }
+    if (!options_.monotonic_ms) {
+        options_.monotonic_ms = &steady_ms;
+    }
     status_.control_enabled = control_enabled();
 }
 
@@ -34,7 +51,11 @@ BusinessStatus BusinessController::status() const {
     return status_;
 }
 
-void BusinessController::initialize(std::int64_t now_ms) {
+std::int64_t BusinessController::epoch_ms() const { return options_.epoch_ms(); }
+
+std::int64_t BusinessController::monotonic_ms() const { return options_.monotonic_ms(); }
+
+void BusinessController::initialize() {
     const ConnectorObservation observation = observe_connector_state(config_);
     std::lock_guard<std::mutex> guard(mutex_);
     status_.control_enabled = control_enabled();
@@ -48,17 +69,17 @@ void BusinessController::initialize(std::int64_t now_ms) {
     }
     if (!startup_stopped) {
         // 无 connector / stale / fresh A / 控制关闭：按部署常态启动业务。
-        start_locked(now_ms);
+        start_locked();
         return;
     }
 
     // 启动即 fresh C：不创建 capture，只把 spool 收尾到 stopped（不产生新段）。
     logger_.log(LogLevel::kInfo,
                 "business: startup observes fresh connector C; starting with business stopped");
-    stop_locked(now_ms, kKafkaUnavailableReason);
+    stop_locked(kKafkaUnavailableReason);
 }
 
-void BusinessController::poll(std::int64_t now_ms) {
+void BusinessController::poll() {
     const ConnectorObservation observation = observe_connector_state(config_);
     std::lock_guard<std::mutex> guard(mutex_);
     status_.control_enabled = control_enabled();
@@ -72,27 +93,25 @@ void BusinessController::poll(std::int64_t now_ms) {
     if (observation.state == "C") {
         if (status_.state == BusinessState::kRunning ||
             status_.state == BusinessState::kStarting) {
-            stop_locked(now_ms, kKafkaUnavailableReason);
+            stop_locked(kKafkaUnavailableReason);
         }
         return;
     }
     if (status_.state == BusinessState::kStopped) {
-        start_locked(now_ms);
+        start_locked();
         return;
     }
-    if (status_.state == BusinessState::kStarting && now_ms >= next_retry_ms_) {
-        // capture open 失败后的有限频率重试（只在 fresh A 下进行）。
-        start_locked(now_ms);
+    if (status_.state == BusinessState::kStarting &&
+        monotonic_ms() >= next_retry_mono_ms_) {
+        // capture open 失败后的有限频率重试（只在 fresh A 下进行）。重试计时用
+        // 单调时钟，系统时间跳变不会提前/推迟重试。
+        start_locked();
     }
 }
 
-void BusinessController::start_locked(std::int64_t now_ms) {
-    // 恢复耗时：从 stopped 的进入时间算起；starting 内的重试保留起点不重置。
-    if (status_.state == BusinessState::kStopped) {
-        recovery_started_ms_ = status_.since_ms;
-    }
-    transition_locked(now_ms, BusinessState::kStarting, CaptureRuntimeState::kStarting,
-                      std::string(), std::string());
+void BusinessController::start_locked() {
+    transition_locked(BusinessState::kStarting, CaptureRuntimeState::kStarting, std::string(),
+                      std::string());
     std::string error;
     OpResult result;
     try {
@@ -103,26 +122,30 @@ void BusinessController::start_locked(std::int64_t now_ms) {
         result = OpResult::failure(OpStatus::kInternal, "unknown exception");
     }
     if (result.ok()) {
-        next_retry_ms_ = 0;
-        const std::int64_t recovery_started = recovery_started_ms_;
-        recovery_started_ms_ = 0;
-        transition_locked(now_ms, BusinessState::kRunning, CaptureRuntimeState::kRunning,
-                          std::string(), std::string());
-        if (recovery_started > 0 && now_ms >= recovery_started) {
+        next_retry_mono_ms_ = 0;
+        // 恢复耗时从 stopped 动作完成时刻算起，到本次 start 动作完成为止；
+        // 起点/终点都用单调时钟，since_ms 用动作完成后的 epoch 时间。
+        const std::int64_t recovery_started = recovery_started_mono_ms_;
+        const std::int64_t completed_mono = monotonic_ms();
+        recovery_started_mono_ms_ = 0;
+        transition_locked(BusinessState::kRunning, CaptureRuntimeState::kRunning, std::string(),
+                          std::string());
+        if (recovery_started > 0 && completed_mono >= recovery_started) {
             logger_.log(LogLevel::kInfo, "business: recovered after " +
-                                             std::to_string(now_ms - recovery_started) + " ms");
+                                             std::to_string(completed_mono - recovery_started) +
+                                             " ms");
         }
         return;
     }
     note_error_locked(error.empty() ? result.message : error,
                       CaptureRuntimeState::kStopped);
-    next_retry_ms_ = now_ms + static_cast<std::int64_t>(options_.retry_interval_ms);
+    next_retry_mono_ms_ = monotonic_ms() + static_cast<std::int64_t>(options_.retry_interval_ms);
 }
 
-void BusinessController::stop_locked(std::int64_t now_ms, const std::string& reason) {
-    recovery_started_ms_ = 0;
-    transition_locked(now_ms, BusinessState::kStopping, CaptureRuntimeState::kStopping,
-                      reason, std::string());
+void BusinessController::stop_locked(const std::string& reason) {
+    recovery_started_mono_ms_ = 0;
+    transition_locked(BusinessState::kStopping, CaptureRuntimeState::kStopping, reason,
+                      std::string());
     std::string error;
     OpResult result;
     try {
@@ -134,12 +157,12 @@ void BusinessController::stop_locked(std::int64_t now_ms, const std::string& rea
     }
     const std::string message =
         result.ok() ? std::string() : (error.empty() ? result.message : error);
-    transition_locked(now_ms, BusinessState::kStopped, CaptureRuntimeState::kStopped,
-                      reason, message);
+    // 动作完成后再取时间：stopped.since_ms 是停止动作完成时刻，而不是发起时刻。
+    transition_locked(BusinessState::kStopped, CaptureRuntimeState::kStopped, reason, message);
+    recovery_started_mono_ms_ = monotonic_ms();
 }
 
-void BusinessController::transition_locked(std::int64_t now_ms, BusinessState state,
-                                           CaptureRuntimeState capture,
+void BusinessController::transition_locked(BusinessState state, CaptureRuntimeState capture,
                                            const std::string& reason,
                                            const std::string& last_error) {
     const BusinessState previous = status_.state;
@@ -147,9 +170,10 @@ void BusinessController::transition_locked(std::int64_t now_ms, BusinessState st
     status_.capture_state = capture;
     status_.reason = reason;
     status_.last_error = sanitize_utf8(last_error, kMaxBusinessErrorBytes);
-    // since_ms 表示“进入当前状态的时间”：starting 内的重试失败不刷新它。
+    // since_ms 表示“进入当前状态的时间”：starting 内的重试失败不刷新它；
+    // 动作路径（running/stopped）由调用方在动作完成后调用本函数，用最新 epoch。
     if (previous != state) {
-        status_.since_ms = now_ms;
+        status_.since_ms = epoch_ms();
     }
     publish_locked();
     if (previous == state) {

@@ -26,15 +26,6 @@ namespace {
 
 constexpr long kShutdownPollNs = 200L * 1000L * 1000L;
 
-std::int64_t now_epoch_ms() {
-    struct timespec now {};
-    if (::clock_gettime(CLOCK_REALTIME, &now) != 0) {
-        return 0;
-    }
-    return static_cast<std::int64_t>(now.tv_sec) * 1000 +
-           static_cast<std::int64_t>(now.tv_nsec / 1000000);
-}
-
 std::string trim_whitespace(const std::string& text) {
     const auto first = text.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) {
@@ -236,7 +227,7 @@ bool App::initialize(std::string& error) {
         config_.api.connector_state, BusinessControlOptions{}, *stats_, logger_,
         static_cast<IBusinessActions&>(*this));
     try {
-        business_controller_->initialize(now_epoch_ms());
+        business_controller_->initialize();
     } catch (const std::exception& ex) {
         error = std::string("business init failed: ") + ex.what();
         return false;
@@ -382,9 +373,14 @@ void App::log_dispatch_error(const char* detail) noexcept {
 OpResult App::stop_business(std::string& error) {
     (void)error;
     // 与 start_business/shutdown 串行化：控制器保证动作不重入，这里再兜一层，
-    // 避免停机路径与监控线程同时操作 capture/spool。
+    // 避免停机路径与监控线程同时操作 capture/dispatch/spool。
     std::lock_guard<std::mutex> guard(business_action_mutex_);
     stop_capture_locked();
+    if (dispatch_) {
+        // quiesce：停止接收新帧、排空已入队帧并 join 工作线程；返回后不会再向
+        // Zeek 发出任何已排队帧（业务 stopped 的语义）。
+        dispatch_->stop();
+    }
     if (spool_) {
         // 停止时 worker 会 finalize 当前段，之后的帧不再写盘；spool 重试/淘汰
         // 语义不变。
@@ -394,7 +390,13 @@ OpResult App::stop_business(std::string& error) {
 }
 
 OpResult App::start_business(std::string& error) {
-    std::lock_guard<std::mutex> guard(business_action_mutex_);
+    if (stopping_.load(std::memory_order_relaxed)) {
+        error = "probe is stopping";
+        return OpResult::failure(OpStatus::kInternal, error);
+    }
+    // spool.start() 会扫描 spool/handoff 全目录做恢复对账。放在业务动作锁之外：
+    // 监控线程的长扫描不阻塞停机路径；spool 自身串行化 start/stop，且 stop()
+    // 会请求取消正在进行的扫描（见 spool_module.cpp）。
     if (spool_) {
         const OpResult spool_result = spool_->start();
         if (!spool_result.ok()) {
@@ -408,8 +410,30 @@ OpResult App::start_business(std::string& error) {
         }
     }
 
-    if (capture_) {
-        return OpResult::success();  // 防御性幂等：不应发生
+    std::lock_guard<std::mutex> guard(business_action_mutex_);
+    if (stopping_.load(std::memory_order_relaxed)) {
+        // spool.start() 在锁外完成，这里可能恰逢 shutdown 已走过 spool.stop()；
+        // 再收尾一次，避免恢复动作在停机过程中留下运行中的 worker。
+        if (spool_) {
+            spool_->stop();
+        }
+        error = "probe is stopping";
+        return OpResult::failure(OpStatus::kInternal, error);
+    }
+    if (capture_ || capture_opened_ || capture_thread_.joinable()) {
+        // 不应发生：残留 capture 实例/已打开标记/线程说明上一次动作没有走完停止
+        // 路径。不得把它当作“已恢复成功”；先按停止路径 quiesce/close/join，再重建。
+        logger_.log(LogLevel::kWarn,
+                    "business: stale capture found before restart; stopping it first");
+        stop_capture_locked();
+    }
+    if (dispatch_) {
+        // C 态停业务时 dispatch 已 quiesce；恢复时重新打开发送 socket/线程。
+        const OpResult dispatch_result = dispatch_->start();
+        if (!dispatch_result.ok()) {
+            error = "dispatch start failed: " + dispatch_result.message;
+            return OpResult::failure(OpStatus::kInternal, error);
+        }
     }
     // Capture::stop() 会置位内部 stop_requested_，open() 不会清除，因此恢复时
     // 必须新建实例而不是复用旧对象。
@@ -486,7 +510,7 @@ void App::start_business_monitor() {
                 }
                 lock.unlock();
                 try {
-                    business_controller_->poll(now_epoch_ms());
+                    business_controller_->poll();
                 } catch (const std::exception& ex) {
                     try {
                         logger_.log(LogLevel::kError,
@@ -513,9 +537,13 @@ void App::start_business_monitor() {
     }
 }
 
-void App::stop_business_monitor() {
+void App::signal_business_monitor_stop() {
     business_monitor_stop_.store(true, std::memory_order_relaxed);
     business_monitor_cv_.notify_all();
+}
+
+void App::stop_business_monitor() {
+    signal_business_monitor_stop();
     if (business_monitor_thread_.joinable()) {
         business_monitor_thread_.join();
     }
@@ -562,18 +590,22 @@ void App::shutdown() {
     shutdown_done_ = true;
     stopping_.store(true, std::memory_order_relaxed);
 
-    // 先停监控线程：保证之后不会再有业务动作并发操作 capture/spool。
-    stop_business_monitor();
+    // 先只发停止信号、暂不 join 监控线程：监控线程可能正卡在业务动作里
+    // （例如 spool 目录扫描）。先停 capture/dispatch/spool（spool.stop() 会
+    // 取消进行中的扫描），监控线程看到 stopping_ 后退出，再 join，避免 SIGTERM
+    // 被长扫描拖住。
+    signal_business_monitor_stop();
     {
         std::lock_guard<std::mutex> guard(business_action_mutex_);
         stop_capture_locked();
+        if (dispatch_) {
+            dispatch_->stop();
+        }
         if (spool_) {
             spool_->stop();
         }
     }
-    if (dispatch_) {
-        dispatch_->stop();
-    }
+    stop_business_monitor();
     if (api_) {
         api_->stop();
     }

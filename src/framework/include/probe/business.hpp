@@ -16,6 +16,7 @@
 // 重启 spool、重建 capture 线程）。控制器本身不直接触碰模块，便于单测。
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -97,6 +98,11 @@ struct BusinessControlOptions {
     std::uint32_t poll_interval_ms = 500;
     // capture open 失败后的重试间隔，避免忙循环。
     std::uint32_t retry_interval_ms = 5000;
+    // 时间源（不是配置项，供测试注入；为空时用系统时钟）：
+    //  - epoch_ms：Unix epoch 毫秒，用于 since_ms 与日志；
+    //  - monotonic_ms：单调毫秒，用于重试计时与恢复耗时（不受 NTP 调时影响）。
+    std::function<std::int64_t()> epoch_ms;
+    std::function<std::int64_t()> monotonic_ms;
 };
 
 class BusinessController {
@@ -108,10 +114,10 @@ public:
 
     // 启动时读取一次状态并决定初始状态：fresh C + 控制启用 → 以 stopped 启动
     // （不建 capture，只把 spool 收尾到 stopped）；否则正常启动业务。
-    void initialize(std::int64_t now_ms);
+    void initialize();
 
     // 轮询一次：读取状态文件并驱动状态机。只有 fresh A/C 才动作。
-    void poll(std::int64_t now_ms);
+    void poll();
 
     BusinessStatus status() const;
 
@@ -121,13 +127,14 @@ public:
     std::uint32_t poll_interval_ms() const noexcept { return options_.poll_interval_ms; }
 
 private:
-    void start_locked(std::int64_t now_ms);
-    void stop_locked(std::int64_t now_ms, const std::string& reason);
-    void transition_locked(std::int64_t now_ms, BusinessState state,
-                           CaptureRuntimeState capture, const std::string& reason,
-                           const std::string& last_error);
+    void start_locked();
+    void stop_locked(const std::string& reason);
+    void transition_locked(BusinessState state, CaptureRuntimeState capture,
+                           const std::string& reason, const std::string& last_error);
     void note_error_locked(const std::string& message, CaptureRuntimeState capture);
     void publish_locked();
+    std::int64_t epoch_ms() const;
+    std::int64_t monotonic_ms() const;
 
     ConnectorStateConfig config_;
     BusinessControlOptions options_;
@@ -137,9 +144,11 @@ private:
 
     mutable std::mutex mutex_;
     BusinessStatus status_;
-    // stopped 的进入时间；跨越 starting 内的多次 open 重试，成功时用于记录恢复耗时。
-    std::int64_t recovery_started_ms_ = 0;
-    std::int64_t next_retry_ms_ = 0;
+    // stopped 动作完成（进入 stopped）的单调时间；跨越 starting 内的多次 open
+    // 重试，成功时用于记录恢复耗时。0 表示没有可计量的 stopped 起点。
+    std::int64_t recovery_started_mono_ms_ = 0;
+    // 下一次 open 重试的单调时间点（不受系统时间调整影响）。
+    std::int64_t next_retry_mono_ms_ = 0;
 };
 
 }  // namespace probe

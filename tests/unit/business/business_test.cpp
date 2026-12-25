@@ -1,13 +1,15 @@
 // BusinessController 单元测试（FEAT-06b）。
 //
 // 状态文件走真实读取路径（与 API 共用 probe/connector_state.cpp 的观测实现），
-// 停/恢复动作用 FakeActions 记录；不启动真实 capture/spool，不需要 root。
+// 停/恢复动作用 FakeActions 记录；时钟通过 BusinessControlOptions 注入（epoch 供
+// since_ms，monotonic 供重试/恢复耗时）。不启动真实 capture/spool，不需要 root。
 
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -106,6 +108,9 @@ public:
 struct FakeActions final : public probe::IBusinessActions {
     probe::OpResult stop_business(std::string& error) override {
         ++stop_calls;
+        if (on_stop) {
+            on_stop();
+        }
         if (!stop_ok) {
             error = stop_error;
             return probe::OpResult::failure(probe::OpStatus::kInternal, stop_error);
@@ -115,6 +120,9 @@ struct FakeActions final : public probe::IBusinessActions {
 
     probe::OpResult start_business(std::string& error) override {
         ++start_calls;
+        if (on_start) {
+            on_start();
+        }
         if (!start_ok) {
             error = start_error;
             return probe::OpResult::failure(probe::OpStatus::kInternal, start_error);
@@ -128,6 +136,9 @@ struct FakeActions final : public probe::IBusinessActions {
     bool stop_ok = true;
     std::string start_error = "capture open failed: boom";
     std::string stop_error = "spool stop failed";
+    // 模拟动作耗时：测试里推进注入的 epoch/monotonic 时钟。
+    std::function<void()> on_start;
+    std::function<void()> on_stop;
 };
 
 std::int64_t monotonic_ms() {
@@ -164,6 +175,8 @@ struct Harness {
     ~Harness() { remove_state(); }
 
     probe::BusinessController& make(probe::BusinessControlOptions options = {}) {
+        options.epoch_ms = [this]() { return clock.epoch; };
+        options.monotonic_ms = [this]() { return clock.mono; };
         controller = std::make_unique<probe::BusinessController>(
             config, options, stats, logger, actions);
         return *controller;
@@ -199,10 +212,18 @@ struct Harness {
         std::filesystem::remove(path, ec);
     }
 
+    // 注入时钟：epoch 用于 since_ms/日志，mono 用于重试/恢复耗时。测试可分别推进，
+    // 以验证重试不受系统时间跳变影响。
+    struct FakeClock {
+        std::int64_t epoch = 1000;
+        std::int64_t mono = 1000;
+    };
+
     std::string path;
     RecordingLogger logger;
     RecordingStats stats;
     FakeActions actions;
+    FakeClock clock;
     probe::ConnectorStateConfig config;
     std::unique_ptr<probe::BusinessController> controller;
 };
@@ -210,8 +231,9 @@ struct Harness {
 // 启动时没有 connector 状态文件：不得误停业务，正常启动。
 void test_startup_without_state_file_starts_business() {
     Harness harness;
+    harness.clock = Harness::FakeClock{1000, 1000};
     probe::BusinessController& controller = harness.make();
-    controller.initialize(1000);
+    controller.initialize();
 
     CHECK_EQ(harness.actions.start_calls, 1);
     CHECK_EQ(harness.actions.stop_calls, 0);
@@ -227,7 +249,8 @@ void test_startup_without_state_file_starts_business() {
     CHECK_EQ(controller.poll_interval_ms(), static_cast<std::uint32_t>(500));
 
     // 文件仍然缺失：unknown/unavailable 不驱动任何动作。
-    controller.poll(1500);
+    harness.clock = Harness::FakeClock{1500, 1500};
+    controller.poll();
     CHECK_EQ(harness.actions.start_calls, 1);
     CHECK_EQ(harness.actions.stop_calls, 0);
 }
@@ -235,9 +258,10 @@ void test_startup_without_state_file_starts_business() {
 // 启动即 fresh C：以 stopped 启动，不创建 capture、不启动 spool。
 void test_startup_fresh_c_starts_stopped() {
     Harness harness;
+    harness.clock = Harness::FakeClock{2000, 2000};
     harness.write_fresh("C", "kafka down");
     probe::BusinessController& controller = harness.make();
-    controller.initialize(2000);
+    controller.initialize();
 
     CHECK_EQ(harness.actions.start_calls, 0);
     CHECK_EQ(harness.actions.stop_calls, 1);
@@ -249,16 +273,18 @@ void test_startup_fresh_c_starts_stopped() {
     CHECK_TRUE(harness.logger.has("fresh connector C"));
 
     // 仍然 fresh C：已停止，不重复 stop（幂等）。
-    controller.poll(2500);
+    harness.clock = Harness::FakeClock{2500, 2500};
+    controller.poll();
     CHECK_EQ(harness.actions.stop_calls, 1);
 }
 
 // 启动 fresh A：正常启动。
 void test_startup_fresh_a_starts_business() {
     Harness harness;
+    harness.clock = Harness::FakeClock{3000, 3000};
     harness.write_fresh("A");
     probe::BusinessController& controller = harness.make();
-    controller.initialize(3000);
+    controller.initialize();
 
     CHECK_EQ(harness.actions.start_calls, 1);
     CHECK_EQ(harness.actions.stop_calls, 0);
@@ -271,7 +297,7 @@ void test_startup_untrusted_c_does_not_stop() {
         Harness harness;
         harness.write_stale("C");
         probe::BusinessController& controller = harness.make();
-        controller.initialize(4000);
+        controller.initialize();
         CHECK_EQ(harness.actions.start_calls, 1);
         CHECK_EQ(harness.actions.stop_calls, 0);
         CHECK_TRUE(controller.status().state == probe::BusinessState::kRunning);
@@ -280,7 +306,7 @@ void test_startup_untrusted_c_does_not_stop() {
         Harness harness;
         harness.write_raw("not-json");
         probe::BusinessController& controller = harness.make();
-        controller.initialize(5000);
+        controller.initialize();
         CHECK_EQ(harness.actions.start_calls, 1);
         CHECK_EQ(harness.actions.stop_calls, 0);
     }
@@ -288,7 +314,7 @@ void test_startup_untrusted_c_does_not_stop() {
         Harness harness;
         harness.write("C", monotonic_ms() + 60000);
         probe::BusinessController& controller = harness.make();
-        controller.initialize(6000);
+        controller.initialize();
         CHECK_EQ(harness.actions.start_calls, 1);
         CHECK_EQ(harness.actions.stop_calls, 0);
     }
@@ -301,12 +327,12 @@ void test_control_disabled_never_acts() {
         harness.config.control_business = false;
         harness.write_fresh("C");
         probe::BusinessController& controller = harness.make();
-        controller.initialize(7000);
+        controller.initialize();
         CHECK_EQ(harness.actions.start_calls, 1);  // 正常启动
         CHECK_EQ(harness.actions.stop_calls, 0);
         CHECK_FALSE(controller.status().control_enabled);
 
-        controller.poll(7500);
+        controller.poll();
         CHECK_EQ(harness.actions.stop_calls, 0);
         CHECK_TRUE(controller.status().state == probe::BusinessState::kRunning);
     }
@@ -315,11 +341,11 @@ void test_control_disabled_never_acts() {
         harness.config.enabled = false;
         harness.write_fresh("C");
         probe::BusinessController& controller = harness.make();
-        controller.initialize(8000);
+        controller.initialize();
         CHECK_EQ(harness.actions.start_calls, 1);
         CHECK_EQ(harness.actions.stop_calls, 0);
         CHECK_FALSE(controller.status().control_enabled);
-        controller.poll(8500);
+        controller.poll();
         CHECK_EQ(harness.actions.stop_calls, 0);
     }
 }
@@ -327,46 +353,53 @@ void test_control_disabled_never_acts() {
 // 运行中 fresh C：停一次；后续重复 C 不重复停。
 void test_fresh_c_stops_running_business_once() {
     Harness harness;
+    harness.clock = Harness::FakeClock{9000, 9000};
     probe::BusinessController& controller = harness.make();
-    controller.initialize(9000);
+    controller.initialize();
     CHECK_EQ(harness.actions.start_calls, 1);
 
+    harness.clock = Harness::FakeClock{9500, 9500};
     harness.write_fresh("C");
-    controller.poll(9500);
+    controller.poll();
     CHECK_EQ(harness.actions.stop_calls, 1);
     const probe::BusinessStatus status = controller.status();
     CHECK_TRUE(status.state == probe::BusinessState::kStopped);
     CHECK_TRUE(status.capture_state == probe::CaptureRuntimeState::kStopped);
     CHECK_EQ(status.reason, std::string("kafka_unavailable"));
+    CHECK_EQ(status.since_ms, static_cast<std::int64_t>(9500));
 
+    harness.clock = Harness::FakeClock{10000, 10000};
     harness.write_fresh("C");
-    controller.poll(10000);
+    controller.poll();
     CHECK_EQ(harness.actions.stop_calls, 1);
 }
 
-// stopped + unknown/stale：保持 stopped；只有 fresh A 才恢复。
+// stopped + unknown/stale：保持 stopped；只有 fresh A 才恢复。恢复耗时用单调时钟。
 void test_stopped_requires_fresh_a_to_resume() {
     Harness harness;
+    harness.clock = Harness::FakeClock{11000, 11000};
     harness.write_fresh("C");
     probe::BusinessController& controller = harness.make();
-    controller.initialize(11000);
+    controller.initialize();
     CHECK_TRUE(controller.status().state == probe::BusinessState::kStopped);
 
+    harness.clock = Harness::FakeClock{11500, 11500};
     harness.write_stale("A");
-    controller.poll(11500);
+    controller.poll();
     CHECK_EQ(harness.actions.start_calls, 0);
 
     harness.write_raw("{broken");
-    controller.poll(12000);
+    controller.poll();
     CHECK_EQ(harness.actions.start_calls, 0);
 
     harness.remove_state();
-    controller.poll(12500);
+    controller.poll();
     CHECK_EQ(harness.actions.start_calls, 0);
     CHECK_TRUE(controller.status().state == probe::BusinessState::kStopped);
 
+    harness.clock = Harness::FakeClock{13000, 13000};
     harness.write_fresh("A");
-    controller.poll(13000);
+    controller.poll();
     CHECK_EQ(harness.actions.start_calls, 1);
     const probe::BusinessStatus status = controller.status();
     CHECK_TRUE(status.state == probe::BusinessState::kRunning);
@@ -376,15 +409,17 @@ void test_stopped_requires_fresh_a_to_resume() {
     CHECK_TRUE(harness.logger.has("recovered after 2000 ms"));
 }
 
-// capture open 失败：进入 starting + last_error，按 retry_interval 重试；
-// 重试期间 unknown/stale 不触发额外尝试，成功恢复后清空 last_error。
+// capture open 失败：进入 starting + last_error，按 retry_interval 重试（单调时钟，
+// 不受系统时间跳变影响）；重试期间 unknown/stale 不触发额外尝试，成功恢复后清空
+// last_error，since_ms 反映动作完成时刻。
 void test_start_failure_retries_and_recovers() {
     Harness harness;
+    harness.clock = Harness::FakeClock{20000, 20000};
     harness.actions.start_ok = false;
     probe::BusinessControlOptions options;
     options.retry_interval_ms = 1000;
     probe::BusinessController& controller = harness.make(options);
-    controller.initialize(20000);
+    controller.initialize();
     CHECK_EQ(harness.actions.start_calls, 1);
     probe::BusinessStatus status = controller.status();
     CHECK_TRUE(status.state == probe::BusinessState::kStarting);
@@ -393,69 +428,116 @@ void test_start_failure_retries_and_recovers() {
     CHECK_EQ(status.since_ms, static_cast<std::int64_t>(20000));
 
     harness.write_fresh("A");
-    controller.poll(20500);  // 未到重试时间
+    // epoch 大幅跳变、单调时钟未到重试点：不得重试（重试计时用 monotonic）。
+    harness.clock = Harness::FakeClock{120000, 20500};
+    controller.poll();
     CHECK_EQ(harness.actions.start_calls, 1);
     // 失败重试不刷新 since_ms。
     CHECK_EQ(controller.status().since_ms, static_cast<std::int64_t>(20000));
 
-    controller.poll(21000);  // 到达重试时间，仍失败
+    // 到达单调重试点，仍失败；下一次重试点按动作完成后的单调时间计算。
+    harness.clock = Harness::FakeClock{120000, 21000};
+    controller.poll();
     CHECK_EQ(harness.actions.start_calls, 2);
     CHECK_TRUE(controller.status().state == probe::BusinessState::kStarting);
 
     harness.actions.start_ok = true;
-    controller.poll(22000);
+    harness.clock = Harness::FakeClock{121000, 22000};
+    controller.poll();
     CHECK_EQ(harness.actions.start_calls, 3);
     status = controller.status();
     CHECK_TRUE(status.state == probe::BusinessState::kRunning);
     CHECK_TRUE(status.capture_state == probe::CaptureRuntimeState::kRunning);
     CHECK_TRUE(status.last_error.empty());
+    // since_ms 用动作完成后的 epoch（不是 poll 入口的 epoch）。
+    CHECK_EQ(status.since_ms, static_cast<std::int64_t>(121000));
 }
 
 // starting 期间 fresh C：立即停止（恢复被 Kafka 故障打断）。
 void test_fresh_c_during_starting_stops() {
     Harness harness;
+    harness.clock = Harness::FakeClock{30000, 30000};
     harness.actions.start_ok = false;
     probe::BusinessController& controller = harness.make();
-    controller.initialize(30000);
+    controller.initialize();
     CHECK_TRUE(controller.status().state == probe::BusinessState::kStarting);
 
+    harness.clock = Harness::FakeClock{30500, 30500};
     harness.write_fresh("C");
-    controller.poll(30500);
+    controller.poll();
     CHECK_EQ(harness.actions.stop_calls, 1);
     CHECK_TRUE(controller.status().state == probe::BusinessState::kStopped);
+    CHECK_EQ(controller.status().since_ms, static_cast<std::int64_t>(30500));
 }
 
 // 停止动作异常仍必须落到 stopped，并把原因放进 last_error。
 void test_stop_failure_reports_error_but_stays_stopped() {
     Harness harness;
+    harness.clock = Harness::FakeClock{40000, 40000};
     harness.actions.stop_ok = false;
     probe::BusinessController& controller = harness.make();
-    controller.initialize(40000);
+    controller.initialize();
     CHECK_TRUE(controller.status().state == probe::BusinessState::kRunning);
 
+    harness.clock = Harness::FakeClock{40500, 40500};
     harness.write_fresh("C");
-    controller.poll(40500);
+    controller.poll();
     const probe::BusinessStatus status = controller.status();
     CHECK_TRUE(status.state == probe::BusinessState::kStopped);
     CHECK_EQ(status.reason, std::string("kafka_unavailable"));
     CHECK_EQ(status.last_error, std::string("spool stop failed"));
 }
 
+// 动作耗时：since_ms 与恢复耗时都以“动作完成时刻”为准（P2-2），恢复耗时用单调时钟。
+void test_action_completion_time_drives_since_and_recovery() {
+    Harness harness;
+    harness.clock = Harness::FakeClock{1000, 1000};
+    harness.actions.on_start = [&harness]() {
+        harness.clock.epoch += 700;
+        harness.clock.mono += 700;
+    };
+    probe::BusinessController& controller = harness.make();
+    controller.initialize();
+    CHECK_EQ(controller.status().since_ms, static_cast<std::int64_t>(1700));
+    CHECK_TRUE(controller.status().state == probe::BusinessState::kRunning);
+
+    harness.clock = Harness::FakeClock{2000, 2000};
+    harness.actions.on_stop = [&harness]() {
+        harness.clock.epoch += 700;
+        harness.clock.mono += 700;
+    };
+    harness.write_fresh("C");
+    controller.poll();
+    CHECK_EQ(controller.status().since_ms, static_cast<std::int64_t>(2700));
+    CHECK_TRUE(controller.status().state == probe::BusinessState::kStopped);
+
+    harness.clock = Harness::FakeClock{3000, 3000};
+    harness.write_fresh("A");
+    controller.poll();
+    CHECK_EQ(controller.status().since_ms, static_cast<std::int64_t>(3700));
+    CHECK_TRUE(controller.status().state == probe::BusinessState::kRunning);
+    // stopped 完成于单调 2700，start 完成于单调 3700。
+    CHECK_TRUE(harness.logger.has("recovered after 1000 ms"));
+}
+
 // 状态每次变化/失败更新都会发布给 IStats（API 读快照即可看到）。
 void test_status_published_to_stats() {
     Harness harness;
+    harness.clock = Harness::FakeClock{50000, 50000};
     probe::BusinessController& controller = harness.make();
-    controller.initialize(50000);
+    controller.initialize();
     CHECK_TRUE(harness.stats.publish_count >= 2);  // starting + running
     CHECK_TRUE(harness.stats.published.state == probe::BusinessState::kRunning);
 
+    harness.clock = Harness::FakeClock{50500, 50500};
     harness.write_fresh("C");
-    controller.poll(50500);
+    controller.poll();
     CHECK_TRUE(harness.stats.published.state == probe::BusinessState::kStopped);
     CHECK_EQ(harness.stats.published.reason, std::string("kafka_unavailable"));
     const probe::StatsSnapshot snapshot = harness.stats.snapshot();
     CHECK_TRUE(snapshot.business.state == probe::BusinessState::kStopped);
     CHECK_TRUE(snapshot.business.capture_state == probe::CaptureRuntimeState::kStopped);
+    CHECK_EQ(snapshot.business.since_ms, static_cast<std::int64_t>(50500));
 }
 
 }  // namespace
@@ -471,6 +553,7 @@ int main() {
     test_start_failure_retries_and_recovers();
     test_fresh_c_during_starting_stops();
     test_stop_failure_reports_error_but_stays_stopped();
+    test_action_completion_time_drives_since_and_recovery();
     test_status_published_to_stats();
 
     if (g_failures != 0) {
