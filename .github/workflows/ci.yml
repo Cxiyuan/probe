@@ -381,10 +381,60 @@ jobs:
           test "$(grep -c '^alert ' docker/suricata/rules/probe.rules)" = "1"
           test "$(sha256sum docker/suricata/rules/probe.rules | awk '{print $1}')" = \
             "${ET_OPEN_SUBSET_SHA256}"
+          # provenance 固定值必须是非空、非零的 SHA-256/digest；源码 tarball 与
+          # amd64 manifest digest 会在后续步骤对上游重验（ET 整包每日滚动，
+          # 只记录检索时快照，不重验整包）。
+          for value in "${SURICATA_SOURCE_TARBALL_SHA256}" \
+                       "${ET_OPEN_PACKAGE_SHA256}" \
+                       "${ET_OPEN_SUBSET_SHA256}"; do
+            if ! [[ "${value}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "invalid sha256 pin: ${value}" >&2
+              exit 1
+            fi
+          done
+          for value in "${BASE_IMAGE_INDEX_DIGEST}" "${BASE_IMAGE_AMD64_DIGEST}"; do
+            if ! [[ "${value}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "invalid image digest pin: ${value}" >&2
+              exit 1
+            fi
+          done
           if grep -rqE 'latest|:8\.0[^.8]' docker/suricata/Dockerfile; then
             echo "floating image reference is forbidden" >&2
             exit 1
           fi
+      - name: Verify Suricata source tarball checksum
+        run: |
+          set -euo pipefail
+          set -a
+          # shellcheck disable=SC1091
+          source docker/suricata/versions.env
+          set +a
+          archive="${RUNNER_TEMP}/suricata-source.tar.gz"
+          # 官方站点经 CDN 分发但可能限速：断点续传 + 重试，最终用 sha256 验证完整文件。
+          for attempt in 1 2 3; do
+            if curl -fsSL --max-time 300 -C - -o "${archive}" \
+                 "${SURICATA_SOURCE_TARBALL_URL}"; then
+              break
+            fi
+            echo "source tarball download attempt ${attempt} incomplete; resuming" >&2
+            sleep 5
+          done
+          test -s "${archive}"
+          echo "${SURICATA_SOURCE_TARBALL_SHA256}  ${archive}" | sha256sum -c -
+      - name: Verify base image linux/amd64 manifest digest
+        run: |
+          set -euo pipefail
+          set -a
+          # shellcheck disable=SC1091
+          source docker/suricata/versions.env
+          set +a
+          manifest="$(docker buildx imagetools inspect "${BASE_IMAGE}" \
+            --format '{{json .Manifest}}')"
+          actual="$(jq -r '.manifests[]
+            | select(.platform.os == "linux" and .platform.architecture == "amd64")
+            | .digest' <<<"${manifest}")"
+          echo "linux/amd64 manifest digest: ${actual}"
+          test "${actual}" = "${BASE_IMAGE_AMD64_DIGEST}"
       - name: Build image
         run: |
           set -euo pipefail
@@ -498,6 +548,25 @@ jobs:
             exit 1
           fi
           test "$(docker inspect -f '{{.State.Running}}' "${name}")" = "true"
+          # HEALTHCHECK 必须真实变为 healthy（start-period 20s + interval 30s）；
+          # 只断言进程存活不够，直接读 Docker 的健康状态。
+          status=""
+          for _ in $(seq 1 24); do
+            status="$(docker inspect -f \
+              '{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}' \
+              "${name}" 2>/dev/null || echo missing)"
+            if [ "${status}" = "healthy" ]; then
+              break
+            fi
+            sleep 5
+          done
+          if [ "${status}" != "healthy" ]; then
+            echo "container health status: ${status}" >&2
+            docker inspect -f '{{json .State.Health}}' "${name}" 2>&1 || true
+            docker logs "${name}" 2>&1 || true
+            exit 1
+          fi
+          echo "container health status: healthy"
           # SIGUSR2 到 PID1，由 entrypoint 转发给 Suricata；规则重载必须完成。
           docker kill -s USR2 "${name}"
           for _ in $(seq 1 40); do

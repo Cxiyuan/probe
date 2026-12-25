@@ -20,10 +20,12 @@ Measured phases (results written to <work>/measurements.json):
 Alert→file association uses the unique client port per generated flow, never
 pcap_filename: Suricata's EVE pcap_filename comes from a process-global that the
 pcap reader thread overwrites when it starts the next file, so alerts emitted by
-a lagging detect thread are stamped with a later file (E3 measured 2001 alerts
-over 994 distinct filenames). flow_id is also not stable across restarts
-(flow_config.hash_rand = RandomGet() per process), so replay dedup tests compare
-5-tuples.
+a lagging detect thread are stamped with a later file. The count of distinct
+pcap_filename values varies with scheduling (and values may be empty); every run
+records its own numbers in measurements.json ("attribution"). flow_id is also
+not stable across restarts (flow_config.hash_rand = RandomGet() per process), so
+replay dedup tests compare 5-tuples and assert flow_id does not repeat for the
+same flow.
 """
 
 from __future__ import annotations
@@ -394,6 +396,8 @@ class E2E:
             "artifacts": {},
         }
         self.server: EveServer | None = None
+        # 已被替换/停止的 EveServer 收到的事件（重启阶段要和所有历史 flow 比对）。
+        self.history_events: list[dict] = []
         self.container_started = False
         self.bulk_ports: list[int] = []
         self._server_phase = 0
@@ -418,8 +422,14 @@ class E2E:
         os.chmod(self.log_dir, 0o750)
         os.chmod(self.out_dir, 0o755)
 
+    def _archive_events(self) -> None:
+        """Replace/stop 前保存已收到的事件，供重启阶段跨 server 实例比对。"""
+        if self.server is not None:
+            self.history_events.extend(self.server.events())
+
     def new_server(self, rcvbuf: int = 2048) -> EveServer:
         if self.server is not None:
+            self._archive_events()
             self.server.stop()
         self._server_phase += 1
         self.server = EveServer(
@@ -432,6 +442,7 @@ class E2E:
 
     def stop_server(self) -> None:
         if self.server is not None:
+            self._archive_events()
             self.server.stop()
             self.server = None
 
@@ -496,9 +507,10 @@ class E2E:
 
         不能用 pcap_filename 关联文件：EVE 的 pcap_filename 来自 Suricata 的全局
         `pcap_filename`，由 pcap reader 线程在开始读下一个文件时覆盖；检测线程
-        滞后时，告警会被标成“当前正在读的文件”。E3 实测 2001 条告警只有 994 个
-        不同文件名（每个 flow 仅一次）。文件→告警的可靠关联是唯一 5 元组，本
-        harness 用每文件唯一的 client port 代替。
+        滞后时，告警会被标成“当前正在读的文件”，也可能为空。不同 run 的不同文件名
+        计数随调度波动，具体数值以该 run 的 measurements.json 为准（键
+        "attribution"）。文件→告警的可靠关联是唯一 5 元组，本 harness 用每文件
+        唯一的 client port 代替。
         """
         if event.get("event_type") != "alert":
             raise AssertionError(f"unexpected event_type: {event}")
@@ -531,9 +543,13 @@ class E2E:
     def attribution_stats(self) -> dict:
         """记录 pcap_filename 归因情况（Suricata 全局文件名的实测证据）。"""
         events = self.server.events() if self.server else []
-        names = {str(event.get("pcap_filename", "")).rsplit("/", 1)[-1]
-                 for event in events}
-        return {"events": len(events), "distinct_pcap_filenames": len(names)}
+        names = [str(event.get("pcap_filename", "")).rsplit("/", 1)[-1]
+                 for event in events]
+        return {
+            "events": len(events),
+            "distinct_pcap_filenames": len(set(names)),
+            "empty_pcap_filename": sum(1 for name in names if not name),
+        }
 
     def wait_alert(self, port: int, timeout: float, description: str) -> dict:
         if self.server is None:
@@ -754,10 +770,15 @@ class E2E:
             raise AssertionError(
                 f"ready files {len(expected_files)} != expected ports "
                 f"{len(expected_ports)}")
+        current_events = self.server.events() if self.server else []
+        # 跨 server 实例：bulk/E4 事件在已被替换的 server 中，重启前统一并入比对。
+        before_events = list(self.history_events) + current_events
         before = self.port_counts()
         before_total = sum(before.get(port, 0) for port in expected_ports)
         stop = self.stop_container()
-        if stop["exit_code"] not in (0, 143):
+        # DESIGN 声称 SIGTERM 后容器正常退出（0）；143 说明信号未被 entrypoint
+        # 转发/处理，是缺陷而不是可接受结果。
+        if stop["exit_code"] != 0:
             raise AssertionError(f"unexpected exit code on SIGTERM: {stop}")
         self.start_container()
         self.assert_alive("restart")
@@ -776,6 +797,32 @@ class E2E:
                     f"restart replay delta for port {port}: {delta} (expected 1)")
         if self.alerts_for_port(40099):
             raise AssertionError(".part file processed after restart")
+        # flow_id 每进程随机（flow_config.hash_rand = RandomGet()）：重放产生的同一
+        # flow 必须拿到新的 flow_id，重放前后同一 5 元组的 flow_id 不得相同。
+        # EveServer 事件只追加不修改，用重启前该实例的事件数切出重放事件。
+        replay_events = (self.server.events() if self.server else [])[len(current_events):]
+        ports = set(expected_ports)
+
+        def port_flow_ids(events: list[dict]) -> dict[int, object]:
+            mapping = {}
+            for event in events:
+                port = event.get("src_port")
+                if (event.get("src_ip") == CLIENT_IP and port in ports
+                        and event.get("flow_id") is not None):
+                    mapping[port] = event.get("flow_id")
+            return mapping
+
+        before_flows = port_flow_ids(before_events)
+        replay_flows = port_flow_ids(replay_events)
+        shared_ports = set(before_flows) & set(replay_flows)
+        if not shared_ports:
+            raise AssertionError("no flow present on both sides of the restart")
+        reused = sorted(
+            port for port in shared_ports
+            if before_flows[port] == replay_flows[port])
+        if reused:
+            raise AssertionError(
+                f"flow_id was reused across restart for ports {reused[:5]}")
         self.assert_all_alert_only()
         self.results["phases"]["restart_replay"] = {
             "ready_files": len(expected_files),
@@ -784,6 +831,8 @@ class E2E:
             "duplicates_per_file": 1,
             "stop": stop,
             "recovered_reader_outage_file": after.get(42001, 0) == 1,
+            "flow_id_zero_overlap": True,
+            "flow_id_compared_ports": len(shared_ports),
             "attribution": self.attribution_stats(),
         }
 
