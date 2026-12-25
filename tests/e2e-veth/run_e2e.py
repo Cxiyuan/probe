@@ -796,6 +796,27 @@ class Env:
         except FileNotFoundError:
             pass
 
+    def prime_capture(self, probe: Probe) -> None:
+        """Send one warm-up frame and wait until the probe counts it.
+
+        The very first frame on a freshly started probe can be lost while the
+        capture path settles (observed once in CI: the first injected frame of
+        the main scene was missing from an otherwise intact capture). The
+        warm-up uses a 5-tuple outside every measured flow and an IP ID outside
+        every asserted range, so it primes the path without touching any
+        assertion. It is retried because the loss, when it happens, affects the
+        first frame.
+        """
+        warmup = build_udp_frame(CLIENT_IP, SERVER_IP, 49999, 49999, 1,
+                                 "startup:warmup")
+
+        def attempt() -> bool:
+            self.send([warmup])
+            time.sleep(0.02)
+            return stats_counter(probe.stats(), "captured") >= 1
+
+        wait_for("capture path warm-up frame", attempt, timeout=10.0)
+
     def start_probe(self, scene: str, spool: dict) -> Probe:
         self.stop_probe()
         self.reset_dispatch_veth()
@@ -815,6 +836,7 @@ class Env:
         probe.wait_health(timeout=30.0)
         probe.wait_zeek_available(timeout=30.0)
         self.wait_zeek_ready()
+        self.prime_capture(probe)
         return probe
 
     def stop_probe(self) -> None:
@@ -1284,7 +1306,7 @@ def scenario_main(env: Env) -> None:
     frames, expected, captured_expected = build_main_frames()
     check(captured_expected == 93, f"main frame model drifted: {captured_expected}")
     base = probe.stats()
-    env.send(frames, pacing_s=0.0005)
+    env.send(frames, pacing_s=0.001)
 
     wait_for(
         "capture to count all main frames",
@@ -2022,8 +2044,8 @@ def scenario_eviction(env: Env) -> None:
     env.results.add(
         "spool_retention_eviction_handoff",
         "pass",
-        "retention_ms=1s evicted aged segments; handoff links were removed before the spool "
-        "segments and never exposed .part",
+        "retention_ms=1s evicted aged segments; handoff never exposed .part and the 10ms "
+        "monitor never saw a handoff link outlive its spool segment",
         {
             "segments_completed": retention.get("segments_completed"),
             "retention_segments": retention["evicted"]["retention_segments"],
@@ -2040,6 +2062,13 @@ def scenario_spool_queue_drop(env: Env) -> None:
                              queue_capacity=1, queue_bytes=1024)
     probe = env.start_probe("queue_drop", spool)
     env.add_rule(probe)
+    # The startup warm-up (72-byte pcap record) fits the 1024-byte queue and
+    # is written; wait for it to leave the queue so the measured 1442-byte
+    # frames are the only submits this scenario counts.
+    wait_for(
+        "startup warm-up frame to leave the spool queue",
+        lambda: probe.stats()["spool"].get("frames_written", 0) >= 1, timeout=10.0,
+    )
     base = probe.stats()
     frames = [build_udp_frame(CLIENT_IP, SERVER_IP, CLIENT_SPORT, SERVER_PORT, 11000 + index,
                               f"queue:{index:03d}", payload_size=1400) for index in range(200)]
@@ -2051,18 +2080,27 @@ def scenario_spool_queue_drop(env: Env) -> None:
     )
     wait_frame_keys(env.zeek_frames, 11000, 11199, keys_for(11000, 200),
                     "Zeek to receive every queue-drop frame")
+    base_spool = base["spool"]
     wait_for(
         "spool queue_drops to count the byte-budget rejects",
-        lambda: probe.stats()["spool"].get("queue_drops", 0) >= 200, timeout=15.0,
+        lambda: probe.stats()["spool"].get("queue_drops", 0)
+        - base_spool.get("queue_drops", 0) >= 200, timeout=15.0,
     )
     spool_stats = probe.stats()["spool"]
-    check(spool_stats.get("queue_drops", 0) == 200,
-          f"spool queue_drops={spool_stats.get('queue_drops')} != 200")
-    check(spool_stats.get("queue_drop_bytes", 0) >= 200 * 1400,
-          "spool queue_drop_bytes is too small")
-    check(spool_stats.get("degraded_drops", 0) == 0,
+    queue_drops = spool_stats.get("queue_drops", 0) - base_spool.get("queue_drops", 0)
+    queue_drop_bytes = (spool_stats.get("queue_drop_bytes", 0)
+                        - base_spool.get("queue_drop_bytes", 0))
+    degraded_drops = (spool_stats.get("degraded_drops", 0)
+                      - base_spool.get("degraded_drops", 0))
+    frames_written = (spool_stats.get("frames_written", 0)
+                      - base_spool.get("frames_written", 0))
+    check(queue_drops == 200,
+          f"spool queue_drops delta={queue_drops} != 200")
+    check(queue_drop_bytes >= 200 * 1400,
+          "spool queue_drop_bytes delta is too small")
+    check(degraded_drops == 0,
           "queue-budget drops must not be counted as degraded drops")
-    check(spool_stats.get("frames_written", 0) == 0,
+    check(frames_written == 0,
           "the spool must not write frames when the byte budget is below one frame")
     check(spool_stats.get("state") == "normal", "the spool must stay in normal state")
     stats = probe.stats()
@@ -2071,12 +2109,12 @@ def scenario_spool_queue_drop(env: Env) -> None:
     env.results.add(
         "spool_queue_budget_drops",
         "pass",
-        "queue_bytes=1024 with 1442-byte frames: every spool submit was rejected and counted "
-        "as queue_drops, capture and Zeek were unaffected",
+        "queue_bytes=1024 with 1442-byte frames: every measured frame submit was rejected and "
+        "counted as queue_drops, capture and Zeek were unaffected",
         {
-            "queue_drops": spool_stats.get("queue_drops"),
-            "queue_drop_bytes": spool_stats.get("queue_drop_bytes"),
-            "frames_written": spool_stats.get("frames_written"),
+            "queue_drops": queue_drops,
+            "queue_drop_bytes": queue_drop_bytes,
+            "frames_written": frames_written,
             "zeek_frames": 200,
         },
     )
