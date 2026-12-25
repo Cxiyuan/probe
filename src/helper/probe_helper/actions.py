@@ -11,6 +11,10 @@
   ``.json`` 一律拒绝。
 * ``config.apply``/``config.rollback`` 不接受 path：正式落点固定 ``CONFIG_TARGET``，
   写入细节见 ``configstore.py``（DESIGN §7）。
+* ``version`` 只读：``probe --version`` 失败/超时不能把动作变成错误，
+  只回 ``probe_version=null`` + ``probe_error``（DESIGN §14.1）。
+* ``upgrade.probe`` 本期是**骨架**：先做入参/路径/校验和/大小校验（错误码可测），
+  全部通过后才回 ``501``；不下载、不替换、不执行 artifact（DESIGN §14）。
 """
 
 from __future__ import annotations
@@ -59,12 +63,25 @@ from .settings import (
     CONFIG_SUFFIX,
     CONFIG_TARGET,
     DRAFTS_DIR,
+    MAX_ARTIFACT_BYTES,
     PROBE_UNIT,
     REVISIONS_DIR,
+    SOCKET_PATH_DEFAULT,
     SYSTEMCTL_BIN,
+    UPDATES_DIR,
+)
+from .upgrade import (
+    resolve_artifact_path,
+    validate_artifact_shape,
+    validate_artifact_size,
+    validate_sha256,
 )
 
 MAX_PATH_CHARS: Final = 4096
+# ``probe --version`` 只取第一行并截断：版本字符串不该能把帧撑大。
+MAX_PROBE_VERSION_CHARS: Final = 200
+# 失败时回传的 stderr 尾部长度（与其它动作的 512 字符一致）。
+_PROBE_ERROR_TAIL_CHARS: Final = 512
 _NO_OPTIONAL_PARAMS: Final[frozenset[str]] = frozenset()
 
 
@@ -112,12 +129,25 @@ def validate_config_path(
     return real
 
 
+def _first_text_line(raw: bytes) -> str:
+    """取子进程 stdout 的第一行非空文本（版本字符串只回一行，且截断）。"""
+
+    text = raw.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped[:MAX_PROBE_VERSION_CHARS]
+    return ""
+
+
 @dataclass(frozen=True)
 class ActionSpec:
     """白名单登记项：``params`` 是允许的键集合，``optional`` 是其中可省略的键。
 
-    ``implemented=False`` 的动作返回 501；目前所有登记动作都已实现，保留字段是
-    为了让“先登记协议、后补实现”的节奏仍然可见。
+    ``implemented=False`` 的动作**最终**返回 501；本期只有 ``upgrade.probe`` 是这种
+    状态，但它在 ``invoke`` 里有自己的分派：先做入参/路径/校验和校验（错误码可测），
+    全部通过后才 501。因此 ``implemented`` 只用作“这个动作现在能不能用”的展示与
+    兜底，不再是一条“看到 false 就直接拒绝”的捷径。
     """
 
     name: str
@@ -171,6 +201,22 @@ SPECS: Final[tuple[ActionSpec, ...]] = (
         description="systemctl restart probe.service（受 HELPER_ALLOW_RESTART 控制）",
     ),
     ActionSpec(
+        name="version",
+        params=frozenset(),
+        implemented=True,
+        description="只读版本清单：helper/probe 版本、probe_bin、socket、动作清单、升级开关",
+    ),
+    ActionSpec(
+        name="upgrade.probe",
+        params=frozenset({"artifact_path", "sha256", "restart"}),
+        implemented=False,
+        optional=frozenset({"restart"}),
+        description=(
+            "升级 probe 二进制：本期只做 artifact 路径/sha256/大小校验，然后固定 501"
+            "（受 HELPER_ALLOW_UPGRADE 控制，DESIGN §14）"
+        ),
+    ),
+    ActionSpec(
         name="ping",
         params=frozenset(),
         implemented=True,
@@ -190,6 +236,10 @@ class Actions:
         probe_bin: str,
         allow_restart: bool = False,
         allow_config_apply: bool = True,
+        allow_upgrade: bool = False,
+        socket_path: str = SOCKET_PATH_DEFAULT,
+        updates_dir: str = UPDATES_DIR,
+        max_artifact_bytes: int = MAX_ARTIFACT_BYTES,
         config_dir: str = CONFIG_DIR,
         config_target: str = CONFIG_TARGET,
         revisions_dir: str = REVISIONS_DIR,
@@ -207,6 +257,10 @@ class Actions:
         self._probe_bin = probe_bin
         self._allow_restart = allow_restart
         self._allow_config_apply = allow_config_apply
+        self._allow_upgrade = allow_upgrade
+        self._socket_path = socket_path
+        self._updates_dir = updates_dir
+        self._max_artifact_bytes = max_artifact_bytes
         self._config_dir = config_dir
         self._timeout_s = subprocess_timeout_s
         self._runner: Runner = run_command if runner is None else runner
@@ -243,8 +297,7 @@ class Actions:
         spec = REGISTRY.get(action)
         if spec is None:
             raise UnknownActionError(f"unknown action {action!r}")
-        if not spec.implemented:
-            raise UnsupportedError(f"action {action!r} is not implemented yet")
+        # 键集合是闭集：多一个键就 400，先于 501（否则“协议已登记”的动作无法校验入参）。
         self._check_params(spec, params)
         if action == "ping":
             return self._ping()
@@ -260,6 +313,14 @@ class Actions:
             return self._config_rollback(params)
         if action == "system.restart_probe":
             return self._restart_probe()
+        if action == "version":
+            return self._version()
+        # ``upgrade.probe`` 本期不落地，但入参/路径/校验和校验是冻结协议的一部分：
+        # 分派进来先做只读校验（错误码可测），全部通过后才 501，绝不在这里 501 了事。
+        if action == "upgrade.probe":
+            return self._upgrade_probe(params)
+        if not spec.implemented:
+            raise UnsupportedError(f"action {action!r} is not implemented yet")
         # 登记了但分派链没覆盖：明确拒绝，绝不兜底调用 restart。
         raise UnsupportedError(f"action {action!r} is registered but has no dispatch branch")
 
@@ -358,6 +419,75 @@ class Actions:
             )
         return {"unit": PROBE_UNIT, "exit_code": exit_code, "stderr_tail": stderr_tail}
 
+    # ---- version（只读） -------------------------------------------------
+
+    def _version(self) -> dict[str, Any]:
+        """只读版本清单：probe 版本查不到时动作**仍然成功**（`probe_error` 带原因）。"""
+
+        probe_version, probe_error = self._probe_version()
+        return {
+            "helper_version": __version__,
+            "probe_bin": self._probe_bin,
+            "probe_version": probe_version,
+            "probe_error": probe_error,
+            "socket": self._socket_path,
+            "actions": list(self.actions),
+            "upgrade_enabled": self._allow_upgrade,
+        }
+
+    def _probe_version(self) -> tuple[str | None, dict[str, str] | None]:
+        """跑固定的 `[probe_bin, "--version"]`；任何失败都回 null + 错误体，不抛。"""
+
+        argv = [self._probe_bin, "--version"]
+        try:
+            completed = self._run(argv, env=subprocess_env())
+        except ProtocolError as exc:
+            # 超时/不可执行都不是 helper 故障：BFF 只展示“版本不可用”。
+            return None, {"code": exc.code, "message": exc.message}
+        stderr_tail = redact_secrets(tail_text(completed.stderr or b""))
+        if completed.returncode != 0:
+            return None, {
+                "code": "upstream_failed",
+                "message": (
+                    f"probe --version exited with {completed.returncode}: "
+                    f"{stderr_tail[-_PROBE_ERROR_TAIL_CHARS:]}"
+                ),
+            }
+        version = _first_text_line(completed.stdout or b"")
+        if not version:
+            return None, {
+                "code": "upstream_failed",
+                "message": "probe --version produced no output",
+            }
+        return version, None
+
+    # ---- upgrade.probe（本期只读校验 + 501） ------------------------------
+
+    def _upgrade_probe(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        """入参/路径/校验和/大小校验 → 固定 501（协议已定、替换待发布产物）。
+
+        顺序是刻意的：先做纯内存形态校验（类型、`sha256` 格式、`restart` 布尔），
+        再判开关，最后才碰文件系统（`realpath`/`stat`）。开关关闭时不 stat 调用方
+        给的路径，避免把“某个 artifact 在不在”当成探测面。
+        """
+
+        artifact_path = validate_artifact_shape(params["artifact_path"])
+        sha256 = validate_sha256(params["sha256"])
+        restart = self._restart_flag(params)
+        if not self._allow_upgrade:
+            raise UnsupportedError(
+                "upgrade.probe is disabled; set HELPER_ALLOW_UPGRADE=1 to enable"
+            )
+        real = resolve_artifact_path(artifact_path, base=self._updates_dir)
+        size = validate_artifact_size(real, max_bytes=self._max_artifact_bytes)
+        raise UnsupportedError(
+            "upgrade.probe artifact validation passed "
+            f"({real}, {size} bytes, sha256={sha256}, "
+            f"restart={'true' if restart else 'false'}) but the replacement is not "
+            "implemented in this release (protocol fixed, release artifacts pending; "
+            "nothing was written)"
+        )
+
     def _run(
         self,
         argv: Sequence[str],
@@ -377,6 +507,7 @@ __all__ = [
     "ConfigInvalidError",
     "InvalidContentError",
     "InvalidParamsError",
+    "MAX_PROBE_VERSION_CHARS",
     "PathNotAllowedError",
     "RevisionConflictError",
     "Runner",

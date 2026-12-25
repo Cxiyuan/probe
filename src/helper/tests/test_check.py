@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from probe_helper import __version__
 from probe_helper.__main__ import describe, main
 from probe_helper.configstore import effective_max_content_bytes
 from probe_helper.peer import PeerPolicy, resolve_gid, resolve_uid
@@ -16,10 +17,14 @@ from probe_helper.settings import (
     CONFIG_DIR,
     CONFIG_TARGET,
     DRAFTS_DIR,
+    MAX_ARTIFACT_BYTES,
     PROBE_UNIT,
+    RELEASES_DIR,
     REVISIONS_DIR,
     SOCKET_PATH_DEFAULT,
     SYSTEMCTL_BIN,
+    UPDATES_DIR,
+    UPGRADE_STATE_DIR,
     ConfigError,
     Settings,
 )
@@ -32,12 +37,25 @@ MANAGED_ENV = (
     "HELPER_PROBE_BIN",
     "HELPER_ALLOW_RESTART",
     "HELPER_ALLOW_CONFIG_APPLY",
+    "HELPER_ALLOW_UPGRADE",
     "HELPER_CONFIG_GROUP",
     "HELPER_MAX_FRAME_BYTES",
     "HELPER_REQUEST_TIMEOUT_S",
     "HELPER_SUBPROCESS_TIMEOUT_S",
     "HELPER_LOG_LEVEL",
 )
+
+EXPECTED_ACTIONS = [
+    "config.validate",
+    "config.validate_content",
+    "config.apply",
+    "config.revisions",
+    "config.rollback",
+    "system.restart_probe",
+    "version",
+    "upgrade.probe",
+    "ping",
+]
 
 
 @pytest.fixture
@@ -56,13 +74,13 @@ def valid_env(
 
 
 def test_check_exits_zero_and_reports_summary(
-    valid_env: str, capsys: pytest.CaptureFixture[str]
+    valid_env: str, probe_stub: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(["--check"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "ok"
     assert payload["service"] == "probe-helper"
-    assert payload["phase"] == "T-37"
+    assert payload["phase"] == "T-41"
     assert payload["socket"]["path"] == valid_env
     assert payload["socket"]["mode"] == "0660"
     assert payload["peer"]["allowed_uid"] == os.getuid()
@@ -70,17 +88,24 @@ def test_check_exits_zero_and_reports_summary(
     assert payload["peer"]["allow_root"] is True
     assert payload["probe"]["config_dir"] == CONFIG_DIR
     assert payload["probe"]["unit"] == PROBE_UNIT
-    assert payload["actions"] == [
-        "config.validate",
-        "config.validate_content",
-        "config.apply",
-        "config.revisions",
-        "config.rollback",
-        "system.restart_probe",
-        "ping",
-    ]
-    assert payload["unsupported_actions"] == []
+    assert payload["actions"] == EXPECTED_ACTIONS
+    # upgrade.probe 已登记、参数可校验，但本期固定 501（DESIGN §14）。
+    assert payload["unsupported_actions"] == ["upgrade.probe"]
     assert payload["apply_enabled"] is True
+    assert payload["upgrade_enabled"] is False
+    assert payload["version"]["helper_version"] == __version__
+    assert payload["version"]["probe_bin"] == str(probe_stub)
+    # --check 不调用 probe：probe 版本只在 version 动作里查（DESIGN §8）。
+    assert payload["version"]["probe_version"] is None
+    assert payload["upgrade"] == {
+        "enabled": False,
+        "updates_dir": UPDATES_DIR,
+        "releases_dir": RELEASES_DIR,
+        "max_artifact_bytes": MAX_ARTIFACT_BYTES,
+        "target_bin": str(probe_stub),
+        "implemented": False,
+    }
+    assert payload["upgrade"]["updates_dir"] == "/var/lib/probe-helper/updates"
     assert payload["config"]["group"] == str(os.getgid())
     assert payload["config"]["group_gid"] == os.getgid()
     assert payload["config"]["target"] == CONFIG_TARGET == "/xbits/etc/probe.json"
@@ -125,6 +150,7 @@ def test_check_does_not_create_the_socket(
         ("HELPER_MAX_FRAME_BYTES", "10"),
         ("HELPER_ALLOW_RESTART", "maybe"),
         ("HELPER_ALLOW_CONFIG_APPLY", "maybe"),
+        ("HELPER_ALLOW_UPGRADE", "maybe"),
         ("HELPER_LOG_LEVEL", "TRACE"),
         ("HELPER_REQUEST_TIMEOUT_S", "0"),
     ],
@@ -171,6 +197,7 @@ def test_settings_defaults_are_conservative() -> None:
     assert settings.socket_mode == 0o660
     assert settings.allow_restart is False
     assert settings.allow_config_apply is True
+    assert settings.allow_upgrade is False
     assert settings.config_group == "probe"
     assert settings.config_dir == CONFIG_DIR
     assert settings.max_frame_bytes == 64 * 1024
@@ -186,6 +213,7 @@ def test_from_env_parses_overrides(monkeypatch: pytest.MonkeyPatch, probe_stub: 
     monkeypatch.setenv("HELPER_SUBPROCESS_TIMEOUT_S", "20")
     monkeypatch.setenv("HELPER_ALLOW_ROOT", "0")
     monkeypatch.setenv("HELPER_ALLOW_CONFIG_APPLY", "0")
+    monkeypatch.setenv("HELPER_ALLOW_UPGRADE", "1")
     monkeypatch.setenv("HELPER_CONFIG_GROUP", str(os.getgid()))
     monkeypatch.setenv("HELPER_LOG_LEVEL", "debug")
     monkeypatch.setenv("HELPER_PROBE_BIN", str(probe_stub))
@@ -195,6 +223,7 @@ def test_from_env_parses_overrides(monkeypatch: pytest.MonkeyPatch, probe_stub: 
     assert settings.subprocess_timeout_s == 20.0
     assert settings.allow_root is False
     assert settings.allow_config_apply is False
+    assert settings.allow_upgrade is True
     assert settings.config_group == str(os.getgid())
     assert settings.log_level == "DEBUG"
 
@@ -204,6 +233,7 @@ def test_from_env_parses_overrides(monkeypatch: pytest.MonkeyPatch, probe_stub: 
     [
         ("HELPER_ALLOW_RESTART", "2"),
         ("HELPER_ALLOW_CONFIG_APPLY", "2"),
+        ("HELPER_ALLOW_UPGRADE", "2"),
         ("HELPER_MAX_FRAME_BYTES", "abc"),
         ("HELPER_MAX_FRAME_BYTES", "1048577"),
         ("HELPER_REQUEST_TIMEOUT_S", "nan"),
@@ -293,13 +323,28 @@ def test_describe_reports_the_config_write_path(short_dir: Path, probe_stub: Pat
         config_group=str(os.getgid()),
     )
     payload = describe(settings, settings.peer_policy())
-    assert payload["unsupported_actions"] == []
+    assert payload["unsupported_actions"] == ["upgrade.probe"]
     assert payload["apply_enabled"] is True
+    assert payload["upgrade_enabled"] is False
     assert payload["config"]["target"] == CONFIG_TARGET
     assert payload["config"]["revisions_dir"] == REVISIONS_DIR
     assert payload["config"]["group_gid"] == os.getgid()
     assert payload["limits"]["max_frame_bytes"] == 64 * 1024
+    assert payload["upgrade"]["updates_dir"] == "/var/lib/probe-helper/updates"
     assert "token" not in json.dumps(payload).lower()
+
+
+def test_check_reports_the_upgrade_switch(
+    valid_env: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("HELPER_ALLOW_UPGRADE", "1")
+    assert main(["--check"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["upgrade_enabled"] is True
+    assert payload["upgrade"]["enabled"] is True
+    # 开关打开也只是“参数校验可用”：动作本身仍然是未实现（DESIGN §14）。
+    assert payload["upgrade"]["implemented"] is False
+    assert payload["unsupported_actions"] == ["upgrade.probe"]
 
 
 def test_describe_tolerates_an_unresolvable_group(short_dir: Path, probe_stub: Path) -> None:
@@ -338,3 +383,16 @@ def test_check_does_not_create_runtime_dirs(
     assert main(["--check"]) == 0
     capsys.readouterr()
     assert not os.path.exists(DRAFTS_DIR)
+
+
+@pytest.mark.skipif(
+    os.path.exists(UPGRADE_STATE_DIR), reason="upgrade directory already exists on this host"
+)
+def test_check_does_not_create_the_upgrade_dirs(
+    valid_env: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # --check 只报告目录常量，绝不创建升级目录（DESIGN §8/§14）。
+    assert main(["--check"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["upgrade"]["updates_dir"] == UPDATES_DIR
+    assert not os.path.exists(UPGRADE_STATE_DIR)

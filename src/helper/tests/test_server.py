@@ -369,3 +369,51 @@ def test_config_revisions_over_socket_without_a_target(short_dir: Path) -> None:
         response = call(path, {"id": "rv0", "action": "config.revisions"})
     assert response["ok"] is True
     assert response["result"] == {"revisions": [], "active": ""}
+
+
+@needs_so_peercred
+def test_version_and_upgrade_over_socket(short_dir: Path) -> None:
+    """version 可读；upgrade.probe 默认 501（参数校验先于开关，但不泄露文件系统）。"""
+
+    runner = FakeRunner(stdout=b"probe 0.1.0 (contract v1)\n")
+    socket_path = str(short_dir / "helper.sock")
+    actions = Actions(
+        probe_bin="/opt/probe/bin/probe",
+        socket_path=socket_path,
+        config_dir=str(short_dir),
+        runner=runner,
+    )
+    with running_server(short_dir, actions=actions) as (_server, path, _runner):
+        version = call(path, {"id": "v1", "action": "version"})
+        disabled = call(
+            path,
+            {
+                "id": "u1",
+                "action": "upgrade.probe",
+                "params": {
+                    "artifact_path": "/var/lib/probe-helper/updates/probe.bin",
+                    "sha256": "a" * 64,
+                },
+            },
+        )
+        bad_sha = call(
+            path,
+            {
+                "id": "u2",
+                "action": "upgrade.probe",
+                "params": {
+                    "artifact_path": "/var/lib/probe-helper/updates/probe.bin",
+                    "sha256": "a" * 63,
+                },
+            },
+        )
+
+    assert version["ok"] is True, version
+    assert version["result"]["probe_version"] == "probe 0.1.0 (contract v1)"
+    assert version["result"]["socket"] == socket_path
+    assert version["result"]["upgrade_enabled"] is False
+    assert disabled["ok"] is False
+    assert disabled["result"] is None
+    assert disabled["error"]["code"] == "unsupported"
+    assert bad_sha["ok"] is False
+    assert bad_sha["error"]["code"] == "invalid_params"

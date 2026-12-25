@@ -73,7 +73,7 @@ def make_store_actions(
     return Actions(**options)
 
 
-def test_registry_is_exactly_the_v2_whitelist() -> None:
+def test_registry_is_exactly_the_whitelist() -> None:
     assert [spec.name for spec in SPECS] == [
         "config.validate",
         "config.validate_content",
@@ -81,10 +81,13 @@ def test_registry_is_exactly_the_v2_whitelist() -> None:
         "config.revisions",
         "config.rollback",
         "system.restart_probe",
+        "version",
+        "upgrade.probe",
         "ping",
     ]
     assert set(REGISTRY) == {spec.name for spec in SPECS}
-    assert all(spec.implemented for spec in SPECS)
+    # upgrade.probe 已登记但本期固定 501（DESIGN §14）：--check 会列进 unsupported_actions。
+    assert [spec.name for spec in SPECS if not spec.implemented] == ["upgrade.probe"]
     # 可选参数必须属于闭集合；required 才是真正的必填项。
     for spec in SPECS:
         assert spec.optional <= spec.params
@@ -92,6 +95,9 @@ def test_registry_is_exactly_the_v2_whitelist() -> None:
     assert REGISTRY["config.apply"].optional == frozenset({"expected_revision", "restart"})
     assert REGISTRY["config.rollback"].required == frozenset({"revision"})
     assert REGISTRY["config.revisions"].required == frozenset()
+    assert REGISTRY["version"].required == frozenset()
+    assert REGISTRY["upgrade.probe"].required == frozenset({"artifact_path", "sha256"})
+    assert REGISTRY["upgrade.probe"].optional == frozenset({"restart"})
 
 
 @pytest.mark.parametrize(
@@ -269,6 +275,12 @@ def test_missing_and_extra_params_are_rejected(config_dir: Path, runner: FakeRun
         actions.invoke("ping", {"verbose": True})
     with pytest.raises(InvalidParamsError):
         actions.invoke("system.restart_probe", {"unit": "probe.service"})
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("version", {"probe_bin": "/bin/true"})
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("upgrade.probe", {"artifact_path": "/x", "sha256": "a" * 64, "unit": "x"})
+    with pytest.raises(InvalidParamsError):
+        actions.invoke("upgrade.probe", {"sha256": "a" * 64})
     assert runner.calls == []
 
 
