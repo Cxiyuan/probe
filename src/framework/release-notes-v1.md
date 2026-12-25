@@ -39,9 +39,13 @@
   - 启动恢复清理未完成 `.part` 段、校验并保留已有完整段、按保留策略清理，不覆盖/重写；
   - `GET /api/v1/stats` 新增 `spool` 指标，`GET /api/v1/health` 新增 `spool.state/degraded`，
     停机摘要追加 spool 状态、写入、丢弃与按原因分开的淘汰计数；
-    配置新增 `spool.*`（enabled/path/max_bytes/segment_bytes/segment_interval_ms/
-    retention_ms/min_free_bytes/queue_capacity/queue_bytes/recovery_interval_ms），
+    配置新增 `spool.*`（enabled/path/handoff_enabled/handoff_dir/handoff_gid/max_bytes/
+    segment_bytes/segment_interval_ms/retention_ms/min_free_bytes/queue_capacity/
+    queue_bytes/recovery_interval_ms），
     默认配置文件与 runtime-verification 全量默认 JSON 同步。
+  - FEAT-03 sidecar 交接（默认关闭）：`spool.handoff_enabled=true` 时完整段额外以硬链接
+    出现在 `handoff_dir`（默认 `/xbits/data/spool-ready`，group `handoff_gid`），供独立
+    Suricata 容器消费；spool 保留/预算语义不变。契约见 `src/suricata-eve/DESIGN.md`。
 - CI：编译、cppcheck、ctest、gitleaks、actionlint/yamllint、独立非阻塞 veth 探测；
   runtime-verification 覆盖真实 veth 建链、EMSGSIZE、MTU 恢复、netns 直挂与容器重启自愈。
 

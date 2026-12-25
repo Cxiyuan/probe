@@ -1,0 +1,125 @@
+%YAML 1.1
+---
+# probe Suricata sidecar 配置（FEAT-03 / issue #69）。
+#
+# 定位：只做 IDS alert。输入 = probe pcap spool 交接目录（--pcap-file-continuous），
+# 输出 = 仅 alert 的 EVE NDJSON，经 unix_stream 送到 probe-connector（connector 是
+# server，默认 socket /run/probe/suricata-eve.sock）。
+#
+# 不在本配置中开启：fast/unified2/http-log/tls-log/pcap-log/stats 等任何其它输出；
+# 不做 inline/IPS；不使用 delete-when-done（保留窗口由 probe spool 负责）。
+# 允许修改的点用 OPS 标注；改动后必须重跑 suricata-image / suricata-e2e。
+
+default-log-dir: /var/log/probe-suricata/
+# 注意：非 root（USER mode）下 Suricata 会忽略上面的 default-log-dir 并强制改为
+# "."，所以 entrypoint 启动时显式传 `-l <LOG_DIR>`；此处仅用于系统模式/文档一致性。
+
+# OPS: HOME_NET 必须部署时按被监测网段调整；默认 RFC1918 只是占位默认值。
+# EXTERNAL_NET 取 !$HOME_NET，与 ET Open 规则语义一致。
+vars:
+  address-groups:
+    HOME_NET: "[192.168.0.0/16,10.0.0.0/8,172.16.0.0/12]"
+    EXTERNAL_NET: "!$HOME_NET"
+    HTTP_SERVERS: "$HOME_NET"
+    SMTP_SERVERS: "$HOME_NET"
+    SQL_SERVERS: "$HOME_NET"
+    DNS_SERVERS: "$HOME_NET"
+    TELNET_SERVERS: "$HOME_NET"
+    DC_SERVERS: "$HOME_NET"
+    DNP3_SERVER: "$HOME_NET"
+    DNP3_CLIENT: "$HOME_NET"
+    MODBUS_CLIENT: "$HOME_NET"
+    MODBUS_SERVER: "$HOME_NET"
+    ENIP_CLIENT: "$HOME_NET"
+    ENIP_SERVER: "$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "80"
+    SHELLCODE_PORTS: "!80"
+    ORACLE_PORTS: "1521"
+    SSH_PORTS: "22"
+    DNP3_PORTS: "20000"
+    MODBUS_PORTS: "502"
+    FILE_DATA_PORTS: "[$HTTP_PORTS,110,143]"
+    FTP_PORTS: "21"
+    GENEVE_PORTS: "6081"
+    VXLAN_PORTS: "4789"
+    TEREDO_PORTS: "3544"
+    SIP_PORTS: "[5060,5061]"
+
+# EVE stats 不进 alert 流；关闭统计输出，避免任何非 alert 事件。
+stats:
+  enabled: no
+
+# 唯一的业务输出：alert-only EVE → connector UDS。
+# community-id 固定 seed 0，与 Zeek 侧一致（ADR 4.4）；pcap-file: true 让每条
+# alert 通常带 pcap_filename（可能为空，且检测滞后时不可靠——只是提示字段）。
+# 事件去重键是 OCSF 契约的 probe_id:event_id（只处理同一 envelope 的重复投递，
+# 不能去重重启重放）；(pcap_filename, flow_id, signature_id, ts) 不是当前契约键。
+# 注意：offline/pcap 模式下 unix_stream 是阻塞写；connector 必须持续排空，
+# 行为实测见 src/suricata-eve/DESIGN.md。
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: unix_stream
+      filename: /run/probe/suricata-eve.sock
+      pcap-file: true
+      community-id: true
+      community-id-seed: 0
+      types:
+        - alert
+
+# 诊断日志：console 供 docker logs，file 供 entrypoint 的 quarantine watcher 读取。
+logging:
+  default-log-level: notice
+  outputs:
+    - console:
+        enabled: yes
+    - file:
+        enabled: yes
+        level: info
+        filename: suricata.log
+
+max-pending-packets: 4096
+
+# 目录模式：仅在 --pcap-file-continuous 下生效（entrypoint 固定传入）。
+# - checksum-checks: no：SPAN/网卡 offload 会造成伪校验和错误，不能因此丢包。
+# - delete-when-done: false：文件生命周期归 probe spool（保留窗口/预算）。
+# - delay: 1 + poll-interval: 1：spool 显式设置严格单调 mtime；1 秒是 Suricata
+#   允许的最小非零延迟，把端到端额外延迟限制在 ~1-2 秒。
+pcap-file:
+  checksum-checks: no
+  delete-when-done: false
+  delay: 1
+  poll-interval: 1
+
+flow:
+  memcap: 128 MiB
+  hash-size: 65536
+  prealloc: 10000
+  emergency-recovery: 30
+
+# 只读 pcap 输入，不存在 inline；关闭 stream checksum 校验（同 pcap-file 原因）。
+stream:
+  memcap: 64 MiB
+  checksum-validation: no
+  inline: no
+  reassembly:
+    memcap: 256 MiB
+    depth: 1 MiB
+
+app-layer:
+  protocols:
+    http:
+      enabled: yes
+
+# 规则只从镜像内置的固定子集加载（见 docker/suricata/rules/probe.rules）。
+# 生产需要完整 ET Open 时，由 ops 以只读卷覆盖此目录并固定校验和。
+default-rule-path: /opt/probe-suricata/rules
+rule-files:
+  - probe.rules
+
+classification-file: /opt/probe-suricata/classification.config
+reference-config-file: /opt/probe-suricata/reference.config
+# 不配置时 Suricata 会读编译期默认 /etc/suricata/threshold.config（基础镜像里
+# root-only，非 root 运行时报 Permission denied 警告）；固定到镜像内空文件。
+threshold-file: /opt/probe-suricata/threshold.config

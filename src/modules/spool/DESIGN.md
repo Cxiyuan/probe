@@ -1,6 +1,7 @@
 # FEAT-02 WP2：有界 pcap spool 与磁盘预算
 
-> 状态：v1 实现说明（分支 `feat/pcap-spool`，issue #68）。
+> 状态：v1 实现说明（分支 `feat/pcap-spool`，issue #68）；FEAT-03 handoff 为后加
+> 可选能力（issue #69，默认关闭），见 §9，不改变本文其它语义。
 > 关系：输入语义见 `src/core/flow/DESIGN.md`（SPK-05/FEAT-01）；同盘预算与降级顺序见
 > `src/egress/cache/DESIGN.md`（SPK-04 §5）。本文只定义 spool 自己的行为；
 > egress cache 的实现与审计属于 WP3。
@@ -116,6 +117,9 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
 | --- | --- | --- | --- |
 | `enabled` | `true` | bool | 关闭时完全不采集副本 |
 | `path` | `/xbits/data/spool` | 非空（enabled 时） | 与 cache 同盘 |
+| `handoff_enabled` | `false` | bool | FEAT-03：完整段硬链接到交接目录（§9），要求 `enabled=true` |
+| `handoff_dir` | `/xbits/data/spool-ready` | 非空（handoff 开启时） | 必须与 `path` 同文件系统且不相同 |
+| `handoff_gid` | `10001` | [0, 2147483647] | 交接文件/目录的 group（sidecar 容器 uid/gid 10001） |
 | `max_bytes` | `120000000000` | [1 MiB, 1 PiB] | spool 数据总预算 |
 | `segment_bytes` | `1073741824` | [64 KiB, 1 PiB]，≤ max_bytes | 按大小轮转 |
 | `segment_interval_ms` | `60000` | [100, 3600000] | 按时间轮转 |
@@ -170,6 +174,10 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
   失败时占用保留与周期重试、启动恢复（`.part` 清理、保留策略、不覆盖已有段、
   未知文件保留、`.part` 删除失败重试）、目录不存在时按 0700 创建、目录不可用、
   disabled 语义、直接调用模块的范围校验与框架配置层一致、指标计数。
+  FEAT-03 handoff：完成段在 ready 可见（硬链接/0640/group/mtime 稳定）、`.part`
+  永不可见、同一 wall clock 下完成的段 mtime 严格递增、保留淘汰同时删除 ready
+  链接、启动对账（补链/清残留/quarantine 跳过/未知文件保留）、链接失败周期重试、
+  默认关闭不创建 ready 目录、目录不可用/跨文件系统启动失败。
   测试用注入时钟/容量/故障，不依赖真实大磁盘；只读目录用例在 root 下自动跳过。
 - 配置测试：默认值、范围校验、`segment_bytes ≤ max_bytes`、未知键拒绝、
   `config_to_json` 全量默认 JSON 断言。
@@ -177,3 +185,54 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
 - **未验证**：真实 1 Gbps/高 PPS 吞吐、真实磁盘满盘（CI 用故障注入模拟 ENOSPC/fsync/
   close/rename/EACCES，不写虚假实测数字）；同盘联合预算/联合淘汰由 WP3 验证，
   本模块的单测**不构成** combined watermark 已验证的结论。
+
+## 9. FEAT-03 handoff（spool → Suricata sidecar，默认关闭）
+
+定位：把已完成段以**只读消费镜像**的形式交给独立 Suricata 容器，不改 spool 的
+保留窗口/预算/审计语义，也不让任何引擎看到 `.part`；契约的另一半（EVE 输出、
+容器运行）见 `src/suricata-eve/DESIGN.md`。
+
+- 目录：`handoff_dir`（默认 `/xbits/data/spool-ready`）必须与 `spool.path` 同文件
+  系统（硬链接）且不是同一目录；新建时 2770 + setgid、group=`handoff_gid`，并预建
+  `quarantine/`（2770）。已存在目录不改权限，但 gid/组权限不符时打 WARN。
+  *容器只挂载本目录*，`spool.path` 不进入容器。
+- 可见性：段在 `fsync` + `close` + `rename` 成 `.pcap` 后建立同名硬链接；`.part`
+  永不链接。Suricata 目录模式会把顶层所有普通文件当 pcap 打开（不递归、不忽略
+  隐藏文件），因此“`.part` 不会被读取”由生产者不暴露保证，而不是扩展名过滤。
+- mtime：链接前显式设置 mtime = 段关闭时间（`utimensat`，atime 不动），并保证本
+  进程内逐段严格单调（同值 +1 µs）。Suricata 8.0.8 用 `tv_sec` + `tv_nsec` 与
+  `last_processed` 比较并跳过 `<=` 者；同一秒内完成的多个段若不显式设置会被永久
+  跳过。mtime 一旦设置，后续段完成不得再改动它。
+- 权限：段文件（硬链接同 inode）chown 到 `handoff_gid`、chmod 0640；spool 目录
+  仍 0700，因此只有容器可读该副本，宿主其它用户看不到 spool 目录内容。
+- 淘汰：保留窗口/预算淘汰时**先删除 ready 链接，再删除 spool 段**；ready 删除失败
+  则推迟本轮淘汰（保留预算记账真实）。硬链接只有两个名字都消失才释放空间。
+  淘汰不区分容器是否已消费：超过 retention/预算的段即使尚未被读取也会被删除
+  （FEAT-02 语义不变；部署需保证 sidecar 消费延迟远小于 retention）。
+- 启动对账（`recover_existing` 之后）：
+  - spool 有段、ready 缺链接 → 补链（mtime 取当前关闭时刻，不会早于已处理水位）；
+  - ready 有段名但 spool 已无该段 → 删除残留链接；
+  - `quarantine/` 中的段名（精确名或 `<name>.<N>`）→ 永不补链，并删除 ready 中
+    同名链接；这是防“坏文件→隔离→重启→补链→再失败”的循环；
+  - 不认识的 ready 文件一律不动；日志
+    `spool: handoff reconcile segments=… ready=… linked=… kept=… stale_removed=… quarantined=… skipped=… errors=…`。
+- 运行期链接失败（EACCES/ENOSPC/只读）：段不回滚、不丢成功计数；按
+  `recovery_interval_ms`/周期扫描重试，`handoff_errors` 计数并 30 s 限频 WARN。
+  链接成功置 `linked=true`，此后永不再链（包括被容器隔离后）。
+- 配置校验（框架与模块一致）：`handoff_enabled` 要求 `spool.enabled`；`handoff_dir`
+  非空、无控制字符、不得等于 `spool.path`；`handoff_gid ∈ [0, 2147483647]`。
+- 已知限制（quarantine 与字节记账）：容器把坏段从 ready/ 顶层 **rename** 到
+  `ready/quarantine/<name>`——那是同一 inode 的另一个名字，spool 段本身仍在，因此
+  在段被淘汰前仍计入 `used_bytes`。淘汰时先删 ready 顶层链接（此时该名字已不存在，
+  `fs::remove` 返回 false 不报错），再删 spool 段并释放 `used_bytes`；但 quarantine
+  中的名字仍持有 inode，字节要到容器按 `QUARANTINE_MAX`（默认 256 个文件）清理或
+  人工清理后才真正释放。因此 **quarantine 中的字节在段淘汰后不再计入
+  `used_bytes`，却仍占文件系统空间**（低水位判断基于真实可用空间，`disk_low`
+  仍会触发）。上限由容器 `QUARANTINE_MAX` 控制，建议生产调小或监控 quarantine 目录。
+- 已知限制（淘汰可能持续推迟）：若 ready 链接删除持续失败（EACCES/EIO/只读等），
+  `evict_segments` 每轮直接返回并下个恢复周期重试，**淘汰（含 retention 与预算）
+  持续推迟**；`used_bytes` 保持真实计入（未释放），因此盘占用可能持续超过
+  retention/预算。该失败只体现在 `handoff_errors` 计数与 30 s 限频 WARN，没有独立
+  gauge/API 字段；FEAT-06b 按“只增字段”补 gauge 后再暴露。
+- 未验证：跨盘/网络文件系统（硬链接不支持，启动即失败是预期）；SELinux 标签；
+  非 10001 gid 的容器组合。

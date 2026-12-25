@@ -15,6 +15,9 @@
 //  - fsync 失败：state=write_error，删除未落盘的 .part，不 rename 成完成段；
 //  - 启动目录/权限失败：state=unavailable，进程与 capture 继续；
 //  - spool 自身超预算/超保留窗口：删除最旧完整段，budget/retention 分开计数。
+//  - FEAT-03 handoff（默认关闭）：完整段在 handoff_dir 建同名硬链接，并显式设置
+//    严格单调的 mtime、0640 + handoff_gid，供 Suricata sidecar 消费；.part 永不
+//    暴露。淘汰时先删 handoff 链接再删 spool 文件，保留窗口/预算语义不变。
 // 本模块只处理自己的降级与淘汰，不删除 egress cache 的任何文件，也不与之共用审计名。
 
 #include "probe/spool.hpp"
@@ -35,6 +38,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -229,6 +233,16 @@ bool remove_file(const fs::path& path, std::error_code& ec) {
     return !ec;
 }
 
+// handoff 链接的 mtime：显式设置纳秒级时间戳，保证同一秒内完成的多个段也能被
+// Suricata 目录模式区分（其 last_processed 比较包含 tv_nsec）。atime 保持不动。
+bool set_segment_mtime(const fs::path& path, std::int64_t mtime_ns) {
+    struct timespec times[2] {};
+    times[0].tv_nsec = UTIME_OMIT;
+    times[1].tv_sec = static_cast<time_t>(mtime_ns / 1000000000LL);
+    times[1].tv_nsec = static_cast<long>(mtime_ns % 1000000000LL);
+    return ::utimensat(AT_FDCWD, path.c_str(), times, 0) == 0;
+}
+
 bool parse_uint64(const std::string& text, std::size_t begin, std::size_t end,
                   std::uint64_t& out) {
     if (begin >= end) {
@@ -303,6 +317,18 @@ bool has_pcap_magic(const fs::path& path) {
            magic[1] == 0xC3 && magic[2] == 0xB2 && magic[3] == 0xA1;
 }
 
+// quarantine 内的文件保留段名；同名再次失败时容器会加 `.N` 后缀。两者都算
+// “该段已被隔离”，启动重连时必须跳过，避免重启后把坏文件重新放回 ready。
+bool quarantine_contains_name(const std::set<std::string>& names,
+                              const std::string& segment_name) {
+    if (names.find(segment_name) != names.end()) {
+        return true;
+    }
+    const std::string prefix = segment_name + ".";
+    auto it = names.lower_bound(prefix);
+    return it != names.end() && it->compare(0, prefix.size(), prefix) == 0;
+}
+
 struct QueuedFrame {
     std::vector<std::uint8_t> data;
     std::int64_t wall_us = 0;
@@ -313,6 +339,9 @@ struct SegmentInfo {
     std::int64_t start_ms = 0;
     std::uint64_t seq = 0;
     std::uint64_t bytes = 0;
+    // handoff 链接是否已成功建立。成功后永不再建：容器把坏文件移入 quarantine
+    // 后，重复补链会造成 “quarantine → 重链 → 再失败” 的无限循环。
+    bool linked = false;
 };
 
 struct ScannedSegment {
@@ -347,6 +376,29 @@ bool valid_config(const SpoolConfig& config, std::string& error) {
             error = "spool.path must not contain control characters";
             return false;
         }
+    }
+    if (config.handoff_enabled) {
+        if (!config.enabled) {
+            error = "spool.handoff_enabled requires spool.enabled (handoff mirrors spool segments)";
+            return false;
+        }
+        if (config.handoff_dir.empty()) {
+            error = "spool.handoff_dir must not be empty when spool.handoff_enabled is true";
+            return false;
+        }
+        if (has_control_character(config.handoff_dir)) {
+            error = "spool.handoff_dir must not contain control characters";
+            return false;
+        }
+        if (fs::path(config.handoff_dir).lexically_normal() ==
+            fs::path(config.path).lexically_normal()) {
+            error = "spool.handoff_dir must differ from spool.path";
+            return false;
+        }
+    }
+    if (config.handoff_gid > 2147483647U) {
+        error = "spool.handoff_gid is out of range [0, 2147483647]";
+        return false;
     }
     if (config.max_bytes < 1048576ULL || config.max_bytes > 1099511627776ULL) {
         error = "spool.max_bytes is out of range [1048576, 1099511627776]";
@@ -440,6 +492,13 @@ private:
             log(LogLevel::kError, "spool: unavailable, capture continues: " + error);
             return OpResult::failure(OpStatus::kStorageError, "spool: " + error);
         }
+        if (!prepare_handoff_directory(error)) {
+            state_.store(SpoolState::kUnavailable, std::memory_order_relaxed);
+            publish();
+            log(LogLevel::kError,
+                "spool: handoff unavailable, capture continues: " + error);
+            return OpResult::failure(OpStatus::kStorageError, "spool: " + error);
+        }
 
         initialize_budget();
 
@@ -452,6 +511,7 @@ private:
             return OpResult::failure(OpStatus::kStorageError,
                                      "spool: " + recovery_error);
         }
+        reconcile_handoff();
 
         running_.store(true, std::memory_order_relaxed);
         if (effective_max_bytes_ == 0) {
@@ -484,7 +544,12 @@ private:
                 std::to_string(effective_max_bytes_) + ", segment_bytes=" +
                 std::to_string(config_.segment_bytes) + ", retention_ms=" +
                 std::to_string(config_.retention_ms) + ", recovered_segments=" +
-                std::to_string(segments_.size()) + ")");
+                std::to_string(segments_.size()) +
+                (config_.handoff_enabled
+                     ? ", handoff=" + config_.handoff_dir + " gid=" +
+                           std::to_string(config_.handoff_gid)
+                     : std::string()) +
+                ")");
         return OpResult::success();
     }
 
@@ -620,6 +685,323 @@ private:
         ::close(fd);
         fs::remove(probe, ec);
         return true;
+    }
+
+    // ---------------------------------------------------------------------
+    // FEAT-03 handoff（spool → Suricata sidecar）
+    // ---------------------------------------------------------------------
+
+    // 开启 handoff 时创建/校验 ready 目录：与 spool 同文件系统（硬链接）、
+    // group=handoff_gid、mode 2770（容器侧可创建/移动 quarantine），并预建
+    // quarantine 子目录。新建目录由本模块设置权限；已存在目录不擅自改动。
+    bool prepare_handoff_directory(std::string& error) {
+        if (!config_.handoff_enabled) {
+            return true;
+        }
+        handoff_dir_ = fs::path(config_.handoff_dir);
+        std::error_code ec;
+        const bool existed = fs::exists(handoff_dir_, ec);
+        if (ec) {
+            error = "cannot stat handoff directory " + config_.handoff_dir + ": " + ec.message();
+            return false;
+        }
+        if (!existed) {
+            if (!fs::create_directories(handoff_dir_, ec) || ec) {
+                error = "cannot create handoff directory " + config_.handoff_dir + ": " +
+                        ec.message();
+                return false;
+            }
+            if (::chown(handoff_dir_.c_str(), static_cast<uid_t>(-1),
+                        static_cast<gid_t>(config_.handoff_gid)) != 0) {
+                error = "cannot set group of handoff directory " + config_.handoff_dir + ": " +
+                        describe_errno(errno);
+                return false;
+            }
+            if (::chmod(handoff_dir_.c_str(), 02770) != 0) {
+                error = "cannot set permissions of handoff directory " + config_.handoff_dir +
+                        ": " + describe_errno(errno);
+                return false;
+            }
+        }
+        if (!fs::is_directory(handoff_dir_, ec) || ec) {
+            error = "handoff path is not a directory: " + config_.handoff_dir;
+            return false;
+        }
+        if (config_.enabled) {
+            std::error_code equivalent_error;
+            const bool same_directory =
+                fs::equivalent(handoff_dir_, fs::path(config_.path), equivalent_error);
+            if (!equivalent_error && same_directory) {
+                error = "handoff directory must differ from spool directory";
+                return false;
+            }
+        }
+        // 硬链接不跨文件系统：尽早失败并给出可诊断的原因，而不是每个段都 link(EXDEV)。
+        struct stat spool_stat {};
+        struct stat handoff_stat {};
+        if (::stat(config_.path.c_str(), &spool_stat) != 0) {
+            error = "cannot stat spool directory " + config_.path + ": " + describe_errno(errno);
+            return false;
+        }
+        if (::stat(handoff_dir_.c_str(), &handoff_stat) != 0) {
+            error = "cannot stat handoff directory " + config_.handoff_dir + ": " +
+                    describe_errno(errno);
+            return false;
+        }
+        if (spool_stat.st_dev != handoff_stat.st_dev) {
+            error = "handoff directory must be on the same filesystem as spool.path "
+                    "(hard link required)";
+            return false;
+        }
+
+        const fs::path quarantine = handoff_dir_ / "quarantine";
+        const bool quarantine_existed = fs::exists(quarantine, ec);
+        if (ec) {
+            error = "cannot stat handoff quarantine " + quarantine.string() + ": " + ec.message();
+            return false;
+        }
+        if (!quarantine_existed) {
+            if (!fs::create_directories(quarantine, ec) || ec) {
+                error = "cannot create handoff quarantine " + quarantine.string() + ": " +
+                        ec.message();
+                return false;
+            }
+            if (::chown(quarantine.c_str(), static_cast<uid_t>(-1),
+                        static_cast<gid_t>(config_.handoff_gid)) != 0 ||
+                ::chmod(quarantine.c_str(), 02770) != 0) {
+                error = "cannot set ownership/permissions of handoff quarantine " +
+                        quarantine.string() + ": " + describe_errno(errno);
+                return false;
+            }
+        }
+        if (!fs::is_directory(quarantine, ec) || ec) {
+            error = "handoff quarantine is not a directory: " + quarantine.string();
+            return false;
+        }
+
+        // ready 顶层会被 Suricata 逐项当作 pcap 扫描（不递归，也不忽略隐藏文件），
+        // 所以可写性用 access() 检查；实际写探针文件放在不被扫描的 quarantine/，
+        // 避免探针文件被误当坏 pcap 隔离。
+        if (::access(handoff_dir_.c_str(), W_OK | X_OK) != 0) {
+            error = "handoff directory is not writable: " + config_.handoff_dir + " (" +
+                    describe_errno(errno) + ")";
+            return false;
+        }
+        struct stat ready_perm {};
+        if (::stat(handoff_dir_.c_str(), &ready_perm) == 0 &&
+            (ready_perm.st_gid != static_cast<gid_t>(config_.handoff_gid) ||
+             (ready_perm.st_mode & 0070) != 0070)) {
+            log(LogLevel::kWarn,
+                "spool: handoff directory " + config_.handoff_dir + " has gid=" +
+                    std::to_string(ready_perm.st_gid) + " mode=" +
+                    std::to_string(ready_perm.st_mode & 07777) +
+                    "; expected gid=" + std::to_string(config_.handoff_gid) +
+                    " with group rwx for the sidecar container");
+        }
+
+        const fs::path probe =
+            quarantine / (".probe-handoff-check-" + std::to_string(::getpid()) + "-" +
+                          std::to_string(static_cast<std::uint64_t>(wall_micros())));
+        const int fd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0640);
+        if (fd < 0) {
+            error = "handoff quarantine is not writable: " + quarantine.string() + " (" +
+                    describe_errno(errno) + ")";
+            return false;
+        }
+        ::close(fd);
+        fs::remove(probe, ec);
+        return true;
+    }
+
+    fs::path handoff_path(const std::string& name) const { return handoff_dir_ / name; }
+
+    // ready 中已有的同名链接必须指向同一个 inode 才算“已交接”；其它同名文件
+    // （历史残留/人工文件）不覆盖。
+    bool handoff_link_matches(const fs::path& segment, const fs::path& ready) const {
+        std::error_code ec;
+        if (!fs::exists(ready, ec) || ec) {
+            return false;
+        }
+        std::error_code equivalent_error;
+        const bool same = fs::equivalent(segment, ready, equivalent_error);
+        return same && !equivalent_error;
+    }
+
+    bool ensure_handoff_permissions(const fs::path& path) {
+        if (::chown(path.c_str(), static_cast<uid_t>(-1),
+                    static_cast<gid_t>(config_.handoff_gid)) != 0) {
+            handoff_error("cannot set handoff group on " + path.string() + ": " +
+                          describe_errno(errno));
+            return false;
+        }
+        if (::chmod(path.c_str(), 0640) != 0) {
+            handoff_error("cannot set handoff mode on " + path.string() + ": " +
+                          describe_errno(errno));
+            return false;
+        }
+        return true;
+    }
+
+    // 关闭时间 + 严格单调：同一毫秒内完成多个段（测试/极高吞吐）也不会因
+    // Suricata 的 `mtime <= last_processed` 比较被永久跳过。纳秒级 +1us 兜底
+    // 不会造成可感知的未来时间偏移。
+    std::int64_t next_handoff_mtime_ns() {
+        std::int64_t candidate = wall_micros() * 1000;
+        if (candidate <= last_handoff_mtime_ns_) {
+            candidate = last_handoff_mtime_ns_ + 1000;
+        }
+        last_handoff_mtime_ns_ = candidate;
+        return candidate;
+    }
+
+    bool apply_handoff(SegmentInfo& info, bool assign_mtime) {
+        const fs::path ready = handoff_path(info.path.filename().string());
+        if (handoff_link_matches(info.path, ready)) {
+            // 链接已存在：不改 mtime（关闭后必须稳定），只修复权限漂移。
+            return ensure_handoff_permissions(info.path);
+        }
+        if (!ensure_handoff_permissions(info.path)) {
+            return false;
+        }
+        if (assign_mtime &&
+            !set_segment_mtime(info.path, next_handoff_mtime_ns())) {
+            handoff_error("cannot set handoff mtime on " + info.path.string() + ": " +
+                          describe_errno(errno));
+            return false;
+        }
+        if (::link(info.path.c_str(), ready.c_str()) != 0) {
+            if (errno == EEXIST && handoff_link_matches(info.path, ready)) {
+                return true;
+            }
+            handoff_error("cannot create handoff link " + ready.string() + ": " +
+                          describe_errno(errno));
+            return false;
+        }
+        return true;
+    }
+
+    std::set<std::string> read_quarantine_names() {
+        std::set<std::string> names;
+        const fs::path quarantine = handoff_dir_ / "quarantine";
+        std::error_code ec;
+        fs::directory_iterator iterator(quarantine, ec);
+        if (ec) {
+            handoff_error("cannot scan handoff quarantine " + quarantine.string() + ": " +
+                          ec.message());
+            return names;
+        }
+        for (const fs::directory_entry& entry : iterator) {
+            names.insert(entry.path().filename().string());
+        }
+        return names;
+    }
+
+    // 启动对账：
+    //  - spool 段存在 → ready 链接缺失则补建（quarantine 中的除外），存在则保留；
+    //  - ready 有链接但 spool 已无该段（进程崩溃/外部删除）→ 删除残留链接；
+    //  - 不认识的 ready 文件一律不碰；
+    //  - quarantine 里的段名（含 .N 后缀）永不重建链接，避免坏文件重放循环。
+    void reconcile_handoff() {
+        if (!config_.handoff_enabled) {
+            return;
+        }
+        const std::set<std::string> quarantined = read_quarantine_names();
+
+        std::set<std::string> spool_names;
+        for (const SegmentInfo& info : segments_) {
+            spool_names.insert(info.path.filename().string());
+        }
+
+        std::size_t ready_files = 0;
+        std::size_t stale_removed = 0;
+        std::size_t skipped = 0;
+        std::error_code ec;
+        fs::directory_iterator iterator(handoff_dir_, ec);
+        if (ec) {
+            handoff_error("cannot scan handoff directory " + handoff_dir_.string() + ": " +
+                          ec.message());
+            return;
+        }
+        for (const fs::directory_entry& entry : iterator) {
+            const std::string name = entry.path().filename().string();
+            std::int64_t start_ms = 0;
+            std::uint64_t seq = 0;
+            bool partial = false;
+            std::error_code type_error;
+            if (!parse_segment_name(name, start_ms, seq, partial) || partial ||
+                !entry.is_regular_file(type_error) || type_error) {
+                skipped++;
+                continue;
+            }
+            if (spool_names.find(name) == spool_names.end()) {
+                std::error_code remove_error;
+                const bool removed = fs::remove(entry.path(), remove_error);
+                if (remove_error) {
+                    handoff_error("cannot remove stale handoff link " + entry.path().string() +
+                                  ": " + remove_error.message());
+                } else if (removed) {
+                    stale_removed++;
+                }
+                continue;
+            }
+            ready_files++;
+        }
+
+        std::size_t linked = 0;
+        std::size_t kept = 0;
+        std::size_t quarantined_skipped = 0;
+        for (SegmentInfo& info : segments_) {
+            const std::string name = info.path.filename().string();
+            if (quarantine_contains_name(quarantined, name)) {
+                info.linked = true;
+                quarantined_skipped++;
+                std::error_code remove_error;
+                fs::remove(handoff_path(name), remove_error);
+                if (remove_error) {
+                    handoff_error("cannot remove handoff link for quarantined segment " + name +
+                                  ": " + remove_error.message());
+                }
+                continue;
+            }
+            const bool existed = handoff_link_matches(info.path, handoff_path(name));
+            if (apply_handoff(info, true)) {
+                info.linked = true;
+                if (existed) {
+                    kept++;
+                } else {
+                    linked++;
+                }
+            }
+        }
+        log(LogLevel::kInfo,
+            "spool: handoff reconcile segments=" + std::to_string(segments_.size()) +
+                " ready=" + std::to_string(ready_files) + " linked=" + std::to_string(linked) +
+                " kept=" + std::to_string(kept) + " stale_removed=" +
+                std::to_string(stale_removed) + " quarantined=" +
+                std::to_string(quarantined_skipped) + " skipped=" + std::to_string(skipped) +
+                " errors=" + std::to_string(handoff_errors_));
+    }
+
+    // 链接失败的段在周期扫描中重试；已链接的段永不重链（quarantine 语义）。
+    void retry_pending_handoff() {
+        if (!config_.handoff_enabled) {
+            return;
+        }
+        for (SegmentInfo& info : segments_) {
+            if (info.linked) {
+                continue;
+            }
+            if (apply_handoff(info, true)) {
+                info.linked = true;
+            }
+        }
+    }
+
+    void handoff_error(const std::string& message) noexcept {
+        handoff_errors_++;
+        if (handoff_limiter_.allow(monotonic_millis())) {
+            safe_log(LogLevel::kWarn, "spool: " + message);
+        }
     }
 
     void initialize_budget() {
@@ -850,6 +1232,7 @@ private:
             if (now_mono >= next_sweep_ms_) {
                 next_sweep_ms_ = now_mono + kSweepIntervalMs;
                 retry_orphan_partials();
+                retry_pending_handoff();
                 refresh_free_bytes();
                 evict_segments(wall_millis());
             }
@@ -873,6 +1256,7 @@ private:
         }
         next_sweep_ms_ = now_mono + kSweepIntervalMs;
         retry_orphan_partials();
+        retry_pending_handoff();
         const bool known = refresh_free_bytes();
         if (known && last_free_bytes_ < config_.min_free_bytes) {
             enter_disk_low();
@@ -1168,6 +1552,10 @@ private:
         info.start_ms = segment_start_ms;
         info.seq = segment_seq;
         info.bytes = segment_size;
+        if (config_.handoff_enabled) {
+            // 链接失败不回滚段：spool 段仍有效，sweep 中按 retry_pending_handoff() 重试。
+            info.linked = apply_handoff(info, true);
+        }
         segments_.push_back(std::move(info));
         segments_completed_++;
         // 段已 fsync 并 rename 成 .pcap：此时才把这些记录计入成功写入。
@@ -1276,6 +1664,17 @@ private:
             const std::uint64_t bytes = oldest.bytes;
             const std::uint64_t seq = oldest.seq;
             std::error_code remove_error;
+            // 先删 ready 硬链接再删 spool 文件：同一 inode 的磁盘空间要等两个名字
+            // 都消失才释放；ready 链接删不掉时推迟淘汰，保持 budget 记账与真实占用一致。
+            if (config_.handoff_enabled) {
+                const fs::path ready = handoff_path(oldest.path.filename().string());
+                fs::remove(ready, remove_error);
+                if (remove_error) {
+                    handoff_error("cannot remove handoff link " + ready.string() + ": " +
+                                  remove_error.message() + "; deferring eviction");
+                    return;  // 下轮再试，避免忙循环
+                }
+            }
             fs::remove(oldest.path, remove_error);
             if (remove_error) {
                 write_errors_++;
@@ -1430,6 +1829,12 @@ private:
     std::int64_t next_sweep_ms_ = 0;
     std::int64_t next_recovery_ms_ = 0;
     LogLimiter log_limiter_;
+
+    // FEAT-03 handoff 状态（仅 worker 线程或 start 前 / stop join 后访问）。
+    fs::path handoff_dir_;
+    std::int64_t last_handoff_mtime_ns_ = 0;
+    std::uint64_t handoff_errors_ = 0;
+    LogLimiter handoff_limiter_;
 
     std::deque<SegmentInfo> segments_;
     std::vector<OrphanPartial> orphan_partials_;

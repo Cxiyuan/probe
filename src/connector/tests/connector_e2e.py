@@ -343,11 +343,29 @@ def run_checks(process, config, health_port):
         check(records[0]["key"] == "1:suricata", "wrong alert partition key")
         check(records[0]["value"]["event_type"] == "suricata.alert", "wrong alert type")
 
+        # 第二条并发 EVE 连接：Suricata autofp 下每个 detect 线程一条 EVE 连接，
+        # connector 必须同时 accept/读取多条，不能只服务第一条。
+        eve2 = connect_unix(eve_socket)
+        try:
+            second = dict(alert, community_id="1:suricata-second")
+            eve2.sendall((json.dumps(second) + "\n").encode())
+            records = wait_records(eve_sink, 2)
+            check(len(records) == 2,
+                  "expected one published record per EVE connection: %r" % records)
+            keys = sorted(record["key"] for record in records)
+            check(keys == ["1:suricata", "1:suricata-second"],
+                  "concurrent EVE connections were not both consumed: %r" % keys)
+            event_ids = {record["value"]["event_id"] for record in records}
+            check(len(event_ids) == 2 and all(event_ids),
+                  "each EVE event must get its own event_id")
+        finally:
+            eve2.close()
+
         # alert 缺 timestamp：同样审计丢弃，不得伪造 observed_at。
         eve.sendall((json.dumps({"event_type": "alert", "community_id": "1:no-ts"}) +
                      "\n").encode())
         time.sleep(0.2)
-        check(len(read_records(eve_sink)) == 1,
+        check(len(read_records(eve_sink)) == 2,
               "alert without timestamp must not be published")
 
         # 缺失时间的丢弃必须可观测：health 计数而非静默。
@@ -367,7 +385,7 @@ def run_checks(process, config, health_port):
         eve.sendall((json.dumps(alert) + "\n").encode())
         time.sleep(0.3)
         check(len(read_records(zeek_sink)) == before, "C state must not publish zeek data")
-        check(len(read_records(eve_sink)) == 1, "C state must not publish suricata alerts")
+        check(len(read_records(eve_sink)) == 2, "C state must not publish suricata alerts")
 
         status, body = http_get(health_port, "/api/v1/health")
         health = json.loads(body)
