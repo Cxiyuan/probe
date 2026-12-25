@@ -72,6 +72,9 @@ _APPLIED_MESSAGE_PREFIX = "config applied as revision "
 _HELPER_ERROR_MAP: dict[str, tuple[int, str]] = {
     "unsupported": (501, "helper_unsupported"),
     "invalid_params": (400, "invalid_argument"),
+    # helper 拒绝越出白名单的路径（如 revision 目录穿越）：这是调用方参数错，
+    # 不是 helper 坏了，不能落到默认 502 helper_error。detail.helper_code 保留原码。
+    "path_not_allowed": (400, "invalid_argument"),
     "invalid_content": (400, "invalid_draft"),
     "config_invalid": (422, "config_invalid"),
     "revision_conflict": (409, "revision_conflict"),

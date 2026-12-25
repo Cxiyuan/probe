@@ -1,14 +1,19 @@
 name: ui
 
-# 只覆盖本机管理后台前端（ui/）。与 C++ 数据面 ci.yml、Python BFF manger.yml 互不影响。
+# 覆盖本机管理后台前端（ui/）与它的契约来源（BFF 的 src/manger/**）。
+# 数据面 C++ 仍由 ci.yml 负责，Python BFF 单测由 manger.yml 负责；这里只额外
+# 保证「BFF 模型/端点变了」一定会跑 openapi-contract 与 SPA 类型检查，避免
+# ui/src/api/schema.d.ts 悄悄漂移。
 on:
   push:
     paths:
       - 'ui/**'
+      - 'src/manger/**'
       - '.github/workflows/ui.yml'
   pull_request:
     paths:
       - 'ui/**'
+      - 'src/manger/**'
       - '.github/workflows/ui.yml'
   workflow_dispatch:
 

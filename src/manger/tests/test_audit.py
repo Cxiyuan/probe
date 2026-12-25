@@ -22,6 +22,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from manger import app as app_module
 from manger.app import audit_action, audit_result, run_maintenance
 from manger.routes.deps import AppState, state_of
 from manger.store import AUDIT_RETENTION_S, StateStore
@@ -175,18 +176,16 @@ def test_config_apply_error_is_audited(
     assert event["actor"] == state_of(app).settings.admin_username
 
 
-def test_unknown_write_falls_back_to_http_action(
+def test_unknown_write_path_is_not_audited(
     client: TestClient, app: FastAPI, csrf: str
 ) -> None:
+    # 未登记的写路径不落库：否则本机任意进程用 404/415 就能把 90 天审计表灌满。
+    before = state_of(app).store.count_audit()
     response = client.post(f"{API}/nope", json={"a": 1})
     assert response.status_code == 404
-
-    [event] = events_of(client, action="http.post", limit=10)
-    assert event["action"] == "http.post"
-    assert event["status"] == 404
-    assert event["result"] == "failed"
-    # csrf 夹具已登录：未知路径也照记，actor 是当前会话的管理员。
-    assert event["actor"] == state_of(app).settings.admin_username
+    assert response.json()["error"]["code"] == "not_found"
+    assert state_of(app).store.count_audit() == before
+    assert state_of(app).store.list_audit(limit=10, action="http.post") == []
 
 
 def test_get_requests_are_not_audited(client: TestClient, app: FastAPI, csrf: str) -> None:
@@ -241,9 +240,17 @@ def test_audit_limit_bounds(client: TestClient, app: FastAPI, csrf: str) -> None
     ("params", "code"),
     [
         ({"since_ms": -1}, "invalid_since"),
+        # 超 2^63-1 会让 SQLite 绑定抛 OverflowError（真 500），必须在路由层挡住。
+        ({"since_ms": 2**63}, "invalid_since"),
         ({"action": "x" * 65}, "invalid_argument"),
         ({"action": "   "}, "invalid_argument"),
         ({"result": "maybe"}, "invalid_argument"),
+        # 游标必须成对出现，且各自的取值范围也要校验。
+        ({"before_ts_ms": 1_000}, "invalid_argument"),
+        ({"before_id": 1}, "invalid_argument"),
+        ({"before_ts_ms": 2**63, "before_id": 1}, "invalid_argument"),
+        ({"before_ts_ms": -1, "before_id": 1}, "invalid_argument"),
+        ({"before_ts_ms": 1_000, "before_id": 0}, "invalid_argument"),
     ],
 )
 def test_audit_rejects_bad_filters(
@@ -270,6 +277,167 @@ def test_audit_response_has_no_extra_fields(
     append_event(state_of(app), ts_ms=1_000, action="rules.create")
     [event] = events_of(client, action="rules.create")
     assert set(event) == AUDIT_FIELDS
+    # 顶层形状：events 不变，翻页字段是追加的，没有别的键。
+    payload = client.get(f"{API}/audit", params={"action": "rules.create"}).json()
+    assert set(payload) == {"count", "events", "has_more", "next_cursor"}
+
+
+# ---- 翻页：(ts_ms, id) 逆向游标 ----
+
+
+def test_audit_cursor_pagination(client: TestClient, app: FastAPI, csrf: str) -> None:
+    state = state_of(app)
+    for index in range(5):
+        append_event(
+            state,
+            ts_ms=1_000 + index,
+            path=f"/api/ui/v1/rules/{index}",
+            action="rules.create",
+        )
+
+    def page(**params: str | int) -> dict[str, Any]:
+        response = client.get(f"{API}/audit", params={"action": "rules.create", **params})
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["count"] == len(payload["events"])
+        return payload
+
+    first = page(limit=2)
+    assert [item["ts_ms"] for item in first["events"]] == [1_004, 1_003]
+    assert first["has_more"] is True
+    assert first["next_cursor"] == {
+        "ts_ms": first["events"][-1]["ts_ms"],
+        "id": first["events"][-1]["id"],
+    }
+
+    cursor = first["next_cursor"]
+    second = page(limit=2, before_ts_ms=cursor["ts_ms"], before_id=cursor["id"])
+    assert [item["ts_ms"] for item in second["events"]] == [1_002, 1_001]
+    assert second["has_more"] is True
+    assert second["next_cursor"] is not None
+
+    cursor = second["next_cursor"]
+    last = page(limit=2, before_ts_ms=cursor["ts_ms"], before_id=cursor["id"])
+    assert [item["ts_ms"] for item in last["events"]] == [1_000]
+    assert last["has_more"] is False
+    assert last["next_cursor"] is None
+
+    # 一页装得下时同样不谎报 has_more。
+    everything = page(limit=5)
+    assert len(everything["events"]) == 5
+    assert everything["has_more"] is False
+    assert everything["next_cursor"] is None
+
+
+def test_audit_cursor_breaks_ties_on_id(client: TestClient, app: FastAPI, csrf: str) -> None:
+    state = state_of(app)
+    for suffix in ("a", "b", "c"):
+        append_event(state, ts_ms=5_000, path=f"/api/ui/v1/rules/{suffix}")
+
+    first = client.get(
+        f"{API}/audit", params={"limit": 2, "action": "rules.create"}
+    ).json()
+    # 同毫秒：id 倒序（后写入的先出），游标同毫秒内继续按 id 向前。
+    assert [item["path"] for item in first["events"]] == [
+        f"{API}/rules/c",
+        f"{API}/rules/b",
+    ]
+    assert first["next_cursor"] == {
+        "ts_ms": 5_000,
+        "id": first["events"][-1]["id"],
+    }
+
+    second = client.get(
+        f"{API}/audit",
+        params={
+            "limit": 2,
+            "action": "rules.create",
+            "before_ts_ms": first["next_cursor"]["ts_ms"],
+            "before_id": first["next_cursor"]["id"],
+        },
+    ).json()
+    assert [item["path"] for item in second["events"]] == [f"{API}/rules/a"]
+    assert second["has_more"] is False
+    assert second["next_cursor"] is None
+
+
+# ---- 中间件：未处理异常、门拒绝、path 不含 query ----
+
+
+def test_unhandled_exception_is_audited_as_500(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def boom() -> None:
+        raise RuntimeError("boom")
+
+    # /boom 本身不是生产路径，只在测试里登记成一个可审计动作。
+    monkeypatch.setitem(app_module.AUDIT_ACTIONS, ("POST", f"{API}/boom"), "qa.boom")
+    app.add_api_route(f"{API}/boom", boom, methods=["POST"])
+
+    # raise_server_exceptions=False：断言客户端真的收到统一 500 封套，而不是异常。
+    with TestClient(app, raise_server_exceptions=False) as raw_client:
+        response = raw_client.post(f"{API}/boom", json={"a": 1})
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "internal_error"
+
+    [row] = state_of(app).store.list_audit(limit=10, action="qa.boom")
+    assert row.status == 500
+    assert row.result == "error"
+    assert row.path == f"{API}/boom"
+    assert row.method == "POST"
+
+
+def test_gate_rejections_on_registered_paths_are_audited(
+    client: TestClient, app: FastAPI, csrf: str
+) -> None:
+    # 已登记路径被 Host/Origin/JSON 门拒的请求仍是安全事件，必须留痕。
+    before = state_of(app).store.count_audit()
+
+    host = client.post(
+        f"{API}/rules", json=RULE_BODY, headers={"host": "evil.example"}
+    )
+    assert host.status_code == 400
+    assert host.json()["error"]["code"] == "host_not_allowed"
+
+    origin = client.post(
+        f"{API}/rules", json=RULE_BODY, headers={"origin": "http://evil.example"}
+    )
+    assert origin.status_code == 403
+    assert origin.json()["error"]["code"] == "origin_not_allowed"
+
+    media = client.post(
+        f"{API}/rules",
+        content=b"src_ip=any",
+        headers={"content-type": "text/plain", CSRF_HEADER: csrf},
+    )
+    assert media.status_code == 415
+    assert media.json()["error"]["code"] == "unsupported_media_type"
+
+    rows = state_of(app).store.list_audit(limit=10, action="rules.create")
+    assert [(row.status, row.result) for row in rows] == [
+        (415, "failed"),
+        (403, "denied"),
+        (400, "failed"),
+    ]
+    assert all(row.path == f"{API}/rules" for row in rows)
+    assert state_of(app).store.count_audit() == before + 3
+
+
+def test_audit_path_excludes_query(client: TestClient, app: FastAPI, csrf: str) -> None:
+    # 真实带 query 的写请求（不是构造 audit_action 的纯函数调用）：过滤条件可能带
+    # 敏感来源信息，不能进 path。请求体缺 proto，probe 回 400，不会真建规则。
+    response = client.post(
+        f"{API}/rules?src_ip=203.0.113.9",
+        json={"src_ip": "203.0.113.9"},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_argument"
+
+    [row] = state_of(app).store.list_audit(limit=10, action="rules.create")
+    assert row.path == f"{API}/rules"
+    assert "?" not in row.path
+    assert "203.0.113.9" not in json.dumps(dataclasses.asdict(row), ensure_ascii=False)
 
 
 # ---- 不泄密 ----
@@ -395,13 +563,15 @@ def test_purge_audit_store_method(tmp_path: Path) -> None:
         ("POST", "/api/ui/v1/system/restart", "system.restart"),
         ("POST", "/api/ui/v1/settings/password", "settings.password"),
         ("POST", "/api/ui/v1/engines/zeek/check", "engines.check"),
-        # 未命中路径不猜：http.<method>。
-        ("POST", "/api/ui/v1/unknown", "http.post"),
-        ("PATCH", "/api/ui/v1/overview", "http.patch"),
-        ("DELETE", "/api/ui/v1/settings", "http.delete"),
+        # 未命中路径不猜也不落库：返回 None。
+        ("POST", "/api/ui/v1/unknown", None),
+        ("PATCH", "/api/ui/v1/overview", None),
+        ("DELETE", "/api/ui/v1/settings", None),
+        # 前缀族只认 PUT/DELETE 与 rollback，POST 到 /rules/<x> 不算已登记。
+        ("POST", "/api/ui/v1/rules/7/extra", None),
     ],
 )
-def test_audit_action_mapping(method: str, path: str, action: str) -> None:
+def test_audit_action_mapping(method: str, path: str, action: str | None) -> None:
     assert audit_action(method, path) == action
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 import time
 from pathlib import Path
@@ -14,6 +15,40 @@ from fastapi.testclient import TestClient
 from manger.app import run_maintenance
 from manger.routes.deps import state_of
 from manger.store import SessionRow, StateStore
+
+# v3 的建表集合（v4 之前的现行形状：没有 audit_events）。用它模拟老库直接升级。
+V3_SCHEMA = """
+CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE sessions (
+    token_hash TEXT PRIMARY KEY,
+    csrf_token TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    client_ip TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX sessions_expires_at ON sessions (expires_at);
+CREATE TABLE stats_samples (
+    ts_ms INTEGER PRIMARY KEY,
+    payload TEXT NOT NULL
+);
+CREATE TABLE login_failures (
+    client_ip TEXT NOT NULL,
+    failed_at REAL NOT NULL
+);
+CREATE INDEX login_failures_failed_at ON login_failures (failed_at);
+CREATE TABLE config_drafts (
+    revision TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX config_drafts_created_at ON config_drafts (created_at);
+INSERT INTO meta (key, value) VALUES ('schema_version', '3');
+"""
 
 
 def test_store_file_permissions(tmp_path: Path) -> None:
@@ -87,6 +122,52 @@ def test_draft_lifecycle(tmp_path: Path) -> None:
     assert latest is not None
     assert latest.revision == f"{24:064x}"
     assert store.get_draft("a" * 64) is None
+
+
+def test_initialize_upgrades_v3_database(tmp_path: Path) -> None:
+    """v3 → v4：旧表与旧数据保留，只新增 audit_events，无需迁移脚本。"""
+
+    db_path = tmp_path / "v3.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(V3_SCHEMA)
+    conn.execute(
+        "INSERT INTO sessions (token_hash, csrf_token, created_at, expires_at, "
+        "client_ip) VALUES ('hash', 'csrf', 10, 20, '127.0.0.1')"
+    )
+    conn.execute("INSERT INTO stats_samples (ts_ms, payload) VALUES (1000, '{\"a\":1}')")
+    conn.execute(
+        "INSERT INTO config_drafts (revision, content, sha256, size, created_at) "
+        "VALUES ('rev', '{\"a\":1}', 'sha', 7, 5)"
+    )
+    conn.commit()
+    conn.close()
+
+    store = StateStore(str(db_path))
+    store.initialize()
+
+    # 版本号跟着代码走，旧数据一行不少。
+    assert store.get_meta("schema_version") == "4"
+    assert store.count_sessions() == 1
+    assert store.count_samples() == 1
+    assert store.list_samples(0) == [(1000, '{"a":1}')]
+    latest = store.latest_draft()
+    assert latest is not None and latest.revision == "rev"
+
+    # 新表可用：空库可读，写入后可查可删。
+    assert store.count_audit() == 0
+    store.append_audit(
+        ts_ms=2_000,
+        actor="admin",
+        method="POST",
+        path="/api/ui/v1/rules",
+        status=201,
+        client_ip="127.0.0.1",
+        result="ok",
+        action="rules.create",
+    )
+    [row] = store.list_audit(limit=10)
+    assert row.ts_ms == 2_000
+    assert store.purge_audit(2_001) == 1
 
 
 def test_run_maintenance_purges_expired_rows(

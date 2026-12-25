@@ -46,7 +46,7 @@ ANONYMOUS_ACTOR = "anonymous"
 # 这两个动作在本请求里才建立会话（请求头的 Cookie 还是旧的），成功后 actor 按管理员记。
 AUDIT_LOGIN_ACTIONS = frozenset({"auth.login", "auth.bootstrap"})
 
-# 写操作路径 → 规范化动作名。未命中的路径用 ``http.<method>``，不做通配猜测。
+# 写操作路径 → 规范化动作名。未命中的路径**不审计**（见 ``audit_action``）。
 AUDIT_ACTIONS: dict[tuple[str, str], str] = {
     ("POST", "/api/ui/v1/auth/login"): "auth.login",
     ("POST", "/api/ui/v1/auth/bootstrap"): "auth.bootstrap",
@@ -131,8 +131,13 @@ def run_maintenance(state: AppState) -> None:
     state.throttle.sweep()
 
 
-def audit_action(method: str, path: str) -> str:
-    """把写请求映射成规范化动作名；未知路径回 ``http.<method>``。"""
+def audit_action(method: str, path: str) -> str | None:
+    """把写请求映射成已登记的规范化动作名；未登记的路径回 ``None``（不落库）。
+
+    只记**已登记**的写路径，不给未知路径兜底成 ``http.<method>``：任何本机进程都能
+    对不存在的路径发写请求（404/415/403 都有），若一并落库就能把 90 天审计表灌满，
+    把真正的操作记录淹掉。登记表（``AUDIT_ACTIONS`` + 下面两个前缀族）之外一律不写。
+    """
 
     known = AUDIT_ACTIONS.get((method, path))
     if known is not None:
@@ -144,7 +149,7 @@ def audit_action(method: str, path: str) -> str:
             return "rules.delete"
     if path.startswith("/api/ui/v1/config/revisions/"):
         return "config.rollback"
-    return f"http.{method.lower()}"
+    return None
 
 
 def audit_result(status: int) -> str:
@@ -302,10 +307,13 @@ def create_app(
         """写操作留痕（T-43）：请求照常走，回响应后补一条审计。
 
         注册在 ``request_guard`` 之后 → 位于其外层，连被 Host/Origin/JSON 门拒绝的写
-        请求也留痕（这些拒绝本身就是安全事件）。
+        请求也留痕（这些拒绝本身就是安全事件）。只留**已登记**的写路径（见
+        ``audit_action``）；未登记的 ``http.<method>`` 兜底已取消，避免本机进程用
+        404/415 请求灌满审计表。
 
         硬约束：审计**不得**改变原请求语义。actor 解析与落库都包在兜底里，失败只记
-        warning，响应原样返回；不记请求体/Cookie/CSRF/Authorization。
+        warning，响应原样返回；未处理异常也先记一条 500/error 再把异常原样抛出。
+        不记请求体/Cookie/CSRF/Authorization。
         """
 
         if request.method not in UNSAFE_METHODS:
@@ -314,28 +322,43 @@ def create_app(
         state = state_of(request.app)
         path = request.url.path  # 不含 query：过滤条件可能带敏感来源信息
         action = audit_action(request.method, path)
+        if action is None:
+            # 未登记的写路径不审计：否则本机任意进程可用 404/415 灌满 90 天表。
+            return await call_next(request)
+        # 收窄后的 str 单独存一份：mypy 不会把收窄带进下面的闭包。
+        action_name = action
         actor = audit_actor(request, state)
-        response = await call_next(request)
-        logged_in_now = action in AUDIT_LOGIN_ACTIONS and response.status_code < 400
+
+        async def record(status: int, actor_name: str) -> None:
+            try:
+                await asyncio.to_thread(
+                    state.store.append_audit,
+                    ts_ms=int(time.time() * 1000),
+                    actor=actor_name,
+                    method=request.method,
+                    path=path,
+                    status=status,
+                    client_ip=client_ip(request),
+                    result=audit_result(status),
+                    action=action_name,
+                )
+            except Exception:  # 审计写失败不能改变原响应/原异常
+                logger.warning(
+                    "audit write failed for %s %s", request.method, path, exc_info=True
+                )
+
+        try:
+            response = await call_next(request)
+        except Exception:
+            # 未处理异常会冒泡到 ServerErrorMiddleware（统一 500 封套）。审计在这里
+            # 先落一条 500/error，再**原样**抛出：审计失败绝不替换原始异常。
+            await record(500, actor)
+            raise
+        logged_in_now = action_name in AUDIT_LOGIN_ACTIONS and response.status_code < 400
         if actor == ANONYMOUS_ACTOR and logged_in_now:
             # 登录/bootstrap 成功后本请求才拿到会话：按刚认证成功的管理员记。
             actor = state.settings.admin_username
-        try:
-            await asyncio.to_thread(
-                state.store.append_audit,
-                ts_ms=int(time.time() * 1000),
-                actor=actor,
-                method=request.method,
-                path=path,
-                status=response.status_code,
-                client_ip=client_ip(request),
-                result=audit_result(response.status_code),
-                action=action,
-            )
-        except Exception:  # 审计写失败不能把原响应变成 500
-            logger.warning(
-                "audit write failed for %s %s", request.method, path, exc_info=True
-            )
+        await record(response.status_code, actor)
         return response
 
     @app.exception_handler(ApiError)
