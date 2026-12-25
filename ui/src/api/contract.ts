@@ -10,11 +10,13 @@
  * - 请求体：`SchemaOf<"DraftBody">`（`components["schemas"]`）；
  * - 响应体：`OpOk<"overview_api_ui_v1_overview_get">`（`operations[...].responses`）。
  *
- * 现状：关键端点（`/auth/*`、`/overview`、`/config/draft|validate|apply|revisions|
- * rollback`）已有 `response_model`，`types.ts` 直接派生 `OpOk<operation>`；其余端点的
- * 2xx 仍是自由 dict，继续用 `SchemaOr<"<operation>", <UI 侧投影>>` 回落到手写投影。
- * BFF 一旦补上模型，`SchemaOr` 会自动改用生成类型，字段对不上会立刻让 typecheck
- * 失败（而不是静默漂移）。补模型属于 `src/manger` 的范围，不在前端改。
+ * 现状（W20 之后）：除 probe 透传与改口令外，所有端点都声明了 `response_model`，
+ * `types.ts` 直接派生 `OpOk<operation>`/`OpCreated<operation>`，UI 侧投影已删干净。
+ * 仍是自由 dict 的只有 `GET /stats`、`GET /engines`、`POST /engines/zeek/check`、
+ * `GET /config` 与 `POST /settings/password`，它们继续用
+ * `SchemaOr<"<operation>", <UI 侧投影>>` 回落到手写投影。BFF 一旦补上模型，
+ * `SchemaOr` 会自动改用生成类型，字段对不上会立刻让 typecheck 失败（而不是静默漂移）。
+ * 补模型属于 `src/manger` 的范围，不在前端改。
  */
 import type {
   components as Components,
@@ -29,8 +31,10 @@ export type { components, operations, paths } from "./schema"
 export const API_PREFIX = "/api/ui/v1"
 
 /**
- * “契约里没有可用模型”判据：`unknown`（连 dict 都没声明，例如 `GET /rules/export`）
- * 或 `{[key: string]: unknown}`（声明了 dict 但没写字段）。
+ * “契约里没有可用模型”判据：`unknown`（连 dict 都没声明）或
+ * `{[key: string]: unknown}`（声明了 dict 但没写字段）。目前 `GET /stats`、
+ * `GET /engines`、`POST /engines/zeek/check`、`GET /config`、`POST /settings/password`
+ * 五个端点的 2xx 命中这条判据。
  */
 export type IsFreeForm<T> = unknown extends T
   ? true

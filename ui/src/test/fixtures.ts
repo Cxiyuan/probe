@@ -58,6 +58,9 @@ export const settingsFixture: SettingsResponse = {
     unit: "probe.service",
     limit_max: 500,
     query_max_len: 128,
+    // W20 契约：`SettingsLogs` 多了 SSE 名额的观测值。
+    stream_max: 8,
+    active_streams: 0,
   },
   capabilities: [
     {
