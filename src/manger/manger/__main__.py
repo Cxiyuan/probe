@@ -46,6 +46,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "contract": CONTRACT,
                     "host": settings.host,
                     "port": settings.port,
+                    # 只回显配置值；这里不检查目录是否存在（--check 不碰磁盘/不建目录）。
+                    "ui_dir": settings.ui_dir,
                     "probe_url": settings.probe_url,
                     "probe_unit": settings.probe_unit,
                     "db_path": settings.db_path,
