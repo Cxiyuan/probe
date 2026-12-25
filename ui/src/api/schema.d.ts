@@ -405,6 +405,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/logs/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Logs Stream
+         * @description journald 实时尾随。
+         *
+         *     ``lines`` 是**过滤前**的回放条数上限（与 ``GET /logs`` 的 ``limit`` 同口径）：
+         *     带 ``q`` 时先回放的若干行可能全被过滤掉，流里只出现命中项。
+         */
+        get: operations["logs_stream_api_ui_v1_logs_stream_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/settings": {
         parameters: {
             query?: never;
@@ -1318,6 +1341,40 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    logs_stream_api_ui_v1_logs_stream_get: {
+        parameters: {
+            query?: {
+                lines?: number;
+                level?: string | null;
+                since?: string | null;
+                q?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description SSE 流：每条日志一个 `data: {ts,level,unit,message}` 帧；无数据 15s 发 `: ping`；运行中失败发 `event: error` 后关闭。 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
                 };
             };
             /** @description Validation Error */
