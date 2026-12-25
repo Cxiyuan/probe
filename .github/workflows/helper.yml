@@ -104,8 +104,10 @@ jobs:
           printf '#!/bin/sh\nexit 0\n' > "${RUNNER_TEMP}/probe-stub"
           chmod +x "${RUNNER_TEMP}/probe-stub"
           export HELPER_SOCKET_PATH="${RUNNER_TEMP}/helper.sock"
-          export HELPER_ALLOWED_UID="$(id -u)"
-          export HELPER_ALLOWED_GID="$(id -g)"
+          uid="$(id -u)"
+          gid="$(id -g)"
+          export HELPER_ALLOWED_UID="${uid}"
+          export HELPER_ALLOWED_GID="${gid}"
           export HELPER_PROBE_BIN="${RUNNER_TEMP}/probe-stub"
           python -m probe_helper --check > "${RUNNER_TEMP}/helper-check.json"
           jq -e --arg uid "$(id -u)" '.status == "ok"
@@ -125,8 +127,10 @@ jobs:
         run: |
           set -euo pipefail
           export HELPER_SOCKET_PATH="${RUNNER_TEMP}/helper.sock"
-          export HELPER_ALLOWED_UID="$(id -u)"
-          export HELPER_ALLOWED_GID="$(id -g)"
+          uid="$(id -u)"
+          gid="$(id -g)"
+          export HELPER_ALLOWED_UID="${uid}"
+          export HELPER_ALLOWED_GID="${gid}"
           export HELPER_PROBE_BIN="${RUNNER_TEMP}/probe-stub"
           python -m probe_helper &
           helper_pid=$!
