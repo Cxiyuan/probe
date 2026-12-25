@@ -138,6 +138,8 @@
          当「目标不存在」、老版本回 400，仅「省略」两代都接受）；恰好 48 KiB 正文仍能
          过 helper 的帧/内容上限，helper `max_content_bytes` < 1 MiB 时的 `invalid_content`
          映射成 `400 invalid_draft`（AC-84）。不改端点/字段/错误码。
+      272 个测试、总覆盖率 91%（`static_ui.py` / `routes/config.py` 均 100%），
+      run 51755525764（push）/ 51755533034（PR），head `4bcb6c0`。
 
 ## T.6 探针侧状态（外部依赖，不在本分支实现）
 
