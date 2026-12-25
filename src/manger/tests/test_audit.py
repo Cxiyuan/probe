@@ -98,7 +98,7 @@ def test_login_failure_is_audited(client: TestClient, app: FastAPI) -> None:
     assert event.path == f"{API}/auth/login"
     assert event.status == 401
     assert event.result == "denied"
-    assert event.client_ip == "testserver"
+    assert event.client_ip == "testclient"
 
 
 def test_login_success_is_audited_as_admin(client: TestClient, app: FastAPI) -> None:
@@ -118,10 +118,11 @@ def test_logout_keeps_session_actor(client: TestClient, app: FastAPI, csrf: str)
     response = client.post(f"{API}/auth/logout", headers={CSRF_HEADER: csrf})
     assert response.status_code == 200
 
-    [event] = events_of(client, action="auth.logout", limit=10)
-    assert event["actor"] == state_of(app).settings.admin_username
-    assert event["status"] == 200
-    assert event["result"] == "ok"
+    # logout 已删会话，查询端点会 401，所以直接读 store。
+    [event] = state_of(app).store.list_audit(limit=10, action="auth.logout")
+    assert event.actor == state_of(app).settings.admin_username
+    assert event.status == 200
+    assert event.result == "ok"
 
 
 def test_rule_delete_denied_and_allowed_are_audited(
@@ -184,7 +185,8 @@ def test_unknown_write_falls_back_to_http_action(
     assert event["action"] == "http.post"
     assert event["status"] == 404
     assert event["result"] == "failed"
-    assert event["actor"] == "anonymous"
+    # csrf 夹具已登录：未知路径也照记，actor 是当前会话的管理员。
+    assert event["actor"] == state_of(app).settings.admin_username
 
 
 def test_get_requests_are_not_audited(client: TestClient, app: FastAPI, csrf: str) -> None:
@@ -321,6 +323,8 @@ def test_audit_write_failure_does_not_change_response(
     ok = client.post(f"{API}/auth/login", json={"password": ADMIN_PASSWORD})
     assert ok.status_code == 200
     assert ok.json()["authenticated"] is True
+    # 登录换了会话：之后的写请求要用新会话的 CSRF token。
+    fresh_csrf = ok.json()["csrf_token"]
 
     # 拒绝路径：403 csrf_invalid 不被审计故障吞掉/改写。
     denied = client.post(f"{API}/rules", json=RULE_BODY)
@@ -328,7 +332,7 @@ def test_audit_write_failure_does_not_change_response(
     assert denied.json()["error"]["code"] == "csrf_invalid"
 
     # 业务错误路径同样原样返回。
-    missing = client.delete(f"{API}/rules/999", headers={CSRF_HEADER: csrf})
+    missing = client.delete(f"{API}/rules/999", headers={CSRF_HEADER: fresh_csrf})
     assert missing.status_code == 404
     assert missing.json()["error"]["code"] == "not_found"
     # 一条都没写进去，也不影响上面三个响应的状态码。
