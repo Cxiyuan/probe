@@ -52,9 +52,11 @@ SystemCallErrorNumber=EPERM
 #   1. 部署先创建 /var/lib/probe-helper/{updates,releases}（0700 root:root），
 #      allowlist.json 0600 root:root；
 #   2. **启用升级的那台机器**才安装 deploy/probe-helper-upgrade.conf 到
-#      /etc/systemd/system/probe-helper.service.d/，它把 probe_bin 同目录
-#      （默认 /usr/local/bin）加进 ReadWritePaths —— 暂存文件建在那里才能
-#      os.replace 原子替换（DESIGN §14.4/§14.5）。
+#      /etc/systemd/system/probe-helper.service.d/10-probe-helper-upgrade.conf，
+#      它把 probe_bin 同目录（默认 /usr/local/bin）与 /var/lib/probe-helper/releases
+#      一起加进 ReadWritePaths：前者是暂存文件 os.replace 原子替换的需要，后者是
+#      旧二进制备份的需要（DESIGN §14.4/§14.5）。
+#      不要放开整个 /var/lib/probe-helper —— 那会把 allowlist.json 变成可写。
 # 本文件保持只读路径集合不变：默认部署不加任何写权限，drop-in 是显式的运维步骤。
 ReadWritePaths=/xbits/etc /run
 ReadOnlyPaths=/opt/probe-helper

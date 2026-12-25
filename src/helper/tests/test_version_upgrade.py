@@ -518,6 +518,35 @@ def test_upgrade_rejects_a_symlink_inside_the_updates_dir(
     assert "symlink" in excinfo.value.message
 
 
+def test_upgrade_rejects_a_hard_link(runner: FakeRunner, updates_dir: Path) -> None:
+    # 硬链接：同一 inode 的第二个名字可以在 updates/ 之外（BFF 可写的目录），
+    # 校验过的字节与稍后复制的字节会分叉，也等于绕过 allowlist。
+    artifact = write_artifact(updates_dir)
+    alias = updates_dir / "alias.bin"
+    os.link(artifact, alias)
+    with pytest.raises(PathNotAllowedError) as excinfo:
+        make_actions(runner, allow_upgrade=True, updates_dir=updates_dir).invoke(
+            "upgrade.probe", upgrade_params(alias)
+        )
+    assert "hard link" in excinfo.value.message
+    assert "st_nlink" in excinfo.value.message
+
+
+def test_upgrade_rejects_a_hard_link_even_when_the_other_name_is_outside(
+    runner: FakeRunner, updates_dir: Path, tmp_path: Path
+) -> None:
+    # 第二个名字放在 BFF 可写的目录里：内容可被随时改写。
+    outside = tmp_path / "bff-writable.bin"
+    outside.write_bytes(ARTIFACT_BYTES)
+    artifact = updates_dir / ARTIFACT_NAME
+    os.link(outside, artifact)
+    with pytest.raises(PathNotAllowedError) as excinfo:
+        make_actions(runner, allow_upgrade=True, updates_dir=updates_dir).invoke(
+            "upgrade.probe", upgrade_params(artifact)
+        )
+    assert "hard link" in excinfo.value.message
+
+
 def test_upgrade_rejects_a_directory(runner: FakeRunner, updates_dir: Path) -> None:
     folder = updates_dir / "artifact.bin"
     folder.mkdir()
@@ -611,3 +640,14 @@ def test_resolve_artifact_path_requires_the_real_file(updates_dir: Path) -> None
     real = resolve_artifact_path(str(artifact), base=str(updates_dir))
     assert real == os.path.realpath(artifact)
     assert validate_artifact_size(real) == len(ARTIFACT_BYTES)
+
+
+def test_resolve_artifact_path_requires_a_single_link(updates_dir: Path) -> None:
+    artifact = write_artifact(updates_dir)
+    assert os.stat(artifact).st_nlink == 1
+    alias = updates_dir / "second-name.bin"
+    os.link(artifact, alias)
+    assert os.stat(artifact).st_nlink == 2
+    with pytest.raises(PathNotAllowedError) as excinfo:
+        resolve_artifact_path(str(artifact), base=str(updates_dir))
+    assert "hard link" in excinfo.value.message

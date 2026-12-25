@@ -13,7 +13,7 @@
   写入细节见 ``configstore.py``（DESIGN §7）。
 * ``version`` 只读：``probe --version`` 失败/超时不能把动作变成错误，
   只回 ``probe_version=null`` + ``probe_error``（DESIGN §14.1）。stdout 与 stderr
-  走同一条 ``redact_secrets()`` 路径（版本字符串也可能带 token），且用更短的
+  走同一条“先按行脱敏、再截断”的路径（版本字符串也可能带 token），且用更短的
   超时预算（``min(subprocess_timeout, 3s)``），避免 BFF 的 10s 读超时先到。
 * ``upgrade.probe`` 本期是**骨架**：先做入参/路径/校验和/大小校验（错误码可测），
   全部通过后才回 ``501``；不下载、不替换、不执行 artifact，也不读 artifact 内容
@@ -53,7 +53,8 @@ from .proc import (
     STDERR_TAIL_CHARS,
     Runner,
     execute,
-    redact_secrets,
+    redact_first_line,
+    redact_tail,
     run_command,
     subprocess_env,
     systemctl_env,
@@ -133,17 +134,6 @@ def validate_config_path(
         if not stat.S_ISREG(info.st_mode):
             raise PathNotAllowedError(f"path must be a regular file: {real}")
     return real
-
-
-def _first_text_line(raw: bytes) -> str:
-    """取子进程 stdout 的第一行非空文本（版本字符串只回一行，且截断）。"""
-
-    text = raw.decode("utf-8", errors="replace")
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return stripped[:MAX_PROBE_VERSION_CHARS]
-    return ""
 
 
 @dataclass(frozen=True)
@@ -352,7 +342,7 @@ class Actions:
         argv = [self._probe_bin, "--check-config", real]
         completed = self._run(argv, env=subprocess_env())
         exit_code = completed.returncode
-        stderr_tail = redact_secrets(tail_text(completed.stderr or b""))
+        stderr_tail = redact_tail(completed.stderr or b"")
         if exit_code not in (0, 2):
             raise UpstreamFailedError(
                 f"probe --check-config exited with {exit_code}: {stderr_tail[-512:]}"
@@ -418,7 +408,7 @@ class Actions:
         argv = [self._systemctl_bin, "restart", PROBE_UNIT]
         completed = self._run(argv, env=systemctl_env())
         exit_code = completed.returncode
-        stderr_tail = redact_secrets(tail_text(completed.stderr or b""))
+        stderr_tail = redact_tail(completed.stderr or b"")
         if exit_code != 0:
             raise UpstreamFailedError(
                 f"systemctl restart {PROBE_UNIT} exited with {exit_code}: {stderr_tail[-512:]}"
@@ -452,7 +442,7 @@ class Actions:
         except ProtocolError as exc:
             # 超时/不可执行都不是 helper 故障：BFF 只展示“版本不可用”。
             return None, {"code": exc.code, "message": exc.message}
-        stderr_tail = redact_secrets(tail_text(completed.stderr or b""))
+        stderr_tail = redact_tail(completed.stderr or b"")
         if completed.returncode != 0:
             return None, {
                 "code": "upstream_failed",
@@ -462,9 +452,9 @@ class Actions:
                 ),
             }
         # stdout 与 stderr 同一条掩码路径：版本串由子进程输出，同样可能带 token。
-        version = redact_secrets(_first_text_line(completed.stdout or b""))[
-            :MAX_PROBE_VERSION_CHARS
-        ]
+        # 先对**整段** stdout 按行脱敏，再取第一行并截断：反过来的话行尾的
+        # token 关键词会被截掉，前面的密钥片段就原样回给 BFF 了。
+        version = redact_first_line(completed.stdout or b"", limit=MAX_PROBE_VERSION_CHARS)
         if not version:
             return None, {
                 "code": "upstream_failed",

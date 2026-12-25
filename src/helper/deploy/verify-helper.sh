@@ -5,8 +5,14 @@
 #   0. helper --check 自检（socket 路径、probe 二进制、属组、动作清单、开关）；
 #   a. systemd 单元状态与加固项（User/Group/ProtectSystem/RestrictAddressFamilies/
 #      CapabilityBoundingSet/MemoryDenyWriteExecute/SystemCallFilter/ReadWritePaths）；
-#      HELPER_ALLOW_UPGRADE=1 时额外要求升级 drop-in 存在且 ReadWritePaths 含
-#      probe_bin 同目录（默认 501 不要求，DESIGN §14.5）；
+#      ReadWritePaths 按归一化 token 集合比较（认 systemd 的 '-' 前缀/尾随斜杠/重复斜杠）；
+#   a1. 升级 drop-in：直接读 unit/drop-in 文件与 systemctl 生效值，**不依赖**
+#      helper --check。HELPER_ALLOW_UPGRADE=1（env 文件 / systemd Environment /
+#      --check 任一为真，helper 缺失也算）时硬检查 drop-in 的 ReadWritePaths
+#      同时含 dirname(probe_bin) 与 /var/lib/probe-helper/releases，且不得放开
+#      状态目录（否则 allowlist.json 变成 helper 可写）；默认 501 不要求 drop-in；
+#   a2. 升级目录与信任根权限：/var/lib/probe-helper 0700、releases 0700、updates 0700、
+#      updates/allowlist.json 0600，全部 root:root（启用升级时缺失直接 FAIL）；
 #   b. /run/probe-helper.sock 的存在性、类型与 `0660 root:<allowed_gid>`；
 #   b2. 文件属主（配置 0640 root:<HELPER_CONFIG_GROUP>、.revisions/drafts 0700 root）；
 #   c. SO_PEERCRED：以 --user 身份 ping 成功，未授权身份被拒；
@@ -16,8 +22,11 @@
 #   g. --apply-test：备份 → 用同样内容 apply → 校验 revision/备份（可选）；
 #   h. --restart-test：经 helper 重启 probe（开关关闭时直连 systemctl）→ health（可选）；
 #   i. journalctl 最近 50 行的 traceback/EPERM（提示性，不判失败）；
-#   j. version / upgrade 骨架（T-41）：版本清单可读，upgrade.probe 本期固定 501；
-#      升级目录 0700 root:root 与 root-owned allowlist.json 0600（本期只检查不下载）。
+#   j. version / upgrade 骨架（T-41）：版本清单可读，upgrade.probe 本期固定 501
+#      （目录与 allowlist 权限见 a2：本期只检查，不下载、不读 allowlist）。
+#
+# `--self-test` 只跑纯函数（ReadWritePaths 归一化/匹配、双路径 drop-in、信任根边界），
+# 不需要 root、systemd 或 helper 二进制；CI 用它守住最容易退化的比较逻辑。
 #
 # 默认只读：不调用 config.apply / system.restart_probe。危险动作必须显式传
 # --apply-test / --restart-test，并在终端里二次输入确认词（--yes 跳过确认，
@@ -49,6 +58,7 @@ API_URL=""
 TOKEN_FILE=""
 APPLY_TEST=0
 RESTART_TEST=0
+SELF_TEST=0
 ASSUME_YES=0
 VERBOSE=0
 SOCKET_SET=0
@@ -76,7 +86,15 @@ MAX_CONTENT_BYTES=""
 APPLY_ENABLED=""
 RESTART_ENABLED=""
 UPGRADE_ENABLED=""
-UPDATES_DIR_CHECK=""
+# 升级协议的固定常量（settings.py 同源；--check 的 upgrade.* 只是把它们报出来）。
+STATE_DIR=/var/lib/probe-helper
+UPDATES_DIR_PROTOCOL="$STATE_DIR/updates"
+RELEASES_DIR_PROTOCOL="$STATE_DIR/releases"
+ALLOWLIST_NAME=allowlist.json
+UPDATES_DIR_CHECK="$UPDATES_DIR_PROTOCOL"
+# 升级开关的独立判据（section a1/a2 硬检查用；helper 缺失时也要能判）。
+UPGRADE_ENABLED_ENV=""
+UPGRADE_ENABLED_UNIT=""
 UPGRADE_DROPIN_NAME=10-probe-helper-upgrade.conf
 ALLOW_ROOT=""
 ROOT_ALLOWED=1
@@ -118,9 +136,16 @@ usage() {
   --restart-test        执行 system.restart_probe + /api/v1/health 验收（默认关闭）
   --yes                 跳过危险动作的交互确认（仅用于一次性验收机）
   --verbose             打印每个请求/响应的摘要
+  --self-test           只跑纯函数自检（ReadWritePaths 变体/双路径/信任根边界，
+                        不需要 root；CI 与本地都能跑）
   -h, --help            显示本帮助
 
 退出码：0 无 FAIL；1 至少一个 FAIL；2 用法或前置条件错误。
+--self-test：0 全部断言通过；1 有断言失败。
+
+升级 drop-in 的安装路径（启用 HELPER_ALLOW_UPGRADE=1 时才需要）：
+  deploy/probe-helper-upgrade.conf →
+  /etc/systemd/system/probe-helper.service.d/10-probe-helper-upgrade.conf
 EOF
 }
 
@@ -250,6 +275,10 @@ while [ "$#" -gt 0 ]; do
             APPLY_TEST=1
             shift
             ;;
+        --self-test)
+            SELF_TEST=1
+            shift
+            ;;
         --restart-test)
             RESTART_TEST=1
             shift
@@ -277,16 +306,20 @@ done
 # 前置条件
 # ---------------------------------------------------------------------------
 
-[ "$(id -u)" -eq 0 ] || die "必须以 root 运行（id -u = $(id -u)）"
+if [ "$SELF_TEST" -eq 0 ]; then
+    [ "$(id -u)" -eq 0 ] || die "必须以 root 运行（id -u = $(id -u)）"
+fi
 
 case "$SOCKET_PATH" in
     /*) ;;
     *) die "--socket 必须是绝对路径：$SOCKET_PATH" ;;
 esac
 
-for tool in systemctl stat sha256sum mktemp id date; do
-    command -v "$tool" >/dev/null 2>&1 || die "缺少命令：$tool"
-done
+if [ "$SELF_TEST" -eq 0 ]; then
+    for tool in systemctl stat sha256sum mktemp id date; do
+        command -v "$tool" >/dev/null 2>&1 || die "缺少命令：$tool"
+    done
+fi
 
 pick_python() {
     local candidate
@@ -304,7 +337,9 @@ pick_python() {
     return 1
 }
 
-PYTHON=$(pick_python) || die "找不到 python3（/opt/probe-helper/venv/bin/python 或系统 python3）"
+if [ "$SELF_TEST" -eq 0 ]; then
+    PYTHON=$(pick_python) || die "找不到 python3（/opt/probe-helper/venv/bin/python 或系统 python3）"
+fi
 
 TMPDIR_RUN=$(mktemp -d "${TMPDIR:-/tmp}/verify-helper.XXXXXX")
 TMPDIR_READY=1
@@ -737,10 +772,10 @@ check_helper_selfcheck() {
     fi
     if [ -z "$UPDATES_DIR_CHECK" ]; then
         fail "helper --check 缺少 upgrade.updates_dir"
-    elif [ "$UPDATES_DIR_CHECK" = "/var/lib/probe-helper/updates" ]; then
+    elif [ "$UPDATES_DIR_CHECK" = "$UPDATES_DIR_PROTOCOL" ]; then
         pass "upgrade.updates_dir=$UPDATES_DIR_CHECK"
     else
-        fail "upgrade.updates_dir=$UPDATES_DIR_CHECK（期望 /var/lib/probe-helper/updates）"
+        fail "upgrade.updates_dir=$UPDATES_DIR_CHECK（协议常量是 $UPDATES_DIR_PROTOCOL）"
     fi
     note "apply_enabled=$APPLY_ENABLED restart_enabled=$RESTART_ENABLED upgrade_enabled=$UPGRADE_ENABLED allow_root=$ALLOW_ROOT"
     note "max_content_bytes=${MAX_CONTENT_BYTES:-?} revisions=$REVISIONS_DIR drafts=$DRAFTS_DIR"
@@ -777,74 +812,405 @@ assert_prop_set() {
     fi
 }
 
-# 把一行 ReadWritePaths 的值归一化成单个空格分隔的路径串。
-normalize_paths() {
-    printf '%s' "$1" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'
+# ---------------------------------------------------------------------------
+# ReadWritePaths 语义比较（S3-1：不能靠精确 token 比较绕过）
+#
+# systemd 的路径列表允许三种等价写法，验收必须都认：
+#   * '-' 前缀（路径不存在时不失败）：`ReadWritePaths=-/usr/local/bin`
+#   * 尾随斜杠：`ReadWritePaths=/usr/local/bin/`
+#   * 重复斜杠：`ReadWritePaths=/usr//local/bin`
+# 归一化只做这三件事；**不做** realpath（路径可能还没创建，实时解析会引入新风险）。
+# ---------------------------------------------------------------------------
+
+normalize_path_token() {
+    local token="$1"
+    token=${token#-}
+    while [ "${token#*//}" != "$token" ]; do
+        token=${token//\/\//\/}
+    done
+    while [ "${#token}" -gt 1 ] && [ "${token%/}" != "$token" ]; do
+        token=${token%/}
+    done
+    printf '%s' "$token"
 }
 
-# 默认只写 /xbits/etc 与 /run；启用升级时 drop-in 会追加 probe_bin 同目录。
+# 把一整个 ReadWritePaths 值（可能多 token）摊成“一行一个归一化路径”。
+rw_tokens() {
+    local token
+    printf '%s\n' "$1" | tr '[:space:]' '\n' | while IFS= read -r token; do
+        [ -n "$token" ] || continue
+        normalize_path_token "$token"
+        printf '\n'
+    done
+}
+
+# $1=ReadWritePaths 值串（可多 token） $2=期望路径；命中返回 0。
+rw_has_path() {
+    local value="$1" needle token tokens
+    needle=$(normalize_path_token "$2")
+    [ -n "$needle" ] || return 1
+    # 先把 token 摊完再比较：命中就 return 会让上游 printf 收到 EPIPE（CI 日志里
+    # 会冒出 "write error: Broken pipe"），也不利于排查。
+    tokens=$(rw_tokens "$value")
+    [ -n "$tokens" ] || return 1
+    while IFS= read -r token; do
+        [ -n "$token" ] || continue
+        if [ "$token" = "$needle" ]; then
+            return 0
+        fi
+    done <<< "$tokens"
+    return 1
+}
+
+# 读单个 unit/drop-in 文件里所有 ReadWritePaths= 行（systemd 允许多行累加）。
+file_rw_value() {
+    local file="$1" value="" line
+    [ -f "$file" ] && [ -r "$file" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line#"${line%%[![:space:]]*}"}
+        case "$line" in
+            '#'*|';'*|'') continue ;;
+            ReadWritePaths=*) value="$value ${line#ReadWritePaths=}" ;;
+        esac
+    done < "$file"
+    printf '%s' "$value"
+}
+
+dropin_dir() {
+    printf '/etc/systemd/system/%s.d' "$UNIT"
+}
+
+upgrade_dropin_path() {
+    printf '%s/%s' "$(dropin_dir)" "$UPGRADE_DROPIN_NAME"
+}
+
+# 该单元目录下所有生效片段（运维可能用别的名字装 drop-in）。
+dropin_files() {
+    local dir file
+    dir=$(dropin_dir)
+    [ -d "$dir" ] || return 0
+    for file in "$dir"/*.conf; do
+        [ -f "$file" ] || continue
+        printf '%s\n' "$file"
+    done
+}
+
+# unit 文件：优先 systemctl 的 FragmentPath，其次 --unit-file，最后 /etc 默认位置。
+unit_fragment_path() {
+    local fragment
+    fragment=$(show_prop "$UNIT" FragmentPath)
+    if [ -n "$fragment" ] && [ -f "$fragment" ]; then
+        printf '%s' "$fragment"
+        return 0
+    fi
+    if [ -n "$UNIT_FILE" ] && [ -f "$UNIT_FILE" ]; then
+        printf '%s' "$UNIT_FILE"
+        return 0
+    fi
+    if [ -f "/etc/systemd/system/$UNIT" ]; then
+        printf '/etc/systemd/system/%s' "$UNIT"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 升级开关的**独立**判据（S3-1）
+#
+# 旧实现只看 --check 的 upgrade_enabled：helper 二进制缺失时整段变 SKIP，
+# 而“drop-in 没装”恰恰是启用升级后最容易漏的部署错误。这里改用三处**文件事实**：
+#   1. /etc/probe-helper/env 里的 HELPER_ALLOW_UPGRADE（部署意图）；
+#   2. systemd 生效的 Environment= 里的 HELPER_ALLOW_UPGRADE（unit/drop-in 里写的）；
+#   3. helper --check 的 upgrade_enabled（有 helper 时的自洽性补充）。
+# 任一为真 → 硬检查，helper 在不在都一样。
+# ---------------------------------------------------------------------------
+
+normalize_bool() {
+    local raw
+    raw=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    case "$raw" in
+        1|true|yes|on) printf 'true' ;;
+        0|false|no|off|'') printf 'false' ;;
+        *) printf 'invalid' ;;
+    esac
+}
+
+unit_env_upgrade_flag() {
+    local env_line
+    env_line=$(show_prop "$UNIT" Environment)
+    case " $env_line " in
+        *" HELPER_ALLOW_UPGRADE="*)
+            local raw
+            raw=$(printf '%s' "$env_line" | tr ' ' '\n' \
+                | sed -n 's/^HELPER_ALLOW_UPGRADE=//p' | tail -n 1)
+            normalize_bool "$raw"
+            ;;
+        *) printf 'false' ;;
+    esac
+}
+
+resolve_upgrade_switch() {
+    UPGRADE_ENABLED_ENV=$(normalize_bool "$(env_file_value HELPER_ALLOW_UPGRADE || true)")
+    UPGRADE_ENABLED_UNIT=$(unit_env_upgrade_flag)
+}
+
+# 需要硬检查吗？（env 文件 / systemd Environment / helper --check 任一为真）
+upgrade_checks_required() {
+    [ "$UPGRADE_ENABLED_ENV" = "true" ] && return 0
+    [ "$UPGRADE_ENABLED_UNIT" = "true" ] && return 0
+    [ "$UPGRADE_ENABLED" = "true" ] && return 0
+    return 1
+}
+
+upgrade_switch_summary() {
+    printf 'env-file=%s systemd-env=%s check=%s' \
+        "${UPGRADE_ENABLED_ENV:-<未读>}" \
+        "${UPGRADE_ENABLED_UNIT:-<未知>}" \
+        "${UPGRADE_ENABLED:-<未运行>}"
+}
+
+# /var/lib/probe-helper 本身（或它的上级、updates/）一旦进了 ReadWritePaths，
+# helper 就能改写信任根 allowlist.json。releases/ 是唯一被允许的状态子目录。
+STATE_CONFLICT_REASON=""
+state_dir_conflict() {
+    local token
+    token=$(normalize_path_token "$1")
+    STATE_CONFLICT_REASON=""
+    [ -n "$token" ] || return 1
+    case "$token" in
+        "$RELEASES_DIR_PROTOCOL"|"$RELEASES_DIR_PROTOCOL"/*) return 1 ;;
+    esac
+    case "$token" in
+        /)
+            STATE_CONFLICT_REASON="放开了整个文件系统"
+            return 0
+            ;;
+        "$STATE_DIR"|"$STATE_DIR"/*)
+            STATE_CONFLICT_REASON="覆盖了状态目录（updates/allowlist.json 会变成 helper 可写）"
+            return 0
+            ;;
+    esac
+    case "$STATE_DIR" in
+        "$token"|"$token"/*)
+            STATE_CONFLICT_REASON="是 $STATE_DIR 的上级目录"
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# 断言某个 ReadWritePaths 值没有放开信任根（allowlist.json 必须保持 root-only）。
+assert_trust_root_not_writable() {
+    local value="$1" label="$2" token conflicts=""
+    while IFS= read -r token; do
+        [ -n "$token" ] || continue
+        if state_dir_conflict "$token"; then
+            conflicts="$conflicts $token（$STATE_CONFLICT_REASON）"
+        fi
+    done < <(rw_tokens "$value")
+    if [ -z "$conflicts" ]; then
+        pass "$label 没有放开 $STATE_DIR 或其上级（allowlist.json 仍只 root 可写）"
+    else
+        fail "$label 放开了信任根：$conflicts"
+        note "只允许 $RELEASES_DIR_PROTOCOL（旧二进制备份）与 probe_bin 同目录；"
+        note "不要放开 $STATE_DIR 或 $UPDATES_DIR_PROTOCOL（信任根在 updates/ 里）。"
+    fi
+}
+
+# 默认只写 /xbits/etc 与 /run；启用升级时 drop-in 追加 probe_bin 同目录与 releases。
 expected_readwrite_paths() {
-    if [ "$UPGRADE_ENABLED" = "true" ]; then
-        printf '/xbits/etc /run %s' "$(dirname "$PROBE_BIN")"
+    if upgrade_checks_required; then
+        printf '/xbits/etc /run %s %s' "$(dirname "$PROBE_BIN")" "$RELEASES_DIR_PROTOCOL"
     else
         printf '/xbits/etc /run'
     fi
 }
 
-# 启用升级时：drop-in 必须存在、ReadWritePaths（生效值）含 probe_bin 同目录，
-# 而主单元文件不得自行放开该目录（DESIGN §14.4/§14.5）。
-check_upgrade_dropin() {
-    local fragment="$1"
-    local probe_dir dropin rw line value found=0
-    probe_dir=$(dirname "$PROBE_BIN")
-    dropin="/etc/systemd/system/$UNIT.d/$UPGRADE_DROPIN_NAME"
-    if [ "$UPGRADE_ENABLED" != "true" ]; then
-        skip "升级 drop-in（HELPER_ALLOW_UPGRADE=${UPGRADE_ENABLED:-<未知>}）：本期 501 不写 probe_bin，不要求"
+# 归一化 token 集合比较：缺路径 → FAIL，多路径 → FAIL（多一条写路径就是多一条根写面）。
+assert_readwrite_paths() {
+    local expected="$1" actual="$2" token missing="" extra=""
+    while IFS= read -r token; do
+        [ -n "$token" ] || continue
+        if ! rw_has_path "$actual" "$token"; then
+            missing="$missing $token"
+        fi
+    done < <(rw_tokens "$expected")
+    while IFS= read -r token; do
+        [ -n "$token" ] || continue
+        if ! rw_has_path "$expected" "$token"; then
+            extra="$extra $token"
+        fi
+    done < <(rw_tokens "$actual")
+    if [ -n "$missing" ]; then
+        fail "systemd ReadWritePaths 缺少：$missing（期望 '$expected'，实际 '${actual:-<空>}'）"
+    elif [ -n "$extra" ]; then
+        fail "systemd ReadWritePaths 多出：$extra（期望 '$expected'，实际 '$actual'）"
+        note "多一个可写目录就是多一条 root 写路径；确属需要时同步 DESIGN/ACCEPTANCE。"
+    else
+        pass "systemd ReadWritePaths=$expected（归一化后一致）"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# a1. 升级 drop-in：文件直读，不依赖 helper --check（S3-1/S1）
+# ---------------------------------------------------------------------------
+
+check_main_unit_write_scope() {
+    local fragment value
+    fragment=$(unit_fragment_path)
+    if [ -z "$fragment" ] || [ ! -f "$fragment" ]; then
+        skip "主单元文件不可读（FragmentPath/--unit-file 都没有）：跳过主单元写权限检查"
         return 0
     fi
-    note "HELPER_ALLOW_UPGRADE=1：升级暂存需要 $probe_dir 可写（ProtectSystem=strict 下默认只读）"
+    value=$(file_rw_value "$fragment" || true)
+    local probe_dir offenders=""
+    probe_dir=$(dirname "$PROBE_BIN")
+    if rw_has_path "$value" "$probe_dir"; then
+        offenders="$offenders $probe_dir"
+    fi
+    if rw_has_path "$value" "$RELEASES_DIR_PROTOCOL"; then
+        offenders="$offenders $RELEASES_DIR_PROTOCOL"
+    fi
+    if [ -n "$offenders" ]; then
+        fail "主单元文件自行放开了写权限：$offenders（应只放在升级 drop-in 里）"
+    else
+        pass "主单元文件未放开 $probe_dir / $RELEASES_DIR_PROTOCOL（写权限只由 drop-in 追加）"
+    fi
+    assert_trust_root_not_writable "$value" "主单元文件（$fragment）"
+    return 0
+}
+
+check_upgrade_dropin() {
+    section "a1. 升级 drop-in（ReadWritePaths 双路径）"
+    local probe_dir dropin value rw needle others other
+    probe_dir=$(dirname "$PROBE_BIN")
+    dropin=$(upgrade_dropin_path)
+    note "升级开关：$(upgrade_switch_summary)"
+    note "drop-in 安装路径：$dropin（来自 deploy/probe-helper-upgrade.conf）"
+    if [ "$UPGRADE_ENABLED_ENV" = "invalid" ] || [ "$UPGRADE_ENABLED_UNIT" = "invalid" ]; then
+        fail "HELPER_ALLOW_UPGRADE 的值无法解析（只接受 0/1/true/false/yes/no/on/off）；helper --check 会拒绝启动"
+    fi
+    if [ -n "$UPGRADE_ENABLED" ] && [ "$UPGRADE_ENABLED_ENV" != "invalid" ] \
+        && [ "$UPGRADE_ENABLED" != "$UPGRADE_ENABLED_ENV" ]; then
+        warn "升级开关不一致：env 文件=$UPGRADE_ENABLED_ENV，helper --check=$UPGRADE_ENABLED（改了 env 没重启？按任一为真硬检查）"
+    fi
+    if ! upgrade_checks_required; then
+        skip "升级未启用（$(upgrade_switch_summary)）：不要求 drop-in（本期 501 不写 probe_bin/releases）"
+        if [ -f "$dropin" ]; then
+            warn "drop-in 已存在但升级未启用：$dropin（写权限比需要的大；确认是否有意保留）"
+        fi
+        check_main_unit_write_scope
+        return 0
+    fi
+    note "升级已启用：暂存需要 $probe_dir 可写，备份旧二进制需要 $RELEASES_DIR_PROTOCOL 可写"
+    note "（ProtectSystem=strict 下两者默认只读，缺 drop-in 会 EROFS，DESIGN §14.4/§14.5）"
     if [ -f "$dropin" ]; then
         pass "升级 drop-in 存在：$dropin"
-        while IFS= read -r line || [ -n "$line" ]; do
-            case "$line" in
-                ReadWritePaths=*)
-                    value=$(normalize_paths "${line#ReadWritePaths=}")
-                    ;;
-                *) continue ;;
-            esac
-            case " $value " in
-                *" $probe_dir "*) found=1 ;;
-            esac
-        done < "$dropin"
-        if [ "$found" -eq 1 ]; then
-            pass "升级 drop-in 的 ReadWritePaths 含 probe_bin 目录 $probe_dir"
+        value=$(file_rw_value "$dropin" || true)
+        if [ -z "$(printf '%s' "$value" | tr -d '[:space:]')" ]; then
+            fail "升级 drop-in 没有生效的 ReadWritePaths= 行：$dropin"
         else
-            fail "升级 drop-in 的 ReadWritePaths 不含 $probe_dir（改这一行或用 --probe-bin 对齐）"
+            if rw_has_path "$value" "$probe_dir"; then
+                pass "drop-in 的 ReadWritePaths 含 probe_bin 目录 $probe_dir"
+            else
+                fail "drop-in 的 ReadWritePaths 不含 $probe_dir（改这一行或用 --probe-bin 对齐）"
+            fi
+            if rw_has_path "$value" "$RELEASES_DIR_PROTOCOL"; then
+                pass "drop-in 的 ReadWritePaths 含 releases 目录 $RELEASES_DIR_PROTOCOL"
+            else
+                fail "drop-in 的 ReadWritePaths 不含 $RELEASES_DIR_PROTOCOL（备份旧二进制会 EROFS）"
+            fi
+            assert_trust_root_not_writable "$value" "升级 drop-in（$dropin）"
         fi
     else
         fail "缺少升级 drop-in：$dropin（启用 HELPER_ALLOW_UPGRADE 前必须安装 deploy/probe-helper-upgrade.conf）"
-    fi
-    rw=$(show_prop "$UNIT" ReadWritePaths)
-    case " $(normalize_paths "$rw") " in
-        *" $probe_dir "*) pass "生效的 systemd ReadWritePaths 含 $probe_dir" ;;
-        *)
-            fail "生效的 systemd ReadWritePaths 不含 $probe_dir（实际 '${rw:-<空>}'）：drop-in 未安装、未 daemon-reload 或未重启"
-            ;;
-    esac
-    if [ -n "$fragment" ] && [ -f "$fragment" ]; then
-        # 主单元文件不得自己放开 probe_bin 目录（写权限只能来自 drop-in）。
-        local main_hits=""
-        main_hits=$(grep -E '^ReadWritePaths=' "$fragment" 2>/dev/null \
-            | sed 's/^ReadWritePaths=//' | tr '[:space:]' '\n' \
-            | grep -cx -- "$probe_dir" || true)
-        if [ "${main_hits:-0}" -gt 0 ]; then
-            fail "主单元文件自行放开了 $probe_dir 写权限（应只放在升级 drop-in 里）"
-        else
-            pass "主单元文件未放开 $probe_dir（写权限只由 drop-in 追加）"
+        # 运维可能用别的名字装过片段：列出来，避免“明明装了却判 FAIL”无从下手。
+        others=$(dropin_files || true)
+        if [ -n "$others" ]; then
+            while IFS= read -r other; do
+                [ -n "$other" ] || continue
+                note "发现其它 drop-in 片段：$other（本脚本按 $UPGRADE_DROPIN_NAME 判定，确认这一个是等效的）"
+            done <<< "$others"
         fi
     fi
-    note "drop-in 会让 systemd-analyze security 的暴露面分数变差（多一个可写目录）；"
+    # 生效值：主单元 + 所有 drop-in 的合并结果（需要 daemon-reload + 重启）。
+    rw=$(show_prop "$UNIT" ReadWritePaths)
+    if [ -z "$(printf '%s' "$rw" | tr -d '[:space:]')" ]; then
+        warn "读不到生效的 ReadWritePaths（systemctl show 无输出）：跳过生效值检查"
+    else
+        for needle in "$probe_dir" "$RELEASES_DIR_PROTOCOL"; do
+            if rw_has_path "$rw" "$needle"; then
+                pass "生效的 systemd ReadWritePaths 含 $needle"
+            else
+                fail "生效的 systemd ReadWritePaths 不含 $needle（实际 '${rw}'）：drop-in 未安装、未 daemon-reload 或未重启"
+            fi
+        done
+        assert_trust_root_not_writable "$rw" "生效的 systemd ReadWritePaths"
+    fi
+    check_main_unit_write_scope
+    note "drop-in 会让 systemd-analyze security 的暴露面分数变差（多两个可写目录）；"
     note "只在启用升级的机器上装，不要跟主单元一起默认下发（systemd-analyze security $UNIT）。"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# a2. 升级目录与信任根权限（S3-2）：父目录/releases/updates 0700 root、allowlist 0600 root
+# ---------------------------------------------------------------------------
+
+# $1=path $2=期望模式(stat %a) $3=期望 uid $4=期望 gid $5=标签 $6=缺失策略 fail|skip
+assert_path_perms() {
+    local path="$1" want_mode="$2" want_uid="$3" want_gid="$4" label="$5" policy="${6:-skip}"
+    if [ ! -e "$path" ]; then
+        if [ "$policy" = "fail" ]; then
+            fail "$label 缺失：$path（启用升级时必须由部署创建）"
+        else
+            skip "$label 不存在：$path（升级未启用，本期 501 不写盘；启用前必须创建）"
+        fi
+        return 0
+    fi
+    if [ -L "$path" ]; then
+        # 权限检查会跟随符号链接，信任根/备份目录必须是真目录。
+        if upgrade_checks_required; then
+            fail "$label 不能是符号链接：$path"
+        else
+            warn "$label 是符号链接：$path（启用升级前必须换成真目录/文件）"
+        fi
+        return 0
+    fi
+    local mode uid gid detail
+    mode=$(stat -c '%a' "$path" 2>/dev/null || true)
+    uid=$(stat -c '%u' "$path" 2>/dev/null || true)
+    gid=$(stat -c '%g' "$path" 2>/dev/null || true)
+    detail="实际 ${mode:-?} uid=${uid:-?} gid=${gid:-?}"
+    if [ "$mode" = "$want_mode" ] && [ "$uid" = "$want_uid" ] && [ "$gid" = "$want_gid" ]; then
+        pass "$label：$want_mode root:root（$path）"
+        return 0
+    fi
+    if upgrade_checks_required; then
+        fail "$label：期望 $want_mode root:root，$detail（DESIGN §14.5）"
+    else
+        warn "$label：期望 $want_mode root:root，$detail"
+        note "升级未启用（$(upgrade_switch_summary)）：本期不写该路径，不硬失败；启用升级前必须修正。"
+    fi
+    return 0
+}
+
+check_upgrade_state_dirs() {
+    section "a2. 升级目录与信任根权限"
+    local policy="skip"
+    if upgrade_checks_required; then
+        policy="fail"
+    fi
+    note "升级开关：$(upgrade_switch_summary)"
+    note "部署要求：install -d -m 0700 -o root -g root $STATE_DIR{,/updates,/releases}；"
+    note "          allowlist.json 由 root/运维用 install -m 0600 放进去（BFF 不写这个目录）"
+    assert_path_perms "$STATE_DIR" 700 0 0 "$STATE_DIR 父目录" "$policy"
+    assert_path_perms "$RELEASES_DIR_PROTOCOL" 700 0 0 "releases 目录（升级备份）" "$policy"
+    assert_path_perms "$UPDATES_DIR_PROTOCOL" 700 0 0 "updates 目录（artifact 落盘）" "$policy"
+    assert_path_perms "$UPDATES_DIR_PROTOCOL/$ALLOWLIST_NAME" 600 0 0 \
+        "allowlist.json（内容 sha256 信任根）" "$policy"
+    if [ "$policy" = "skip" ]; then
+        note "allowlist.json 存在时必须 0600 root:root；本期 501 不读它，启用升级前是硬要求。"
+    fi
     return 0
 }
 
@@ -871,7 +1237,8 @@ check_unit() {
     assert_prop_eq "SystemCallFilter" "@system-service" "$(show_prop "$UNIT" SystemCallFilter)"
     assert_prop_set "CapabilityBoundingSet" "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER" \
         "$(show_prop "$UNIT" CapabilityBoundingSet)"
-    assert_prop_set "ReadWritePaths" "$(expected_readwrite_paths)" "$(show_prop "$UNIT" ReadWritePaths)"
+    # 路径比较走归一化 token 集合：允许 systemd 的 '-' 前缀/尾随斜杠写法（S3-1）。
+    assert_readwrite_paths "$(expected_readwrite_paths)" "$(show_prop "$UNIT" ReadWritePaths)"
 
     local fragment expected_line missing=""
     fragment=$(show_prop "$UNIT" FragmentPath)
@@ -903,7 +1270,6 @@ EOF
     else
         fail "unit 文件缺少加固指令：$missing"
     fi
-    check_upgrade_dropin "$fragment"
 
     local shipped=""
     if [ -n "$UNIT_FILE" ]; then
@@ -1598,7 +1964,7 @@ check_version() {
 
     # upgrade.probe 本期固定 501：开关关闭时“开关先于文件系统”（越界路径也回 501）。
     local updates_dir state_dir sha_sentinel="" params=""
-    updates_dir=${UPDATES_DIR_CHECK:-/var/lib/probe-helper/updates}
+    updates_dir=${UPDATES_DIR_CHECK:-$UPDATES_DIR_PROTOCOL}
     state_dir=$(dirname "$updates_dir")
     printf -v sha_sentinel '%064d' 0
     params=$("$PYTHON" -c 'import json, sys
@@ -1612,53 +1978,136 @@ print(json.dumps({"artifact_path": sys.argv[1], "sha256": sys.argv[2]}))' \
             upgrade.probe "$params" unsupported
     fi
 
-    if [ ! -d "$updates_dir" ]; then
-        if [ "$UPGRADE_ENABLED" = "true" ]; then
-            fail "HELPER_ALLOW_UPGRADE=1 但升级目录缺失：$updates_dir（0700 root:root，DESIGN §14.5）"
-        else
-            note "未安装 $state_dir（升级实现阶段再创建也是合法的）"
-        fi
+    # 目录与信任根（父目录/releases/updates 0700 root、allowlist.json 0600 root）
+    # 统一在 section a2 检查：那里用文件事实判断开关，helper 缺失也照样硬检查。
+    if [ -d "$updates_dir" ]; then
+        note "updates 目录与 allowlist.json 的权限见 section a2（0700/0600 root:root）"
+    elif upgrade_checks_required; then
+        fail "升级已启用但 $updates_dir 不存在（见 section a2 / DESIGN §14.5）"
+    else
+        note "未安装 $state_dir（升级实现阶段再创建也是合法的）；权限见 section a2"
+    fi
+    return 0
+}
+
+
+# ---------------------------------------------------------------------------
+# --self-test：纯函数自检（不需要 root / systemd / helper 二进制）
+#
+# 为什么要有它：ReadWritePaths 的等价写法（'-' 前缀、尾随斜杠、重复斜杠）与“信任根
+# 不能被放开”的边界是本脚本最容易写错、也最容易被“精确 token 比较”绕过的部分。
+# 这套断言跑在 CI（helper.yml）里，真机验收前就能证明比较逻辑不是空的。
+# ---------------------------------------------------------------------------
+
+SELF_TEST_FAILED=0
+
+self_test_expect() {  # $1=标签 $2=实际 $3=期望
+    if [ "$2" = "$3" ]; then
+        printf '[ok]   %s\n' "$1"
         return 0
     fi
-    local state_mode=""
-    state_mode=$(stat -c '%a %U %G' "$updates_dir" 2>/dev/null || true)
-    if [ "$state_mode" = "700 root root" ]; then
-        pass "updates 目录权限 0700 root:root（$updates_dir）"
-    elif [ "$UPGRADE_ENABLED" = "true" ]; then
-        fail "updates 目录权限：期望 0700 root:root，实际 ${state_mode:-<缺失>}（$updates_dir）"
-    else
-        warn "updates 目录权限不符合 0700 root:root（本期 upgrade.probe 不写盘，不硬失败）"
-        note "实际：${state_mode:-<缺失>}（$updates_dir）"
-    fi
+    printf '[FAIL] %s（期望 %s，实际 %s）\n' "$1" "$3" "$2"
+    SELF_TEST_FAILED=1
+    return 0
+}
 
-    # 信任根：内容 sha256 的判据是 root/运维维护的 allowlist.json（0600 root:root），
-    # 不是 RPC 入参的 sha256。本期 501 不读它、也不下载；启用升级前必须存在。
-    local allowlist="$updates_dir/allowlist.json"
-    if [ -f "$allowlist" ]; then
-        local allow_mode allow_uid allow_gid
-        allow_mode=$(stat -c '%a' "$allowlist" 2>/dev/null || true)
-        allow_uid=$(stat -c '%u' "$allowlist" 2>/dev/null || true)
-        allow_gid=$(stat -c '%g' "$allowlist" 2>/dev/null || true)
-        if [ "$allow_mode" = "600" ] && [ "$allow_uid" = "0" ] && [ "$allow_gid" = "0" ]; then
-            pass "allowlist.json 0600 root:root（$allowlist）"
-        elif [ "$UPGRADE_ENABLED" = "true" ]; then
-            fail "allowlist.json 权限：期望 0600 root:root，实际 ${allow_mode:-?} uid=$allow_uid gid=$allow_gid"
-        else
-            warn "allowlist.json 权限不符合 0600 root:root（本期 501 不读；实现期是硬要求）"
-            note "实际：${allow_mode:-?} uid=$allow_uid gid=$allow_gid（$allowlist）"
-        fi
-    elif [ "$UPGRADE_ENABLED" = "true" ]; then
-        fail "启用升级但缺少 root-owned allowlist：$allowlist（0600 root:root，DESIGN §14.5）"
-        note "升级只允许 allowlist 里的内容 sha256；BFF 不写 updates/，也不提供这个文件。"
-    else
-        skip "allowlist.json 不存在：$allowlist（本期 501 不读；启用升级前由 root/运维创建 0600 root:root）"
+self_test_contains() {  # $1=标签 $2=ReadWritePaths 值串 $3=路径 $4=期望 yes|no
+    local actual=no
+    if rw_has_path "$2" "$3"; then
+        actual=yes
     fi
+    self_test_expect "$1" "$actual" "$4"
+}
+
+run_self_test() {
+    printf 'verify-helper.sh 纯函数自检（--self-test；不需要 root）\n'
+    self_test_expect "归一化：'-' 前缀" "$(normalize_path_token '-/usr/local/bin')" "/usr/local/bin"
+    self_test_expect "归一化：尾随斜杠" "$(normalize_path_token '/usr/local/bin/')" "/usr/local/bin"
+    self_test_expect "归一化：重复斜杠" "$(normalize_path_token '/usr//local//bin')" "/usr/local/bin"
+    self_test_expect "归一化：根路径" "$(normalize_path_token '/')" "/"
+
+    local value='-/usr/local/bin /var/lib/probe-helper/releases/'
+    self_test_contains "匹配：'-' 前缀" "$value" "/usr/local/bin" yes
+    self_test_contains "匹配：尾随斜杠" "$value" "$RELEASES_DIR_PROTOCOL" yes
+    self_test_contains "匹配：期望值也带尾随斜杠" "$value" "/usr/local/bin/" yes
+    self_test_contains "不匹配：同前缀的长路径" "$value" "/usr/local/binfoo" no
+    self_test_contains "不匹配：上级目录" "$value" "/usr/local" no
+    self_test_contains "不匹配：未列出的路径" "$value" "$UPDATES_DIR_PROTOCOL" no
+
+    # 信任根边界：releases 可以放开，状态目录本身/updates/上级一律不行。
+    local path expected actual
+    while IFS='|' read -r path expected; do
+        [ -n "$path" ] || continue
+        actual=no
+        if state_dir_conflict "$path"; then
+            actual=yes
+        fi
+        self_test_expect "信任根冲突判定：$path" "$actual" "$expected"
+    done <<'EOF'
+/var/lib/probe-helper|yes
+/var/lib/probe-helper/updates|yes
+/var/lib/probe-helper/releases|no
+/var/lib/probe-helper/releases/abc123|no
+/var|yes
+/|yes
+/usr/local/bin|no
+EOF
+
+    # unit/drop-in 文件解析：多行 ReadWritePaths 累加、'-' 前缀、注释/空行/缩进。
+    local tmp unit_file merged
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/verify-helper-selftest.XXXXXX") || return 1
+    unit_file="$tmp/10-probe-helper-upgrade.conf"
+    {
+        printf '# 注释行\n'
+        printf '\n'
+        printf '[Service]\n'
+        printf '   ReadWritePaths=-/usr/local/bin\n'
+        printf 'ReadWritePaths=%s/\n' "$RELEASES_DIR_PROTOCOL"
+    } > "$unit_file"
+    merged=$(file_rw_value "$unit_file" || true)
+    self_test_contains "双路径 drop-in：probe_bin 目录" "$merged" "/usr/local/bin" yes
+    self_test_contains "双路径 drop-in：releases" "$merged" "$RELEASES_DIR_PROTOCOL" yes
+    if state_dir_conflict "$(printf '%s' "$merged" | tr ' ' '\n' | sed -n '2p')"; then
+        actual=yes
+    else
+        actual=no
+    fi
+    self_test_expect "双路径 drop-in：releases 不算放开信任根" "$actual" "no"
+
+    # 负例：只有 probe_bin 目录的旧 drop-in 必须被判缺 releases（S1 的回归点）。
+    printf '[Service]\nReadWritePaths=/usr/local/bin\n' > "$unit_file"
+    merged=$(file_rw_value "$unit_file" || true)
+    self_test_contains "旧单路径 drop-in：probe_bin 目录" "$merged" "/usr/local/bin" yes
+    self_test_contains "旧单路径 drop-in：缺 releases" "$merged" "$RELEASES_DIR_PROTOCOL" no
+
+    # 负例：放开整目录（allowlist.json 变成可写）必须命中冲突。
+    printf '[Service]\nReadWritePaths=/usr/local/bin %s\n' "$STATE_DIR" > "$unit_file"
+    merged=$(file_rw_value "$unit_file" || true)
+    self_test_contains "坏 drop-in：probe_bin 目录仍在" "$merged" "/usr/local/bin" yes
+    if state_dir_conflict "$STATE_DIR"; then
+        actual=yes
+    else
+        actual=no
+    fi
+    self_test_expect "坏 drop-in：整目录被判冲突" "$actual" "yes"
+    rm -rf "$tmp"
+
+    if [ "$SELF_TEST_FAILED" -ne 0 ]; then
+        printf '\n自检失败：ReadWritePaths 比较或信任根边界有问题\n'
+        return 1
+    fi
+    printf '\n自检通过：ReadWritePaths 变体/双路径/信任根边界\n'
     return 0
 }
 
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
+
+if [ "$SELF_TEST" -eq 1 ]; then
+    run_self_test
+    exit "$?"
+fi
 
 printf 'probe-helper 真机验收（T-38）\n'
 printf '  socket   : %s\n' "$SOCKET_PATH"
@@ -1676,6 +2125,9 @@ printf '  apply    : %s   restart: %s   yes: %s\n' \
     "$(flag_state "$APPLY_TEST")" "$(flag_state "$RESTART_TEST")" "$(flag_state "$ASSUME_YES")"
 
 load_helper_env
+# 升级开关的独立判据必须在 --check 之前/之后都能用：env 文件与 systemd Environment
+# 是文件事实，helper 二进制缺失时依然要判（S3-1）。
+resolve_upgrade_switch
 check_helper_selfcheck
 
 if [ -z "$EXPECTED_UID" ]; then
@@ -1693,6 +2145,8 @@ fi
 if [ -z "$PROBE_BIN" ]; then PROBE_BIN=/usr/local/bin/probe; fi
 
 check_unit
+check_upgrade_dropin
+check_upgrade_state_dirs
 check_socket
 check_ownership
 check_peer
