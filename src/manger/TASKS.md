@@ -296,6 +296,14 @@
       7. helper `path_not_allowed` → `400 invalid_argument`（detail 保留 helper code/message）。
       S3 顺手补：带 query 的写请求 `path` 断言、Host/Origin/415 门的 `audit_events` 断言、
       v3 老库 → `initialize()` 升级用例。
+      375 passed / 94.18% 覆盖率（基线 359 @ `fc9fb31`，本轮 +16：新增 9 个用例函数 + 7 个参数化 case），ruff/mypy/compileall/`--check` 全过，
+      run 51820281901（push）/ 51820316320（PR），head `6d12978`，PR #112（未合并）；
+      ci 51820281911（push）/ 51820316360（PR）全绿。
+      已知红：`ui` 的 `openapi-contract`（51820281931/51820316309）——新增
+      `has_more`/`next_cursor` 让 `ui/src/api/schema.d.ts` 漂移，这是本轮把 `src/manger/**`
+      纳入 ui.yml 触发面后**第一次真的抓到契约漂移**；按「只改 src/manger/** 与 ui.yml」
+      的约束未在本分支重新生成，UI 侧 `npm run sync:openapi` 后即转绿
+      （`ui-ci`/`ui-real-bff` 已绿，运行时旧客户端不受影响：`events` 形状不变）。
 - [ ] T-44 多管理员与角色（单管理员够用时不做）。
 
 ## T.5 前端协作交付物
