@@ -315,6 +315,26 @@ def test_validate_unknown_revision_is_404(
     assert response.json()["error"]["code"] == "draft_not_found"
 
 
+def test_validate_rejects_content_that_overflows_helper_frame(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
+) -> None:
+    # 约 40 KiB 的草稿正文里全是需要转义的 \"，编成 helper 帧会超过 64 KiB；
+    # 这种情况必须在 BFF 就拒（400 invalid_draft），而不是把帧送给 helper 被 413。
+    content = json.dumps({"blob": '"' * 20000}, indent=2, ensure_ascii=False)
+    assert len(content.encode("utf-8")) < MAX_DRAFT_BYTES
+    draft = draft_of(config_client, config_csrf, content)
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"revision": draft["revision"]},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_draft"
+    assert "helper frame" in error["message"]
+    assert fake_helper.calls("config.validate_content") == []
+
+
 def test_validate_config_invalid_maps_to_422_with_stderr(
     config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
 ) -> None:

@@ -224,10 +224,7 @@ class HelperClient:
             raise HelperProtocolError("helper closed the connection without a response")
         if not line.endswith(b"\n"):
             raise HelperProtocolError("helper response was not newline terminated")
-        if len(line) - 1 > self._max_response_bytes:
-            raise HelperProtocolError(
-                f"helper response exceeded {self._max_response_bytes} bytes"
-            )
+        # 长度由 StreamReader 的 limit（max_response_bytes + 1）把关，这里只剥换行符。
         return line[:-1]
 
 

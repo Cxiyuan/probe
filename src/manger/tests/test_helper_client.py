@@ -97,7 +97,14 @@ def test_call_maps_slow_helper_to_timeout(fake_helper: FakeHelper) -> None:
 
 
 def test_call_maps_malformed_frame_to_protocol_error(fake_helper: FakeHelper) -> None:
-    fake_helper.raw_response = b'{"ok":true,"result":{}}\n'
+    fake_helper.raw_response = b'{"id":null}\n'  # 缺 ok 字段
+    client = HelperClient(fake_helper.path, timeout_s=2.0)
+    with pytest.raises(HelperProtocolError):
+        asyncio.run(client.call("ping"))
+
+
+def test_call_maps_null_result_to_protocol_error(fake_helper: FakeHelper) -> None:
+    fake_helper.raw_response = b'{"id":null,"ok":true,"result":null}\n'
     client = HelperClient(fake_helper.path, timeout_s=2.0)
     with pytest.raises(HelperProtocolError):
         asyncio.run(client.call("ping"))
