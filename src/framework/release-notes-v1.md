@@ -64,7 +64,8 @@
   审计键；mapper 不截断。空记录 `{}` 判协议错误（raw fallback 必须非空）。
 - A/C 状态机（SPK-04）：状态文件 `/run/probe/egress/connector-state.json` + 控制 UDS
   `connector.ctl`；C 状态数据面逐帧回 `KAFKA_UNAVAILABLE` 且不写缓存；优雅停机在 A 下发
-  `CONNECTOR_STOPPING`（writer 按 B 缓存）、在 C 下发 `KAFKA_UNAVAILABLE`。
+  `CONNECTOR_STOPPING`（writer 按 connector 不可用处理：有界内存队列 + 重连，SPK-04 前
+  不落盘、会丢）、在 C 下发 `KAFKA_UNAVAILABLE`。
   状态文件写失败为非致命：计数 `state_file_errors`、仍广播控制 UDS，下一次心跳重试。
 - 有界输入队列、显式 BACKPRESSURE/丢弃审计、publisher 重试/退避/丢弃分类；回环健康端点
   `/api/v1/health`（无 payload/告警内容）。
@@ -72,12 +73,45 @@
   `connector-e2e`（真实二进制 + mock writer/EVE）与 `connector-image`，并把 connector 纳入
   cppcheck/clang-tidy/ctest/ASan+UBSan。该二进制不进入 release 资产（release workflow 未改动）。
 
+## SPK-01：Zeek 自定义 log writer（真实 Zeek → connector → mock Kafka）
+
+- `docker/zeek-ndpi` 镜像内新增 Zeek 9.0.2 `WriterBackend` 插件
+  `PROBE::UDSWriter`（脚本名 `PROBE_UDS`），将 `conn/http/dns/ssl/files` 以单条 JSON
+  帧写入 `probe-connector` 的 Unix domain socket；`notice` 不进入 writer，保持默认
+  `notice.log`。`zeek -N` 同时列出 `NDPI::Zeek` 与 `PROBE::UDSWriter`，nDPI 插件与
+  `main.zeek` 行为、M1 回归不变。
+- 写路径不落盘、不阻塞 Zeek logging 线程：每 stream 有界队列（默认 8192 条 /
+  16 MiB，满则丢新并审计）+ 独立 sender/reader 线程；connect 有界非阻塞，发送
+  `EAGAIN`/慢 reader 不反压 capture。
+- 协议：请求 1 MiB / 响应 8 KiB body 上限、`seq` 每连接单调且重连重置、`epoch`
+  校验；`ACK` 可累积；`BACKPRESSURE` 同 seq 退避重试，若其后已有新帧则重连重排；
+  `KAFKA_UNAVAILABLE` → 停止写入（C，不缓存、逐条丢新并审计），
+  `CONNECTOR_STOPPING` → 按 connector 不可用（B，有界队列 + 重连）；
+  `INTERNAL`/`PROTOCOL`/半帧 → 关闭并按序重发未 ACK 帧。
+- **本轮不实现磁盘缓存（SPK-04 推迟）**：B/C 期间只保留有界内存队列，超出或停机
+  即丢弃并审计，记录**会丢**；C 的恢复只依赖 SPK-04 状态文件重新变为 `A`。
+- CI：`zeek-writer.yml`（push/PR，阻塞 job）构建镜像并以非 root `zeek -N` 验证双
+  插件、重跑 M1 nDPI 回归；真实 Zeek 9.0.2 读 pcap + 真实 `probe-connector`（mock
+  Kafka）端到端校验 conn/http/dns（有则 ssl/files）、两个 topic、envelope、
+  `observed_at` 对齐 Zeek `ts`、`community_id`、nDPI 五个原始字段（当前在
+  `raw`，同时接受未来 `payload.unmapped`）、routed stream 无 ASCII 数据行、
+  `notice` 不外发、connector 重启重连、mock probe 切 C 停写与恢复。另有 writer
+  核心单元/组件测试（含 ASan/UBSan）。
+
+
 ## 明确未验证（不得当作已通过）
 
-- **真实 zeek 消费未验证**：CI 的 netns 用例只验证对端建入容器 netns、MTU/up 与
-  `rx_packets` 收到转发帧，不证明真实 zeek 进程正确解析流量。
+- **probe 分发链路中的真实 zeek 消费未验证**：CI 的 netns 用例只验证对端建入容器
+  netns、MTU/up 与 `rx_packets` 收到转发帧，不证明真实 zeek 进程正确解析 probe 转发
+  的流量；SPK-01 的 writer e2e 验证的是 Zeek 读仓库 pcap → connector 路径，两者不同。
 - **connector 真实 Kafka/SASL_SSL/TLS、真实 SIGKILL 与 UDS 慢读者/队列满端到端压测
   未验证**：v1 只验收 mock Kafka（issue #70）；BACKPRESSURE 仅由单元/组件测试覆盖。
+- **SPK-01 磁盘缓存未实现（SPK-04 推迟）**：writer 在 connector 不可用（B）和 Kafka
+  不可达（C）期间只有有界内存队列，溢出/停机/进入 C 即丢弃并审计，**记录会丢**；
+  未做长时间队列打满、真实 SIGKILL/断电、宿主/SELinux UDS 权限与 live netns 联调。
+- **SPK-01 未验证 nDPI 之外的新协议流**：e2e 使用仓库内 M1 pcap 与回环 timer 流覆盖
+  conn/http/dns（视 pcap 内容含 ssl/files）；真实业务流量下的多 stream 并发/长期
+  稳定性未压测。C 恢复依赖 SPK-04 状态文件，文件缺失时 writer 保持 C 到 Zeek 重启。
 - 高 PPS 性能、IPv6 规则未验证；HTTPS 不在 v1 范围。
 - 验收标准第 4、5 条仅由 dispatch 单元测试覆盖，不声称真实链路已验证。
 

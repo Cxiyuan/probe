@@ -1,6 +1,8 @@
 # SPK-01：自定义 Zeek log writer（WP0 草案）
 
-> 状态：WP0 技术验证草案，**不是已冻结契约**。本文件只用于评审和后续实现，不代表 v1 已完成。
+> 状态：WP0 设计原文 + SPK-01 实现记录。§1–§10 保留 WP0 评审时的草案文本（含
+> “B 缓存”等尚未实现的 SPK-04 目标）；**实际落地行为以 §11 为准**。实现分支
+> `feat/zeek-log-writer`，PR 见 §11.6；构建/测试全部在 GitHub Actions 完成。
 > 关联：issue #62 / ADR-0001 第 4.8、4.10.1 节。
 > 约束：所有构建/测试走 GitHub Actions，本地不编译。
 
@@ -148,3 +150,173 @@ WP0 默认按 UDS 设计；Broker 仅在 UDS 无法满足（如跨主机）时�
 3. 半帧重发是否会造成重复？`event_id` 由谁生成（见 OCSF §9）？
 4. 队列满丢新 vs 丢旧？是否需要按 stream 优先级？
 5. 多 connector 实例/多 probe 时 UDS 路径如何隔离？
+
+## 11. SPK-01 实现状态（`feat/zeek-log-writer`）
+
+本节记录实际落地内容；与 §1–§10 草案不一致处，以本节为准。
+
+### 11.1 插件、镜像与加载方式
+
+- Zeek 9.0.2 `logging::WriterBackend` C++ 插件，插件名 `PROBE::UDSWriter`，
+  注册名为 `PROBE_UDS`，脚本侧写作 `Log::WRITER_PROBE_UDS`。
+  Zeek 9.0.2 的 `WriterBackend` API 满足需求，无需降级方案：`DoWrite()` 在
+  Zeek logging 线程被调用，后台 sender/reader 线程负责 UDS 与响应处理。
+- 源码：`docker/zeek-ndpi/writer-plugin/`（独立 Zeek 插件目录，与 nDPI 插件
+  `docker/zeek-ndpi/plugin/` 分离，互不影响构建、激活与 M1 回归）。
+- 镜像：`docker/zeek-ndpi/Dockerfile` 新增 `writer-build` stage（复用
+  `plugin-build` 工具链），产物 `lib/PROBE-UDSWriter.<arch>.so` +
+  `__zeek_plugin__` 安装到 `/opt/zeek-probe-writer/plugin`。运行时
+  `ZEEK_PLUGIN_PATH=/opt/zeek-ndpi/plugin:/opt/zeek-probe-writer/plugin`，
+  `ZEEK_PLUGIN_ACTIVATE=NDPI::Zeek,PROBE::UDSWriter`；`zeek -N` 同时列出两个
+  插件。镜像仍为 `linux/amd64`、非 root 运行、基础镜像与 nDPI pin 未变。
+- 脚本：`docker/zeek-ndpi/scripts/probe-writer.zeek`，由 `entrypoint.sh`
+  默认追加（`ZEEK_PROBE_WRITER_SCRIPT` 可覆盖；置空恢复旧行为）。默认把
+  `Conn/HTTP/DNS/SSL/Files` 五个 stream 的 `default` ASCII filter 移除，改为
+  `ProbeWriter::filter_name`（`probe-uds`）+ `Log::WRITER_PROBE_UDS`，`path`
+  即 stream 名。`notice` 不在 routes 中，仍写默认 ASCII `notice.log`，**不会**
+  进入 writer/connector/Kafka。
+- 记录序列化使用 Zeek 自带 JSON formatter（`TS_EPOCH`，即 `ts` 仍为原始
+  epoch 秒），字段名/值由 Zeek 决定，writer 不增删改字段；`event_id` 由
+  connector 生成（writer 不引入额外字段）。
+
+### 11.2 配置项与默认值
+
+脚本常量（均 `&redef`，经 `ProbeWriter::filter_config()` 传入 filter 的
+`config` 表；C++ 侧 `parse_client_config()` 校验）：
+
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `socket_path` | `/run/probe/zeek-log.sock` | connector 数据面 UDS（writer 为 client） |
+| `state_file` | `/run/probe/egress/connector-state.json` | SPK-04 控制状态，仅用于离开 C |
+| `queue_capacity` | 8192 | 每 stream 队列条数上限 |
+| `queue_bytes` | 16777216 (16 MiB) | 每 stream 队列字节上限 |
+| `max_inflight_frames` | 64 | 已发送未 ACK 帧数上限（慢 connector 时封顶内存） |
+| `max_inflight_bytes` | 8388608 (8 MiB) | 已发送未 ACK 字节上限 |
+| `reconnect_initial_ms` | 100 | 指数退避初值 |
+| `reconnect_max_ms` | 5000 | 指数退避上限 |
+| `connect_timeout_ms` | 1000 | 有界非阻塞 connect（sender 线程） |
+| `write_stall_timeout_ms` | 5000 | 发送无进展超时 → 关闭 + 重连 |
+| `state_poll_ms` | 500 | C 状态轮询状态文件间隔 |
+| `flush_timeout_ms` | 2000 | `DoFinish()` 有界排空上限 |
+| `audit_interval_ms` | 5000 | 周期审计行间隔；0 关闭周期行（final 行仍输出） |
+| `enabled` | T | F 时保留默认 ASCII writer（e2e timer 脚本用） |
+| `remove_default_filter` | T | 是否移除 routed stream 的 `default` filter |
+| `filter_name` | `probe-uds` | filter 名 |
+| `routes` | Conn/HTTP/DNS/SSL/Files | stream 表 |
+
+### 11.3 帧、线程、队列、丢弃、重连、半帧（实际行为）
+
+- 线协议与 §4 一致；补充冻结语义：`len` 指**后续 body 字节数**，不含 4 字节
+  `len` 前缀。请求上限 1 MiB、响应上限 8 KiB 均按 body 计（writer 与
+  connector 一致）；恰好等于上限合法，超 1 字节即拒绝。
+- 每 stream 一个 writer 实例：`Write()` 只做 JSON 序列化 + 有界入队，
+  **不 connect、不写盘、不阻塞**；sender 线程负责连接、编码、非阻塞写、
+  退避重连；每连接一个 reader 线程解码响应并校验
+  `len/ver/type/seq/epoch`。任意队列/错误路径都不反压 Zeek capture。
+- 队列：条数 + 字节双上限，满时**丢新记录**并累计审计（`queue_drop_new`），
+  已有记录保持 stream 内 FIFO；`max_inflight_*` 为第二道内存上限。
+- `seq` 每连接从 1 递增、严格单调；重连后重置。响应 `seq` 必须匹配当前
+  inflight 最早帧，`epoch` 必须匹配连接建立后首个响应记录的 epoch，否则按
+  协议错误关闭连接并重连（`epoch` 变更时 ACK/ERROR 均视为非法）。
+- `ACK` 逐帧匹配并释放 inflight（connector 可合并 ACK：ACK 之前的所有 inflight
+  均视为已确认）。
+- `BACKPRESSURE`：保留该帧，退避后**同 seq** 重试；仅当该帧仍是最后已发送帧
+  时安全；若其后已有新帧发送，则关闭连接、把未 ACK 帧按原顺序放回队首并以
+  新 seq 重发（可能重复，去重靠 `event_id`）。审计
+  `backpressure` / `backpressure_retry`。
+- `INTERNAL`/`PROTOCOL`：关闭连接 + 审计，按重连退避恢复。
+- `KAFKA_UNAVAILABLE`：进入 C。**清空队列/inflight/backpressure 重试缓冲，
+  本进程内不再写任何记录（不缓存、会丢）**，审计 `kafka_unavailable`；C 期间
+  新记录直接丢弃并累计 `c_state_drop_new`，不再尝试连接。仅当 SPK-04 状态
+  文件变为 `"state":"A"` 且 mtime 晚于进入 C 的时刻（或进入 C 时文件不存在
+  的最近 2 s 回退）时审计 `kafka_recovered` 并重连；状态文件缺失则保持 C 直到
+  Zeek 重启。
+- `CONNECTOR_STOPPING`：按 connector 不可用（B）处理——关闭连接、未 ACK 帧
+  放回队首、按退避重连；**不**进入 C，也**不**写任何磁盘缓存。审计
+  `connector_stopping`。
+- 半帧（请求）：若一帧只写出部分字节后连接断开，整条 payload 放回队首，重连
+  后以新 seq 重发；审计 `half_frame`（按帧计一次）。响应半帧：已读字节按
+  `len` 丢弃，连接关闭重连；不计入 ACK。
+- `DoFinish()`：停止接收新记录，在有界 `flush_timeout_ms` 内等待队列 + inflight
+  排空；超时则丢弃剩余记录并计入 `dropped_finish`，随后 join 线程并输出
+  `event=final` 审计行（含累计计数）。停机不无限阻塞 Zeek。
+- 审计输出到 stderr 一行一条：`PROBE_UDS audit stream=<s> event=<e> ...`；
+  队列/审计内部有上限，stderr 阻塞或审计过载不会阻塞 sender（审计自身可丢，
+  计入 `audit_dropped`）。
+
+### 11.4 失败语义（与 §6 的差异）
+
+**本轮不实现磁盘缓存（SPK-04 推迟）**。因此：
+
+| 场景 | 实际行为 | 是否缓存 |
+| --- | --- | --- |
+| connector 不存在/拒绝/崩溃（B） | 有界内存队列 + 指数退避重连；队列满丢新并审计 | 否，**会丢** |
+| connector 重启 | 重连；队首未 ACK 帧以新 seq 重发；seq 重置 | 否 |
+| Kafka 不可达（connector 存活，C） | 收到 `KAFKA_UNAVAILABLE` 后清队停写，逐条丢新并审计；`state_file` 变 A 后恢复 | 否，**会丢** |
+| `CONNECTOR_STOPPING` | 按 B 处理（队列 + 重连） | 否，**会丢** |
+| 队列/inflight 满、慢读 | 丢新 + 审计；不反压 capture | 否，**会丢** |
+| `INTERNAL`/`PROTOCOL`/半帧 | 关闭 + 重连；未 ACK 帧按序重发 | 否 |
+| 磁盘满/IO 错误 | 不适用（writer 不写盘） | — |
+
+- C 与 B 的判定**只**依赖数据面错误帧：`KAFKA_UNAVAILABLE` → C；
+  `CONNECTOR_STOPPING`/普通断连 → B。不会把 C 当 B 缓存，也不会把 B 当 C
+  永久停写。C 的恢复只能由 SPK-04 状态文件 `A` 触发（该文件由 connector 在
+  广播 `KAFKA_UNAVAILABLE` **之前**写入，避免竞态）。
+- 普通断连但状态文件显示新鲜 C 时：本轮与 §4.1 草案的差别是**不**据此直接进
+  C（writer 只在收到数据面 `KAFKA_UNAVAILABLE` 时进 C），而是保持 B 重连；
+  重连后 connector 会再次逐帧返回 `KAFKA_UNAVAILABLE`，随即进入 C。这样避免
+  仅凭文件时间戳误判，同时不会把 C 当 B 长期缓存。
+
+### 11.5 与 connector 的边界
+
+- connector 数据面负责：读取帧、`stream` 路由（conn/http/dns/ssl/files →
+  `probe.zeek.v1`）、生成 `event_id`、`observed_at`（Zeek `ts` → RFC3339 ms）、
+  envelope 与 Kafka 投递；`notice` 不在路由表，writer 也不发送。
+- 当前 connector（main `56b0493`）OCSF mapper 尚未落地（FEAT-05），envelope 为
+  `payload=null` + `raw=<Zeek JSON>` 回退；writer 侧不感知该差异。
+- Kafka 不可达时 connector 先落 SPK-04 状态文件（`"state":"C"`）再广播
+  `KAFKA_UNAVAILABLE`；writer 收到错误帧即 C。优雅停机在 A 下发送
+  `CONNECTOR_STOPPING`。
+
+### 11.6 测试与 CI 证据
+
+工作流：`.github/workflows/zeek-writer.yml`（push 全部分支 + PR；paths：
+`docker/zeek-ndpi/**`、工作流自身；两个阻塞 job，无 `continue-on-error`）。
+
+1. `writer-core`：CMake 构建 writer 核心 + `ctest`，含 ASan/UBSan 构建。
+   覆盖：帧编码/解码边界（1 MiB body、截断、非法长度/stream/版本）、响应
+   解析（seq/epoch 校验、错误码、8 KiB body、半帧）、队列双上限与丢新审计、
+   重连/退避、`CONNECTOR_STOPPING`、`KAFKA_UNAVAILABLE` 不缓存 + 状态文件
+   恢复、`BACKPRESSURE` 同 seq 重试、`finish()` 有界排空。
+2. `writer-e2e`：构建 `zeek-ndpi:ci` 镜像（记录耗时）→ 非 root `zeek -N`
+   断言 `NDPI::Zeek` 与 `PROBE::UDSWriter` → 重跑 M1 pcap 回归（nDPI 插件
+   不变）→ 构建真实 `probe-connector`（mock Kafka）→ 用 m1 pcap 跑真实
+   Zeek 9.0.2 + `main.zeek` + `probe-writer.zeek`：
+   - connector 收到 conn/http/dns（有 files/ssl 则一并校验）帧；两个 topic
+     均有合法 envelope（`event_id`/`observed_at` 对齐 Zeek `ts`/
+     `community_id` 或回退 key）；
+   - 五个 nDPI 字段（`ndpi_master/ndpi_app/ndpi_category/ndpi_confidence/
+     ndpi_guessed`）经 writer → connector → mock Kafka 后原样保留（当前
+     envelope 在 `raw`，断言同时接受未来 `payload.unmapped`）；
+   - routed stream 不再产生 ASCII 数据行；`notice` 不进入 connector/Kafka；
+   - 无 reader / 慢 connector 不阻塞 Zeek；connector 重启后重连、seq 重置且
+     无事件丢失计数；
+   - mock probe 文件切到不可用 → `KAFKA_UNAVAILABLE` → C：停写、逐条丢新
+     审计、sink 不增长；切回可用 → 状态文件 A → 恢复（恢复窗口内的 gap 由
+     设计丢弃，允许 seq 缺口）；
+   - 非 root 跑 pcap 证明插件不要求 root（timer 流用 root + NET_RAW 仅为
+     `-i lo` 抓包）。
+
+   CI 运行记录（PR push head）：<待回填：run URL / run id、各 job 结论、
+   镜像构建耗时、关键日志行>。
+
+### 11.7 剩余风险与未验证项
+
+- 真实 Kafka/SASL/TLS 未在本 writer CI 中验证（e2e 用 connector 自带 mock
+  Kafka sink）；connector 侧 feat 由 connector 工作流覆盖。
+- 磁盘缓存未实现（SPK-04 推迟）；B/C 期间丢数据是**预期行为**，不计作缺陷。
+- 真实 SIGKILL/断电压力、长时间队列打满、live netns/宿主 UDS 权限
+  （SELinux/AppArmor）未做压测；留待 WP7/SPK-04 联调。
+- C 恢复依赖状态文件；文件缺失时 writer 保持 C 到 Zeek 重启（不冒险写数据）。
+- 跨 stream 全局顺序不承诺；同 stream 在重连/半帧重发时可能重复（按
+  `event_id` 去重）。

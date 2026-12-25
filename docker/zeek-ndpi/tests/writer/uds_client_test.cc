@@ -1,0 +1,562 @@
+#include <chrono>
+#include <cstdint>
+#include <fstream>
+#include <memory>
+#include <string>
+
+#include "test_support.h"
+#include "writer/UdsClient.h"
+
+namespace {
+
+using probe::writer::ClientStats;
+using probe::writer::UdsClient;
+using probe::writer::UdsClientConfig;
+
+std::string payload(int value) {
+    return "{\"n\":" + std::to_string(value) + "}";
+}
+
+void write_state_file(const std::string& path, const std::string& state) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    test::require(out.good(), "cannot create state file " + path);
+    out << "{\"state\":\"" << state << "\",\"epoch\":1}\n";
+    out.close();
+    test::require(out.good(), "cannot write state file " + path);
+}
+
+class Harness {
+public:
+    explicit Harness(std::string socket_path) : socket_path_(std::move(socket_path)) {
+        config_.socket_path = socket_path_;
+        config_.stream = "conn";
+        config_.queue_capacity = 64;
+        config_.queue_bytes = 64U * 1024U;
+        config_.max_inflight_frames = 8;
+        config_.max_inflight_bytes = 64U * 1024U;
+        config_.reconnect_initial_ms = 10;
+        config_.reconnect_max_ms = 50;
+        config_.connect_timeout_ms = 200;
+        config_.write_stall_timeout_ms = 200;
+        config_.state_poll_ms = 20;
+        config_.flush_timeout_ms = 300;
+        config_.audit_interval_ms = 0;
+    }
+
+    ~Harness() {
+        if (client_) {
+            client_->finish();
+        }
+    }
+
+    Harness(const Harness&) = delete;
+    Harness& operator=(const Harness&) = delete;
+
+    void start() {
+        std::string error;
+        client_ = std::make_unique<UdsClient>(config_, audit_.sink());
+        test::require(client_->start(error), "client start failed: " + error);
+    }
+
+    ClientStats stats() const { return client_->stats(); }
+    bool enqueue(const std::string& body) { return client_->enqueue(body); }
+    void finish() { client_->finish(); }
+    bool audit_contains(const std::string& needle) const { return audit_.contains(needle); }
+    std::string audit_text() const { return audit_.joined(); }
+
+    UdsClientConfig config_;
+    test::AuditCapture audit_;
+    std::unique_ptr<UdsClient> client_;
+
+private:
+    std::string socket_path_;
+};
+
+TEST_CASE(client_delivers_and_reconnects_with_seq_reset) {
+    const std::string p1 = payload(1);
+    const std::string p2 = payload(2);
+    const std::string p3 = payload(3);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+
+    test::FakeServer server(path, [p1, p2, p3](int fd, std::size_t index) {
+        if (index == 0) {
+            const test::Request first = test::read_request(fd);
+            test::require_eq(first.seq, std::uint64_t{1}, "conn1 first seq");
+            test::require_eq(first.stream, std::string("conn"), "conn1 first stream");
+            test::require_eq(first.payload, p1, "conn1 first payload");
+            const test::Request second = test::read_request(fd);
+            test::require_eq(second.seq, std::uint64_t{2}, "conn1 second seq");
+            test::require_eq(second.payload, p2, "conn1 second payload");
+            test::send_ack(fd, 1, 77);
+            test::send_ack(fd, 2, 77);
+            test::sleep_ms(200);
+            return;
+        }
+        if (index == 1) {
+            const test::Request request = test::read_request(fd);
+            test::require_eq(request.seq, std::uint64_t{1}, "conn2 seq must reset");
+            test::require_eq(request.payload, p3, "conn2 payload");
+            test::send_ack(fd, 1, 77);
+            test::drain_connection(fd);
+            return;
+        }
+        test::require(false, "unexpected connection " + std::to_string(index));
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.start();
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 3000, "ack p1");
+    test::require(harness.enqueue(p2), "enqueue p2");
+    test::wait_for([&] { return harness.stats().acked_frames >= 2; }, 3000, "ack p2");
+    test::wait_for([&] { return harness.stats().connects >= 2; }, 3000, "reconnect");
+    test::require(harness.enqueue(p3), "enqueue p3");
+    test::wait_for([&] { return harness.stats().acked_frames >= 3; }, 3000, "ack p3");
+
+    const ClientStats stats = harness.stats();
+    test::require_eq(stats.kafka_unavailable, false, "must stay out of C");
+    test::require_eq(stats.protocol_errors, std::uint64_t{0}, "no protocol errors");
+    test::require_eq(stats.sent_frames, std::uint64_t{3}, "each payload sent once");
+    test::require_eq(stats.connects, std::uint64_t{2}, "two connections");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.audit_contains("event=connect"), "connect audit missing");
+    test::require(harness.audit_contains("event=final"), "final audit missing");
+}
+
+TEST_CASE(client_backpressure_retries_same_seq) {
+    const std::string p1 = payload(1);
+    const std::string p2 = payload(2);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+
+    test::FakeServer server(path, [p1, p2](int fd, std::size_t index) {
+        test::require_eq(index, std::size_t{0}, "unexpected connection");
+        const test::Request first = test::read_request(fd);
+        test::require_eq(first.seq, std::uint64_t{1}, "initial seq");
+        test::require_eq(first.payload, p1, "initial payload");
+        test::send_error(fd, 1, 5, test::kBackpressure, "retry later");
+        const test::Request retry = test::read_request(fd);
+        test::require_eq(retry.seq, std::uint64_t{1}, "backpressure retry must reuse seq");
+        test::require_eq(retry.payload, p1, "backpressure retry must reuse payload");
+        test::send_ack(fd, 1, 5);
+        const test::Request second = test::read_request(fd);
+        test::require_eq(second.seq, std::uint64_t{2}, "seq after retry");
+        test::require_eq(second.payload, p2, "payload after retry");
+        test::send_ack(fd, 2, 5);
+        test::drain_connection(fd);
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.start();
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().backpressure_retries >= 1; }, 3000,
+                   "backpressure retry");
+    test::require(harness.enqueue(p2), "enqueue p2");
+    test::wait_for([&] { return harness.stats().acked_frames >= 2; }, 3000, "acks after retry");
+
+    const ClientStats stats = harness.stats();
+    test::require_eq(stats.protocol_errors, std::uint64_t{0}, "same-seq retry is not a violation");
+    test::require(stats.sent_frames >= 3, "initial frame, retry and second frame");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.audit_contains("event=backpressure"), "backpressure audit missing");
+}
+
+TEST_CASE(client_backpressure_with_later_frames_reconnects) {
+    const std::string p1 = payload(1);
+    const std::string p2 = payload(2);
+    const std::string p3 = payload(3);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+
+    test::FakeServer server(path, [p1, p2, p3](int fd, std::size_t index) {
+        if (index == 0) {
+            test::require_eq(test::read_request(fd).seq, std::uint64_t{1}, "conn1 seq 1");
+            test::require_eq(test::read_request(fd).seq, std::uint64_t{2}, "conn1 seq 2");
+            test::require_eq(test::read_request(fd).seq, std::uint64_t{3}, "conn1 seq 3");
+            test::send_error(fd, 1, 5, test::kBackpressure, "retry later");
+            test::sleep_ms(50);
+            return;
+        }
+        if (index == 1) {
+            const test::Request a = test::read_request(fd);
+            const test::Request b = test::read_request(fd);
+            const test::Request c = test::read_request(fd);
+            test::require_eq(a.seq, std::uint64_t{1}, "conn2 seq resets");
+            test::require_eq(b.seq, std::uint64_t{2}, "conn2 seq 2");
+            test::require_eq(c.seq, std::uint64_t{3}, "conn2 seq 3");
+            test::require_eq(a.payload, p1, "conn2 payload 1");
+            test::require_eq(b.payload, p2, "conn2 payload 2");
+            test::require_eq(c.payload, p3, "conn2 payload 3");
+            test::send_ack(fd, 1, 6);
+            test::send_ack(fd, 2, 6);
+            test::send_ack(fd, 3, 6);
+            test::drain_connection(fd);
+            return;
+        }
+        test::require(false, "unexpected connection");
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.start();
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::require(harness.enqueue(p2), "enqueue p2");
+    test::require(harness.enqueue(p3), "enqueue p3");
+    test::wait_for([&] { return harness.stats().acked_frames >= 3; }, 4000, "requeued acks");
+    test::require(harness.stats().connects >= 2, "connection must be replaced");
+
+    const ClientStats stats = harness.stats();
+    test::require_eq(stats.protocol_errors, std::uint64_t{0},
+                     "writer must close instead of sending a non-monotonic seq");
+    test::require_eq(stats.kafka_unavailable, false, "must not enter C");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.audit_contains("backpressure_inflight"),
+                  "backpressure reconnect audit missing");
+}
+
+TEST_CASE(client_epoch_mismatch_reconnects) {
+    const std::string p1 = payload(1);
+    const std::string p2 = payload(2);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+
+    test::FakeServer server(path, [p1, p2](int fd, std::size_t index) {
+        if (index == 0) {
+            const test::Request first = test::read_request(fd);
+            test::require_eq(first.payload, p1, "conn1 payload 1");
+            test::send_ack(fd, 1, 10);
+            const test::Request second = test::read_request(fd);
+            test::require_eq(second.payload, p2, "conn1 payload 2");
+            test::send_ack(fd, 2, 11);
+            test::sleep_ms(50);
+            return;
+        }
+        if (index == 1) {
+            const test::Request request = test::read_request(fd);
+            test::require_eq(request.seq, std::uint64_t{1}, "requeued seq resets");
+            test::require_eq(request.payload, p2, "only the unacked payload is requeued");
+            test::send_ack(fd, 1, 12);
+            test::drain_connection(fd);
+            return;
+        }
+        test::require(false, "unexpected connection");
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.start();
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 3000, "ack p1");
+    test::require(harness.enqueue(p2), "enqueue p2");
+    test::wait_for([&] { return harness.stats().protocol_errors >= 1; }, 3000,
+                   "epoch mismatch detection");
+    test::wait_for([&] { return harness.stats().acked_frames >= 2; }, 4000,
+                   "ack after epoch reconnect");
+
+    test::require(harness.stats().connects >= 2, "epoch mismatch must reconnect");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.audit_contains("epoch_mismatch"), "epoch audit missing");
+}
+
+TEST_CASE(client_kafka_unavailable_drops_and_recovers_via_state_file) {
+    const std::string p1 = payload(1);
+    const std::string p2 = payload(2);
+    const std::string p3 = payload(3);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string state_path = dir.path() + "/connector-state.json";
+
+    test::FakeServer server(path, [p1, p3](int fd, std::size_t index) {
+        if (index == 0) {
+            const test::Request first = test::read_request(fd);
+            test::require_eq(first.seq, std::uint64_t{1}, "pre-C seq");
+            test::require_eq(first.payload, p1, "pre-C payload");
+            test::send_error(fd, 1, 3, test::kKafkaUnavailable, "kafka unavailable");
+            test::sleep_ms(50);
+            return;
+        }
+        if (index == 1) {
+            const test::Request request = test::read_request(fd);
+            test::require_eq(request.seq, std::uint64_t{1}, "post-recovery seq resets");
+            test::require_eq(request.payload, p3,
+                             "records enqueued in C must be dropped, not cached");
+            test::send_ack(fd, 1, 4);
+            test::drain_connection(fd);
+            return;
+        }
+        test::require(false, "unexpected connection");
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.config_.state_file = state_path;
+    harness.start();
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().kafka_unavailable; }, 3000, "C state");
+    test::require(!harness.enqueue(p2), "C must drop new records");
+    test::wait_for([&] { return harness.stats().dropped_c_state >= 1; }, 1000,
+                   "C drop counter");
+    test::sleep_ms(100);
+    test::require_eq(harness.stats().connects, std::uint64_t{1},
+                     "writer must not reconnect while in C");
+
+    write_state_file(state_path, "A");
+    test::wait_for(
+        [&] {
+            const ClientStats stats = harness.stats();
+            return !stats.kafka_unavailable && stats.recovery_events >= 1;
+        },
+        3000, "recovery from C");
+    test::wait_for([&] { return harness.stats().connects >= 2; }, 3000,
+                   "reconnect after recovery");
+    test::require(harness.enqueue(p3), "enqueue p3 after recovery");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 3000,
+                   "ack after recovery");
+
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.audit_contains("event=kafka_unavailable"), "C audit missing");
+    test::require(harness.audit_contains("event=kafka_recovered"), "recovery audit missing");
+}
+
+TEST_CASE(client_stays_in_c_without_state_file) {
+    const std::string p1 = payload(1);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+
+    test::FakeServer server(path, [p1](int fd, std::size_t index) {
+        test::require_eq(index, std::size_t{0}, "unexpected connection");
+        test::require_eq(test::read_request(fd).payload, p1, "pre-C payload");
+        test::send_error(fd, 1, 3, test::kKafkaUnavailable, "kafka unavailable");
+        test::sleep_ms(50);
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.start();
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().kafka_unavailable; }, 3000, "C state");
+    // No state file configured: the writer has no way back to A without a
+    // restart and must keep dropping (no cache).
+    test::sleep_ms(150);
+    test::require(!harness.enqueue(payload(2)), "C must drop new records");
+    test::require_eq(harness.stats().connects, std::uint64_t{1}, "no reconnect in C");
+    test::require_eq(harness.stats().kafka_unavailable_events, std::uint64_t{1},
+                     "one C transition");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+}
+
+TEST_CASE(client_connector_stopping_is_connector_unavailable) {
+    const std::string p1 = payload(1);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+
+    test::FakeServer server(path, [p1](int fd, std::size_t index) {
+        if (index == 0) {
+            test::require_eq(test::read_request(fd).payload, p1, "pre-stop payload");
+            test::send_error(fd, 1, 2, test::kConnectorStopping, "stopping");
+            test::sleep_ms(50);
+            return;
+        }
+        if (index == 1) {
+            const test::Request request = test::read_request(fd);
+            test::require_eq(request.seq, std::uint64_t{1}, "unacked payload must be requeued");
+            test::require_eq(request.payload, p1, "requeued payload");
+            test::send_ack(fd, 1, 3);
+            test::drain_connection(fd);
+            return;
+        }
+        test::require(false, "unexpected connection");
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.start();
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 4000,
+                   "ack after connector restart");
+    const ClientStats stats = harness.stats();
+    test::require(stats.connector_stopping_events >= 1, "stopping event not counted");
+    test::require_eq(stats.kafka_unavailable, false,
+                     "CONNECTOR_STOPPING must not be classified as Kafka C");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.audit_contains("connector_stopping"), "stopping audit missing");
+}
+
+TEST_CASE(client_partial_response_counts_half_frame) {
+    const std::string p1 = payload(1);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string full_ack = test::make_response(test::kTypeAck, 1, 9, test::kOk, "ok");
+
+    test::FakeServer server(path, [p1, full_ack](int fd, std::size_t index) {
+        if (index == 0) {
+            test::require_eq(test::read_request(fd).payload, p1, "pre-close payload");
+            test::send_all(fd, full_ack.substr(0, 3));
+            return;
+        }
+        if (index == 1) {
+            const test::Request request = test::read_request(fd);
+            test::require_eq(request.seq, std::uint64_t{1}, "requeued after half frame");
+            test::require_eq(request.payload, p1, "requeued payload");
+            test::send_ack(fd, 1, 9);
+            test::drain_connection(fd);
+            return;
+        }
+        test::require(false, "unexpected connection");
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.start();
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 4000,
+                   "ack after half-frame reconnect");
+    test::require(harness.stats().half_frames >= 1, "half frame not counted");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+}
+
+TEST_CASE(client_invalid_response_length_disconnects) {
+    const std::string p1 = payload(1);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+
+    test::FakeServer server(path, [p1](int fd, std::size_t index) {
+        if (index == 0) {
+            test::require_eq(test::read_request(fd).payload, p1, "pre-close payload");
+            std::string bogus;
+            test::write_be32(bogus, 5);
+            test::send_all(fd, bogus);
+            return;
+        }
+        if (index == 1) {
+            const test::Request request = test::read_request(fd);
+            test::require_eq(request.seq, std::uint64_t{1}, "requeued after bad length");
+            test::require_eq(request.payload, p1, "requeued payload");
+            test::send_ack(fd, 1, 9);
+            test::drain_connection(fd);
+            return;
+        }
+        test::require(false, "unexpected connection");
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.start();
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().protocol_errors >= 1; }, 3000,
+                   "protocol error detection");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 4000,
+                   "ack after invalid response");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.audit_contains("response_protocol_error"),
+                  "protocol error audit missing");
+}
+
+TEST_CASE(client_queue_drop_new_does_not_block_enqueue) {
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    test::FakeServer server(path, [](int, std::size_t) { test::sleep_ms(400); });
+    server.start();
+
+    Harness harness(path);
+    harness.config_.queue_capacity = 8;
+    harness.config_.queue_bytes = 64U * 1024U;
+    harness.config_.max_inflight_frames = 1;
+    harness.config_.max_inflight_bytes = 64U * 1024U;
+    harness.config_.flush_timeout_ms = 100;
+    harness.start();
+
+    const std::string body = payload(1) + std::string(180, 'x');
+    const auto started = std::chrono::steady_clock::now();
+    for (int i = 0; i < 500; ++i) {
+        (void)harness.enqueue(body);
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+    test::require(elapsed_ms < 2000, "enqueue must never block on the connector");
+    test::require(harness.stats().dropped_queue_full >= 400,
+                  "expected drop-new when the sender is stalled");
+    test::wait_for([&] { return harness.audit_contains("event=queue_drop_new"); }, 2000,
+                   "queue drop audit");
+
+    harness.finish();
+    test::require(harness.stats().dropped_finish >= 1,
+                  "queued records must be counted as dropped at shutdown");
+    test::require(harness.audit_contains("event=final"), "final audit missing");
+}
+
+TEST_CASE(client_finish_drains_acked_records) {
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    test::FakeServer server(path, [](int fd, std::size_t) {
+        for (std::uint64_t seq = 1; seq <= 5; ++seq) {
+            const test::Request request = test::read_request(fd);
+            test::require_eq(request.seq, seq, "finish drain seq");
+            test::require_eq(request.payload, payload(static_cast<int>(seq)),
+                             "finish drain payload");
+            test::send_ack(fd, seq, 1);
+        }
+        test::drain_connection(fd);
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.config_.flush_timeout_ms = 2000;
+    harness.start();
+    for (int i = 1; i <= 5; ++i) {
+        test::require(harness.enqueue(payload(i)), "enqueue for drain");
+    }
+    harness.finish();
+
+    const ClientStats stats = harness.stats();
+    test::require_eq(stats.acked_frames, std::uint64_t{5}, "all records acked before exit");
+    test::require_eq(stats.dropped_finish, std::uint64_t{0}, "no drops during a clean drain");
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.audit_contains("event=final"), "final audit missing");
+}
+
+TEST_CASE(client_finish_without_connector_drops_and_audits) {
+    test::TempDir dir;
+    const std::string path = dir.path() + "/missing.sock";
+
+    Harness harness(path);
+    harness.config_.flush_timeout_ms = 100;
+    harness.start();
+    for (int i = 1; i <= 3; ++i) {
+        test::require(harness.enqueue(payload(i)), "enqueue without connector");
+    }
+    harness.finish();
+
+    const ClientStats stats = harness.stats();
+    test::require_eq(stats.dropped_finish, std::uint64_t{3},
+                     "shutdown must count in-memory records as dropped");
+    test::require_eq(stats.kafka_unavailable, false, "missing connector is B, not C");
+    test::require(harness.audit_contains("event=final"), "final audit missing");
+}
+
+TEST_CASE(client_rejects_empty_payload) {
+    test::TempDir dir;
+    const std::string path = dir.path() + "/missing.sock";
+    Harness harness(path);
+    harness.start();
+    test::require(!harness.enqueue(""), "empty payload must be dropped");
+    harness.finish();
+    test::require_eq(harness.stats().dropped_invalid, std::uint64_t{1},
+                     "empty payload counter");
+    test::require(harness.audit_contains("empty_payload"), "empty payload audit missing");
+}
+
+}  // namespace
