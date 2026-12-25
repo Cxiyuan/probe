@@ -17,7 +17,7 @@ test.describe("登录闭环", () => {
     await page.goto("/")
     await expect(page).toHaveURL(/\/login$/)
     await expect(
-      page.getByRole("heading", { name: "管理员登录" })
+      page.getByText("管理员登录", { exact: true })
     ).toBeVisible()
     await captureScreen(page, "01-login")
 
@@ -37,7 +37,7 @@ test.describe("登录闭环", () => {
     await page.getByRole("button", { name: "退出登录" }).click()
     await expect(page).toHaveURL(/\/login$/)
     await expect(
-      page.getByRole("heading", { name: "管理员登录" })
+      page.getByText("管理员登录", { exact: true })
     ).toBeVisible()
   })
 })

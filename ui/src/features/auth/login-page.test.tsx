@@ -13,9 +13,8 @@ describe("LoginPage", () => {
 
     renderWithProviders(<LoginPage />, { route: "/login" })
 
-    expect(
-      await screen.findByRole("heading", { name: "管理员登录" })
-    ).toBeInTheDocument()
+    // CardTitle 渲染的是 div，不是 heading；按文本断言更贴近实际 DOM。
+    expect(await screen.findByText("管理员登录")).toBeInTheDocument()
 
     const password = screen.getByLabelText("口令")
     expect(password).toHaveAttribute("type", "password")
@@ -35,7 +34,7 @@ describe("LoginPage", () => {
     })
 
     renderWithProviders(<LoginPage />, { route: "/login" })
-    await screen.findByRole("heading", { name: "管理员登录" })
+    await screen.findByText("管理员登录")
 
     const user = userEvent.setup()
     await user.type(screen.getByLabelText("口令"), "bad-password")
