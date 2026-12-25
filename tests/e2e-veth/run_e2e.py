@@ -1648,9 +1648,19 @@ def scenario_write_error(env: Env) -> None:
         lambda: stats_counter(probe.stats(), "captured") - stats_counter(base, "captured") >= 300,
         timeout=20.0,
     )
+    # A tmpfs cannot be remounted read-only while the probe still holds an
+    # open .part file. The spool rotates an idle segment once
+    # segment_interval_ms elapses and then closes the fd, so wait for both the
+    # last commit and the closed writer before injecting the fault.
+    spool_dir = tmpfs / "spool"
+    wait_for(
+        "spool to commit every healthy-phase frame and finalize the active segment",
+        lambda: probe.stats()["spool"].get("frames_written", 0) >= 300
+        and not partial_segments(spool_dir), timeout=20.0,
+    )
     before = probe.stats()
     written_before = before["spool"].get("frames_written", 0)
-    check(written_before >= 1, "expected at least one complete segment before the write fault")
+    check(written_before >= 300, "expected all 300 healthy-phase frames in complete segments")
 
     env.remount(tmpfs, "ro")
     fault = [build_udp_frame(CLIENT_IP, SERVER_IP, CLIENT_SPORT, SERVER_PORT, 7400 + index,
