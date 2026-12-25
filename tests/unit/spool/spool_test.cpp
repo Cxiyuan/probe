@@ -1289,6 +1289,9 @@ void test_restart_recovery_does_not_double_count() {
         return;
     }
     std::vector<std::uint8_t> frame = make_frame(40000, 41);
+    // 按大小轮转发生在写入之后：第 2 帧落盘后完成段 1（2 帧），第 3 帧进入
+    // 活动段；stop() 完成活动段 → 磁盘上共 2 段（2 帧 + 1 帧）。
+    fixture.spool->submit(view_of(frame));
     fixture.spool->submit(view_of(frame));
     fixture.spool->submit(view_of(frame));
     CHECK_TRUE(wait_for([&fixture]() {
@@ -1303,6 +1306,7 @@ void test_restart_recovery_does_not_double_count() {
     CHECK_EQ(first.state, probe::SpoolState::kStopped);
     CHECK_EQ(first.segment_count, static_cast<std::uint64_t>(2));
     CHECK_EQ(first.used_bytes, expected_used);
+    CHECK_EQ(first.frames_written, static_cast<std::uint64_t>(3));
     CHECK_EQ(list_spool_segments(directory).size(), static_cast<std::size_t>(2));
 
     // 同一实例恢复：重新扫描目录，段索引/占用不得重复累计。
@@ -1317,7 +1321,7 @@ void test_restart_recovery_does_not_double_count() {
     const probe::SpoolGauges second = fixture.stats.spool();
     CHECK_EQ(second.segment_count, static_cast<std::uint64_t>(2));
     CHECK_EQ(second.used_bytes, expected_used);
-    CHECK_EQ(second.frames_written, static_cast<std::uint64_t>(2));
+    CHECK_EQ(second.frames_written, static_cast<std::uint64_t>(3));
     CHECK_EQ(list_spool_segments(directory).size(), static_cast<std::size_t>(2));
     CHECK_FALSE(second.handoff_enabled);  // 默认不启用 handoff 时 gauge 明确关闭
     remove_temp_dir(directory);
