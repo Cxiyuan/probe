@@ -341,9 +341,10 @@ WP0 默认按 UDS 设计；Broker 仅在 UDS 无法满足（如跨主机）时�
      - `timer shutdown: final audit present, no notice in probe.zeek.v1`；
      - `writer e2e OK: real Zeek -> PROBE_UDS -> connector -> mock Kafka,
        nDPI preserved, reconnect recovered, C audited with no cache`。
-   - 说明：表格中的 head 之后再合入的仅 `.md` 变更（本节）不会触发
-     `zeek-writer.yml`（paths 只含 `docker/zeek-ndpi/**` 与工作流自身），
-     故上述 run 即最终代码状态的验证记录。
+   - 说明：表中的 writer/e2e 证据固定在代码 head `712097a`；之后的提交只改
+     本节文字（`.md`）。`push` 事件受 paths 过滤不会重跑；`pull_request`
+     事件按 PR 整体 diff 判定，仍会重跑同一套用例，所覆盖的
+     `docker/zeek-ndpi/**` 内容与 `712097a` 完全一致。
 
 ### 11.7 剩余风险与未验证项
 
