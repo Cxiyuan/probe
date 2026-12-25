@@ -325,6 +325,12 @@ def _map_dns(
         if answers_raw
         else _get(record, "TTLs")
     )
+    # TTLs are consumed only when every entry can be placed on an answer;
+    # extra, non-list, or malformed TTL values stay verbatim in ``unmapped``.
+    ttls_for_answers = ttls_raw
+    if ttls_raw is not None and _aligned_ttls(answers_raw, ttls_raw) is None:
+        ttls_for_answers = None
+        consumed.discard("TTLs")
 
     query_type = qtype_name or qtype_from_raw
     rcode = rcode_name or rcode_from_raw
@@ -339,7 +345,7 @@ def _map_dns(
     payload["rcode"] = rcode
     if transaction_id is not None and transaction_id >= 0:
         payload["transaction_id"] = transaction_id
-    answers = _dns_answers(answers_raw, ttls_raw)
+    answers = _dns_answers(answers_raw, ttls_for_answers)
     if answers is not None:
         payload["answers"] = answers
     if protocol_num is None and proto is not None:
@@ -399,18 +405,30 @@ def _map_http(
 
     if status_code is not None and 100 <= status_code <= 599:
         response: dict[str, Any] = {"code": status_code}
-        length = response_body_len if response_body_len is not None else response_body_len_legacy
-        if length is not None:
-            response["length"] = length
+        if response_body_len is not None:
+            response["length"] = response_body_len
+            if response_body_len_legacy is not None:
+                # OCSF holds one length; keep the conflicting alias auditable.
+                consumed.discard("resp_body_len")
+        elif response_body_len_legacy is not None:
+            response["length"] = response_body_len_legacy
         payload["http_response"] = response
     else:
-        # Preserve an out-of-range/absent status code instead of dropping it.
+        # No usable OCSF status code: neither the code (when out of range) nor
+        # the body lengths may disappear; leave them verbatim in ``unmapped``.
         consumed.discard("status_code")
+        if response_body_len is not None:
+            consumed.discard("response_body_len")
+        if response_body_len_legacy is not None:
+            consumed.discard("resp_body_len")
 
     probe: dict[str, Any] = {}
     mime_type = _first_mime_type(mime_types)
     if mime_type:
         probe["response_mime_type"] = mime_type
+    elif mime_types is not None:
+        # Empty or unusable MIME values are preserved verbatim for audit.
+        consumed.discard("resp_mime_types")
     if request_body:
         probe["request_body"] = request_body
     if response_body:
@@ -543,7 +561,7 @@ def _map_alert(
 ) -> dict[str, Any]:
     observed_ms = _eve_ms(record)
     _consume(record, "timestamp", consumed)
-    _consume(record, "community_id", consumed)
+    _consume_envelope_value(record, "community_id", consumed)
     _consume(record, "flow_id", consumed)
     _consume(record, "event_type", consumed)
     alert = _get(record, "alert")
@@ -695,8 +713,24 @@ def _consume_envelope_fields(
     record: Mapping[str, Any], consumed: set[str]
 ) -> None:
     _consume(record, "ts", consumed)
-    _consume(record, "uid", consumed)
-    _consume(record, "community_id", consumed)
+    _consume_envelope_value(record, "uid", consumed)
+    _consume_envelope_value(record, "community_id", consumed)
+
+
+def _consume_envelope_value(
+    record: Mapping[str, Any], path: str, consumed: set[str]
+) -> None:
+    """Consume an envelope field only when the envelope can represent it.
+
+    ``null``/``""``/``"-"`` are Zeek unset markers and count as consumed;
+    a non-string value cannot be placed in the envelope, so it stays in
+    ``unmapped`` for audit instead of being dropped silently.
+    """
+    value = _get(record, path, _MISSING)
+    if value is _MISSING:
+        return
+    if value is None or isinstance(value, str):
+        consumed.add(path)
 
 
 def _flatten(
@@ -917,6 +951,23 @@ def _dns_answers(answers: Any, ttls: Any) -> list[dict[str, Any]] | None:
                 entry["ttl"] = ttl
         result.append(entry)
     return result
+
+
+def _aligned_ttls(answers: Any, ttls: Any) -> list[Any] | None:
+    """Return TTLs only when every value maps cleanly onto an answer.
+
+    ``None`` means the whole array must stay in ``unmapped``: a partially
+    mapped TTL list would silently drop the values that do not fit.
+    """
+    if not isinstance(ttls, list) or not isinstance(answers, list):
+        return None
+    if len(ttls) > len(answers):
+        return None
+    for value in ttls:
+        parsed = _int_like(value)
+        if parsed is None or parsed < 0:
+            return None
+    return ttls
 
 
 def _zeek_ts(record: Mapping[str, Any]) -> float:

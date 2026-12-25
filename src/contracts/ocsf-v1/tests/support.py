@@ -133,6 +133,146 @@ EXPECTED_MAPPED = {
 }
 
 
+MISSING = object()
+
+# Source leaf path -> final output path(s) on the mapped event. Every present
+# source leaf that is not preserved under payload.unmapped must resolve here:
+# "consumed" only counts when the value is visible in the final output.
+# Paths may index arrays ("payload.answers.0.ttl").
+EXPECTED_OUTPUT = {
+    "conn": {
+        "ts": ("observed_at", "payload.time", "payload.start_time"),
+        "uid": ("zeek_uid",),
+        "id.orig_h": ("payload.src_endpoint.ip",),
+        "id.orig_p": ("payload.src_endpoint.port",),
+        "id.resp_h": ("payload.dst_endpoint.ip",),
+        "id.resp_p": ("payload.dst_endpoint.port",),
+        "proto": ("payload.connection_info.protocol_num",),
+        "duration": ("payload.probe.zeek.duration",),
+        "orig_bytes": ("payload.probe.zeek.orig_bytes",),
+        "resp_bytes": ("payload.probe.zeek.resp_bytes",),
+        "orig_pkts": ("payload.probe.zeek.orig_pkts",),
+        "resp_pkts": ("payload.probe.zeek.resp_pkts",),
+        "community_id": ("community_id",),
+    },
+    "dns": {
+        "ts": ("observed_at", "payload.time"),
+        "uid": ("zeek_uid",),
+        "id.orig_h": ("payload.src_endpoint.ip",),
+        "id.orig_p": ("payload.src_endpoint.port",),
+        "id.resp_h": ("payload.dst_endpoint.ip",),
+        "id.resp_p": ("payload.dst_endpoint.port",),
+        "proto": ("payload.connection_info.protocol_num",),
+        "trans_id": ("payload.transaction_id",),
+        "query": ("payload.query.hostname",),
+        "qtype": ("payload.query.type",),
+        "qtype_name": ("payload.query.type",),
+        "rcode": ("payload.rcode",),
+        "rcode_name": ("payload.rcode",),
+        "answers": ("payload.answers",),
+        "TTLs": ("payload.answers.0.ttl",),
+        "community_id": ("community_id",),
+    },
+    "http": {
+        "ts": ("observed_at", "payload.time"),
+        "uid": ("zeek_uid",),
+        "id.orig_h": ("payload.src_endpoint.ip",),
+        "id.orig_p": ("payload.src_endpoint.port",),
+        "id.resp_h": ("payload.dst_endpoint.ip",),
+        "id.resp_p": ("payload.dst_endpoint.port",),
+        "proto": ("payload.connection_info.protocol_num",),
+        "method": ("payload.http_request.http_method",),
+        "host": (
+            "payload.http_request.url.hostname",
+            "payload.http_request.url.url_string",
+        ),
+        "uri": ("payload.http_request.url.url_string",),
+        "user_agent": ("payload.http_request.user_agent",),
+        "request_body_len": ("payload.http_request.body_length",),
+        "response_body_len": ("payload.http_response.length",),
+        "status_code": ("payload.http_response.code",),
+        "resp_mime_types": ("payload.probe.http.response_mime_type",),
+        "community_id": ("community_id",),
+    },
+    "ssl": {
+        "ts": ("observed_at", "payload.time"),
+        "uid": ("zeek_uid",),
+        "id.orig_h": ("payload.src_endpoint.ip",),
+        "id.orig_p": ("payload.src_endpoint.port",),
+        "id.resp_h": ("payload.dst_endpoint.ip",),
+        "id.resp_p": ("payload.dst_endpoint.port",),
+        "server_name": ("payload.tls.sni",),
+        "version": ("payload.tls.version",),
+        "cipher": ("payload.tls.cipher",),
+        "subject": ("payload.tls.certificate.subject",),
+        "issuer": ("payload.tls.certificate.issuer",),
+        "ja3": ("payload.tls.ja3_hash",),
+        "ja3s": ("payload.tls.ja3s_hash",),
+        "validation_status": ("payload.probe.tls.validation_status",),
+        "community_id": ("community_id",),
+    },
+    "files": {
+        "ts": ("observed_at", "payload.time"),
+        "uid": ("zeek_uid",),
+        "fuid": ("payload.probe.file.fuid",),
+        "tx_hosts": ("payload.probe.file.tx_hosts",),
+        "rx_hosts": ("payload.probe.file.rx_hosts",),
+        "conn_uids": ("payload.probe.file.conn_uids",),
+        "mime_type": ("payload.probe.file.mime_type",),
+        "filename": ("payload.probe.file.name",),
+        "total_bytes": ("payload.probe.file.size",),
+        "md5": ("payload.probe.file.hashes.md5",),
+        "sha1": ("payload.probe.file.hashes.sha1",),
+        "sha256": ("payload.probe.file.hashes.sha256",),
+        "community_id": ("community_id",),
+    },
+    "alert": {
+        "timestamp": ("observed_at", "payload.time"),
+        "flow_id": ("flow_id",),
+        "event_type": ("event_type",),
+        "src_ip": ("payload.src_endpoint.ip",),
+        "src_port": ("payload.src_endpoint.port",),
+        "dest_ip": ("payload.dst_endpoint.ip",),
+        "dest_port": ("payload.dst_endpoint.port",),
+        "community_id": ("community_id",),
+        "alert.action": ("payload.probe.suricata.action",),
+        "alert.signature_id": ("payload.probe.suricata.signature_id",),
+        "alert.rev": ("payload.probe.suricata.rev",),
+        "alert.signature": ("payload.finding_info.title",),
+        "alert.category": ("payload.probe.suricata.category",),
+        "alert.severity": ("payload.severity_id",),
+    },
+}
+
+
+def is_absent(value: Any) -> bool:
+    """Zeek unset markers (null, empty string, '-') carry no value to keep."""
+    return value is None or (
+        isinstance(value, str) and value.strip() in ("", "-")
+    )
+
+
+def resolve_path(document: Any, path: str) -> Any:
+    """Resolve a dotted path with optional list indexes; MISSING if absent."""
+    current = document
+    for part in path.split("."):
+        if isinstance(current, Mapping):
+            if part not in current:
+                return MISSING
+            current = current[part]
+        elif isinstance(current, list):
+            try:
+                index = int(part)
+            except ValueError:
+                return MISSING
+            if index < 0 or index >= len(current):
+                return MISSING
+            current = current[index]
+        else:
+            return MISSING
+    return current
+
+
 def load_json(path: Path | str) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 

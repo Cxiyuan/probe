@@ -46,3 +46,21 @@ def test_validator_rejects_an_unknown_topic(fixtures_dir: Path, contract):
     result = validate_event(event, topic="probe.unknown.v1", contract=contract)
     assert not result.ok
     assert "topic.unknown" in result.codes()
+
+
+def test_deprecated_is_src_dst_assignment_known_is_audited_as_unknown(
+    fixtures_dir: Path, contract
+):
+    """DESIGN.md forbids the deprecated field, so it is not a known attribute."""
+    for event_type in ("zeek.conn", "zeek.ssl", "zeek.files"):
+        assert "is_src_dst_assignment_known" not in contract.known_payload_attributes(
+            event_type
+        ), event_type
+    base = load_json(fixtures_dir / "events" / "conn.json")
+    event = apply_case(
+        base, {"set": {"payload.is_src_dst_assignment_known": True}}
+    )
+    result = validate_event(event, topic="probe.zeek.v1", contract=contract)
+    assert result.ok
+    assert "payload.unknown_attribute" in result.codes()
+    assert "is_src_dst_assignment_known" in result.unknown_payload_attributes

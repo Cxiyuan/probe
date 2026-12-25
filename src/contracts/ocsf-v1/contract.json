@@ -193,7 +193,6 @@
     "network_activity": [
       "initiator",
       "initiator_id",
-      "is_src_dst_assignment_known",
       "url"
     ],
     "http_activity": ["http_request", "http_response"],

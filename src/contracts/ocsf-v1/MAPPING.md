@@ -20,6 +20,12 @@
 | `proto` = tcp/udp | `connection_info.protocol_num` = 6/17 | conn/dns/http；其他协议 → `protocol_num=null` 且原值放 `probe.zeek.proto` |
 | 其他来源字段 | payload `unmapped` | 原始 dotted path 原样保留，逐字段审计 |
 | 映射表内但类型/范围不合法的值 | payload `unmapped` | 例：负数计数、非字符串 host、EVE `proto`；不得静默丢弃 |
+| `uid` / `community_id` 非字符串 | payload `unmapped` | envelope 只能承载字符串；不得先 consume 再无输出 |
+| `null` / `""` / `"-"` | 视为缺失，不写 payload，也不进 `unmapped` | Zeek unset 约定；不构成静默丢弃 |
+
+“先 consume 后无输出”是本实现明确禁止的路径：被 mapper 标记为已消费的字段，要么出现在
+envelope/OCSF/`probe.*` 的最终字段上，要么原样留在 `unmapped`。`tests/test_no_silent_drop.py`
+用 `EXPECTED_OUTPUT` 逐叶子解析最终输出路径来强制这一点，而不只比较源叶子集合。
 
 `payload.metadata` 固定：
 
@@ -60,12 +66,21 @@ v1 仅明文 HTTP；HTTPS 不承诺 body/auth。
 | `headers`（若 writer 提供对象） | `http_request.http_headers`（数组） | **OCSF 字段名是 `http_headers`**，见 CONTRACT §9.1 |
 | `request_body_len` | `http_request.body_length` | OCSF 1.10.0 标准字段 |
 | `request_body`（若提供） | `probe.http.request_body` | OCSF 无稳定 body 字段 |
-| `status_code` | `http_response.code` | 仅 100–599 写 `http_response`；否则留在 unmapped |
-| `resp_body_len` / `response_body_len` | `http_response.length` | Zeek 实际字段为 `response_body_len`，两名都接受 |
-| `resp_mime_types[0]` | `probe.http.response_mime_type` | |
+| `status_code` | `http_response.code` | 仅 100–599 写 `http_response`；缺失不写 `http_response`，越界原值留在 `unmapped` |
+| `resp_body_len` / `response_body_len` | `http_response.length` | 有有效 `status_code` 时才进标准字段；Zeek 实际字段为 `response_body_len`，两名都接受 |
+| `resp_mime_types[0]` | `probe.http.response_mime_type` | 取第一个可用值；空数组/空串/`"-"` 等不可用时整个原值留在 `unmapped` |
 | `response_body`（若提供） | `probe.http.response_body` | |
 | `proto` | `connection_info.protocol_num` | tcp=6 |
 | 其余（`trans_depth`、`status_msg`、`version` 等） | payload `unmapped.<原名>` | fixture 中为 `trans_depth`、`status_msg` |
+
+HTTP 保留策略（无静默丢弃）：
+
+- `status_code` 缺失或不在 100–599：不输出 `http_response`；越界的 `status_code` 与所有
+  body length 字段（`response_body_len`、`resp_body_len`）按原名留在 `unmapped`。
+- `response_body_len` 与 `resp_body_len` 同时存在：优先 `response_body_len` 写
+  `http_response.length`，另一个别名留在 `unmapped`，不静默丢弃。
+- `resp_mime_types` 无法产出可用值时（空数组、全为空串/`"-"`/`null`），整个原值留在
+  `unmapped`；类型非法（既非字符串也非数组）仍按整条记录 raw fallback。
 
 ## 4. Zeek `dns.log` → DNS Activity（4003 / 400300）
 
@@ -79,6 +94,15 @@ v1 仅明文 HTTP；HTTPS 不承诺 body/auth。
 | `id.orig_h` / `id.resp_h` | `src_endpoint.ip` / `dst_endpoint.ip` | 同时保留端口 |
 | `proto` | `connection_info.protocol_num` | udp=17 |
 | 其余（`qclass`、`qclass_name`、`rejected`、`rtt` 等） | payload `unmapped.<原名>` | fixture 中为 `qclass`、`qclass_name`、`rejected` |
+
+DNS 数值字段归一化说明：
+
+- `qtype` / `rcode` 的数值按 IANA 表归一为 OCSF 字符串（见 CONTRACT §9.3）；`*_name` 优先。
+  未收录的数值原样保留为字符串。
+- `qclass` / `qclass_name` 不在 v1 映射表内，按原名进 `unmapped`，不做数值归一。
+- `TTLs` 与 `answers` 按下标对齐。只有全部 TTL 都是非负整数且数量不超过 answers 时才写入
+  `answers[].ttl`；否则（多余、负数、非整数、非数组）整个 `TTLs` 原值留在 `unmapped`，
+  `answers` 不带 `ttl`（不放一半、也不静默丢弃）。
 
 ## 5. Zeek `ssl.log` → Network Activity + `tls`（4001 / 400100）
 
@@ -158,9 +182,16 @@ v1 仅明文 HTTP；HTTPS 不承诺 body/auth。
 
 ## 9. No-silent-drop 证据（fixture）
 
-`tests/test_no_silent_drop.py` 对每条 raw fixture 计算全部叶子路径，并断言：
+`tests/test_no_silent_drop.py` 对每条 raw fixture 做三层断言：
 
-`原始叶子 = 已映射来源字段 ∪ payload.unmapped 键`（精确相等）。
+1. **叶子分区**：原始叶子 = 已映射来源字段 ∪ `payload.unmapped` 键（精确相等）；
+2. **实际输出路径**：每个有值的已映射来源叶子必须解析到 `EXPECTED_OUTPUT` 声明的最终
+   envelope/payload 路径——只把字段标记为 consumed 不再算通过；
+3. **unmapped 逐字**：`payload.unmapped` 的值与原始记录对应叶子完全相等。
+
+`null` / `""` / `"-"` 是 Zeek unset 约定，视为缺失，不要求输出也不进 `unmapped`。
+HTTP 缺/越界 `status_code` 的 body length、空/不可用 `resp_mime_types`、重复 body length
+别名、DNS 多余 TTL 都有独立回归用例，确保“先 consume 后无输出”的路径被显式保留。
 
 | stream | fixture 中显式进入 `unmapped` 的来源字段 |
 | --- | --- |

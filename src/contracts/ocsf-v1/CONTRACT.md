@@ -108,16 +108,29 @@ partitioner，只用于展示同一 key 落到同一分区。
 `ValidationResult` 的 audit 字段（`unknown_envelope_fields`、`unknown_payload_attributes`、
 `unregistered_namespaces`、`unmapped_fields`）中列出。
 
+DESIGN §2.1 明确不使用的 deprecated 字段 `is_src_dst_assignment_known` **不在**
+`known_payload_attributes.network_activity` 白名单：payload 携带它时产生
+`payload.unknown_attribute` warning 并进入 `unknown_payload_attributes` 审计，不会被当作
+已知属性静默接受；schema 的 `additionalProperties=true` 只保证不拒绝，不构成认可。
+
 ## 5. 未知字段、扩展与 raw fallback（不静默丢字段）
 
-映射遵守一条总规则：**每条原始记录的所有叶子字段要么被映射，要么被显式保留**。
+映射遵守一条总规则：**每条原始记录的所有叶子字段要么被映射，要么被显式保留**。更强的
+可执行约束是“consume 必须有输出”：mapper 标记为已消费的来源叶子必须出现在 envelope/
+OCSF/`probe.*` 的最终字段上，否则必须原样留在 `unmapped`；`tests/test_no_silent_drop.py`
+通过 `EXPECTED_OUTPUT` 逐叶子解析最终输出路径强制该不变量（见 `MAPPING.md` §9）。
+`null`/`""`/`"-"` 按 Zeek unset 约定视为缺失，不输出也不进 `unmapped`。
 
 1. 已知且 OCSF 1.10.0 有稳定位置 → 映射到标准字段（见 `MAPPING.md`）。
 2. 已知但 OCSF 无稳定位置 → `probe.<domain>.<field>` 命名空间（`probe.zeek`、
    `probe.http`、`probe.tls`、`probe.file`、`probe.suricata`）。
 3. 未在映射表中的来源字段 → payload 的 OCSF base-event `unmapped` 对象，按原始 dotted path
    原样保留（如 `history`、`proto`、`alert.gid`）。已在映射表内但类型无法按契约转换的值
-   （如负数计数、非字符串 host）同样留在 `unmapped`，不得静默丢弃。`unmapped` 是 OCSF 1.10.0 为
+   （如负数计数、非字符串 host、非字符串 `uid`/`community_id`）同样留在 `unmapped`，不得
+   静默丢弃。HTTP 的保留策略：`status_code` 缺失或越界时不输出 `http_response`，越界的
+   `status_code` 与全部 body length 原值留在 `unmapped`；两个 body length 别名同时存在时
+   只有一个进 `http_response.length`，另一个留在 `unmapped`；`resp_mime_types` 为空或没有
+   可用值时整个原值留在 `unmapped`。`unmapped` 是 OCSF 1.10.0 为
    source-specific 数据提供的标准容器；DESIGN §5 要求“保留原始 payload + raw 标记”，而
    `raw` 不得与 `payload` 重复堆同一字段，因此部分映射的事件用 `unmapped` 落原始字段，
    而非重复整条 raw。此为实现层解释，不改 §5 的“不得静默丢弃”决策。`payload` 为非 null
