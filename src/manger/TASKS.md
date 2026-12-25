@@ -323,7 +323,9 @@
       3. 文档口径：T-43.1 的「`openapi-contract` 已知红 / head `6d12978`」改为最终事实
          （`61760ef` 同步 UI schema 后 ui 转绿，PR #112 最终 head `2a025fa` 已合并）；
          AC-92 的「`ui/` 与 `schema.d.ts` 不在本 PR 同步」改为「已由 `61760ef` 同步，
-         `openapi-contract` 绿」；AC-93 补精确/受限匹配口径与两个新用例名。
+         `openapi-contract` 绿」；AC-93 补精确/受限匹配口径与两个新用例名；
+         `FEATURES.md` 的「未命中回 `http.<method>`」与旧查询响应形状
+         （缺 `has_more`/`next_cursor`）一并改为现行口径。
       389 passed / 94.18% 覆盖率（基线 375 @ `6d12978`，本轮 +14：新增 2 个用例函数 +
       映射表 19→31 即 +12 个参数化 case），`test_audit.py` 25 个用例函数 / 64 case；
       ruff/mypy（50 files）/compileall/`--check` 全过，run 51831825980（push）/
