@@ -43,6 +43,7 @@ find_package(Threads REQUIRED)
 enable_testing()
 
 add_subdirectory(src/framework)
+add_subdirectory(src/connector)
 
 # 功能模块由 功能模块 bot 实现；目录齐备后自动开启主程序与模块测试的链接。
 file(GLOB_RECURSE PROBE_MODULE_SOURCES CONFIGURE_DEPENDS

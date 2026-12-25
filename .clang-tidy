@@ -6,5 +6,5 @@ Checks: >-
   -bugprone-easily-swappable-parameters,
   -bugprone-branch-clone
 WarningsAsErrors: '*'
-HeaderFilterRegex: '^(src/framework/(include|src)|src/modules)/'
+HeaderFilterRegex: '^(src/framework/(include|src)|src/modules|src/connector/(include|src))/'
 FormatStyle: none
