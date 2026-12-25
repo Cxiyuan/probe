@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import sqlite3
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -21,6 +22,7 @@ from manger import SERVICE_NAME, __version__
 from manger.errors import ApiError, error_body, error_response
 from manger.helper_client import HelperClient
 from manger.probe_client import ProbeClient
+from manger.routes import audit as audit_routes
 from manger.routes import auth as auth_routes
 from manger.routes import config as config_routes
 from manger.routes import logs as logs_routes
@@ -28,16 +30,37 @@ from manger.routes import overview as overview_routes
 from manger.routes import rules as rules_routes
 from manger.routes import settings as settings_routes
 from manger.routes import system as system_routes
-from manger.routes.deps import AppState, state_of
+from manger.routes.deps import AppState, client_ip, lookup_session, state_of
 from manger.sampler import StatsSampler
 from manger.security import AttemptThrottle, hash_password, new_token
 from manger.settings import ConfigError, Settings, host_header_allowed, origin_allowed
 from manger.static_ui import install_ui_static
-from manger.store import StateStore
+from manger.store import AUDIT_RETENTION_S, StateStore
 
 BOOTSTRAP_ENV = "MANGER_ADMIN_PASSWORD"
 OPENAPI_URL = "/api/ui/v1/openapi.json"
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+# 审计（T-43）：无会话时的 actor。不记请求体/凭据，只记元数据。
+ANONYMOUS_ACTOR = "anonymous"
+# 这两个动作在本请求里才建立会话（请求头的 Cookie 还是旧的），成功后 actor 按管理员记。
+AUDIT_LOGIN_ACTIONS = frozenset({"auth.login", "auth.bootstrap"})
+
+# 写操作路径 → 规范化动作名。未命中的路径用 ``http.<method>``，不做通配猜测。
+AUDIT_ACTIONS: dict[tuple[str, str], str] = {
+    ("POST", "/api/ui/v1/auth/login"): "auth.login",
+    ("POST", "/api/ui/v1/auth/bootstrap"): "auth.bootstrap",
+    ("POST", "/api/ui/v1/auth/logout"): "auth.logout",
+    ("POST", "/api/ui/v1/rules"): "rules.create",
+    ("POST", "/api/ui/v1/rules/import"): "rules.import",
+    ("POST", "/api/ui/v1/rules/delete"): "rules.delete",
+    ("PUT", "/api/ui/v1/config/draft"): "config.draft",
+    ("POST", "/api/ui/v1/config/validate"): "config.validate",
+    ("POST", "/api/ui/v1/config/apply"): "config.apply",
+    ("POST", "/api/ui/v1/system/restart"): "system.restart",
+    ("POST", "/api/ui/v1/settings/password"): "settings.password",
+    ("POST", "/api/ui/v1/engines/zeek/check"): "engines.check",
+}
 
 logger = logging.getLogger("manger")
 
@@ -95,7 +118,7 @@ def request_has_body(headers: Mapping[str, str]) -> bool:
 
 
 def run_maintenance(state: AppState) -> None:
-    """一次性维护：过期会话、超保留期采样、过期登录失败记录。"""
+    """一次性维护：过期会话、超保留期采样、过期登录失败记录、超期审计。"""
 
     now_s = int(time.time())
     state.store.purge_expired(now_s)
@@ -103,7 +126,49 @@ def run_maintenance(state: AppState) -> None:
         now_s * 1000 - state.settings.sample_persist_retention_s * 1000
     )
     state.store.purge_login_failures(time.time() - state.throttle.window_s)
+    # 审计保留期固定 90 天（AUDIT_RETENTION_S），不做成配置项。
+    state.store.purge_audit(now_s * 1000 - AUDIT_RETENTION_S * 1000)
     state.throttle.sweep()
+
+
+def audit_action(method: str, path: str) -> str:
+    """把写请求映射成规范化动作名；未知路径回 ``http.<method>``。"""
+
+    known = AUDIT_ACTIONS.get((method, path))
+    if known is not None:
+        return known
+    if path.startswith("/api/ui/v1/rules/"):
+        if method == "PUT":
+            return "rules.update"
+        if method == "DELETE":
+            return "rules.delete"
+    if path.startswith("/api/ui/v1/config/revisions/"):
+        return "config.rollback"
+    return f"http.{method.lower()}"
+
+
+def audit_result(status: int) -> str:
+    """结果分类：2xx/3xx ok、401/403 denied、其余 4xx failed、5xx error。"""
+
+    if status < 400:
+        return "ok"
+    if status in {401, 403}:
+        return "denied"
+    if status < 500:
+        return "failed"
+    return "error"
+
+
+def audit_actor(request: Request, state: AppState) -> str:
+    """已登录会话 → 管理员用户名（单管理员）；无会话或库故障 → ``anonymous``。"""
+
+    try:
+        row = lookup_session(request, state)
+    except sqlite3.Error:
+        return ANONYMOUS_ACTOR
+    if row is None:
+        return ANONYMOUS_ACTOR
+    return state.settings.admin_username
 
 
 async def maintenance_loop(state: AppState, interval_s: float = 60.0) -> None:
@@ -230,6 +295,49 @@ def create_app(
                     )
         return await call_next(request)
 
+    @app.middleware("http")
+    async def audit_writes(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """写操作留痕（T-43）：请求照常走，回响应后补一条审计。
+
+        注册在 ``request_guard`` 之后 → 位于其外层，连被 Host/Origin/JSON 门拒绝的写
+        请求也留痕（这些拒绝本身就是安全事件）。
+
+        硬约束：审计**不得**改变原请求语义。actor 解析与落库都包在兜底里，失败只记
+        warning，响应原样返回；不记请求体/Cookie/CSRF/Authorization。
+        """
+
+        if request.method not in UNSAFE_METHODS:
+            return await call_next(request)
+
+        state = state_of(request.app)
+        path = request.url.path  # 不含 query：过滤条件可能带敏感来源信息
+        action = audit_action(request.method, path)
+        actor = audit_actor(request, state)
+        response = await call_next(request)
+        logged_in_now = action in AUDIT_LOGIN_ACTIONS and response.status_code < 400
+        if actor == ANONYMOUS_ACTOR and logged_in_now:
+            # 登录/bootstrap 成功后本请求才拿到会话：按刚认证成功的管理员记。
+            actor = state.settings.admin_username
+        try:
+            await asyncio.to_thread(
+                state.store.append_audit,
+                ts_ms=int(time.time() * 1000),
+                actor=actor,
+                method=request.method,
+                path=path,
+                status=response.status_code,
+                client_ip=client_ip(request),
+                result=audit_result(response.status_code),
+                action=action,
+            )
+        except Exception:  # 审计写失败不能把原响应变成 500
+            logger.warning(
+                "audit write failed for %s %s", request.method, path, exc_info=True
+            )
+        return response
+
     @app.exception_handler(ApiError)
     async def api_error_handler(request: Request, exc: ApiError) -> JSONResponse:
         return JSONResponse(
@@ -276,6 +384,7 @@ def create_app(
     app.include_router(rules_routes.router)
     app.include_router(logs_routes.router)
     app.include_router(settings_routes.router)
+    app.include_router(audit_routes.router)
     app.include_router(system_routes.router)
 
     # 静态托管必须挂在最后：先匹配 API 路由，剩余路径才交给 SPA。
@@ -286,6 +395,8 @@ def create_app(
 
 
 __all__ = [
+    "audit_action",
+    "audit_result",
     "create_app",
     "maintenance_loop",
     "provision_password",

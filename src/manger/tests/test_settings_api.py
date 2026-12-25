@@ -53,6 +53,10 @@ def test_settings_capability_matrix(client: TestClient, csrf: str) -> None:
     assert by_id["view_config"]["path"] == "/api/ui/v1/config"
     assert by_id["engine_check"]["available"] is True
     assert by_id["engine_check"]["path"] == "/api/ui/v1/engines/zeek/check"
+    # 审计查询（T-43）：BFF 侧写操作留痕，helper 侧仍看 journald。
+    assert by_id["audit"]["available"] is True
+    assert by_id["audit"]["path"] == "/api/ui/v1/audit"
+    assert by_id["audit"]["requires"] is None
     for capability, path in HELPER_CAPABILITIES.items():
         assert by_id[capability]["available"] is True
         assert by_id[capability]["path"] == path

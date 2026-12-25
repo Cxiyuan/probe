@@ -1,4 +1,4 @@
-"""BFF 自有状态库（SQLite）：会话、meta、采样样本。
+"""BFF 自有状态库（SQLite）：会话、meta、采样样本、配置草稿、操作审计。
 
 严禁在此库保存 probe 的规则真身；规则只经 probe HTTP API 读写。
 每个方法短连接，避免跨线程共享连接；WAL 由 initialize() 一次性设置。
@@ -12,8 +12,11 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-SCHEMA_VERSION = 3
+# v4（T-43）：新增 audit_events（BFF 写操作留痕）。建表全部是 IF NOT EXISTS，
+# 旧库直接升级，不需要迁移脚本；版本号只用于排查「库对不对得上代码」。
+SCHEMA_VERSION = 4
 
 
 def _best_effort_chmod(path: Path, mode: int) -> None:
@@ -55,11 +58,27 @@ CREATE TABLE IF NOT EXISTS config_drafts (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS config_drafts_created_at ON config_drafts (created_at);
+CREATE TABLE IF NOT EXISTS audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    client_ip TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL,
+    action TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_events_ts_ms ON audit_events (ts_ms);
 """
 
 # 草稿表只保留最新 N 份：内容本身不敏感于 probe 凭据（probe 的 token 不在配置里，
 # 但为稳妥仍靠库文件 0600 + 只给已登录会话读取），保留太多没有收益。
 DEFAULT_KEEP_DRAFTS = 20
+
+# 审计保留期（T-43）：固定 90 天，不做成配置项——运维不需要「按需留痕」，
+# 少一个能调错的旋钮。
+AUDIT_RETENTION_S = 90 * 24 * 3600
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +91,21 @@ class SessionRow:
 
     def expired(self, now_s: int) -> bool:
         return now_s >= self.expires_at
+
+
+@dataclass(frozen=True, slots=True)
+class AuditRow:
+    """一条审计事件：只记元数据，**不**含请求体/Cookie/CSRF/Authorization。"""
+
+    id: int
+    ts_ms: int
+    actor: str
+    method: str
+    path: str
+    status: int
+    client_ip: str
+    result: str
+    action: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +356,94 @@ class StateStore:
             cursor.execute("SELECT COUNT(*) AS total FROM config_drafts")
             row = cursor.fetchone()
         return int(row["total"]) if row is not None else 0
+
+    # ---- 操作审计（T-43：谁、何时、对什么、做了什么、结果） ----
+
+    def append_audit(
+        self,
+        *,
+        ts_ms: int,
+        actor: str,
+        method: str,
+        path: str,
+        status: int,
+        client_ip: str,
+        result: str,
+        action: str,
+    ) -> int:
+        """写一条审计事件，返回自增 id。
+
+        调用方（中间件）必须自己兜住异常：审计写失败不能影响原请求的响应。
+        """
+
+        with self._cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO audit_events "
+                "(ts_ms, actor, method, path, status, client_ip, result, action) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (ts_ms, actor, method, path, status, client_ip, result, action),
+            )
+            return int(cursor.lastrowid or 0)
+
+    def list_audit(
+        self,
+        limit: int = 100,
+        *,
+        since_ms: int | None = None,
+        action: str | None = None,
+        result: str | None = None,
+    ) -> list[AuditRow]:
+        """按 ``ts_ms`` 倒序（同毫秒按写入顺序倒序）取审计事件。
+
+        过滤条件全部可组合；``limit`` 在这里只做防御性夹取，合法区间由路由校验。
+        """
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since_ms is not None:
+            clauses.append("ts_ms >= ?")
+            params.append(since_ms)
+        if action:
+            clauses.append("action = ?")
+            params.append(action)
+        if result:
+            clauses.append("result = ?")
+            params.append(result)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(limit, 1000)))
+        with self._cursor() as cursor:
+            cursor.execute(
+                "SELECT id, ts_ms, actor, method, path, status, client_ip, result, action "
+                f"FROM audit_events{where} ORDER BY ts_ms DESC, id DESC LIMIT ?",
+                params,
+            )
+            rows = cursor.fetchall()
+        return [_audit_row(row) for row in rows]
+
+    def purge_audit(self, before_ms: int) -> int:
+        with self._cursor() as cursor:
+            cursor.execute("DELETE FROM audit_events WHERE ts_ms < ?", (before_ms,))
+            return int(cursor.rowcount)
+
+    def count_audit(self) -> int:
+        with self._cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS total FROM audit_events")
+            row = cursor.fetchone()
+        return int(row["total"]) if row is not None else 0
+
+
+def _audit_row(row: sqlite3.Row) -> AuditRow:
+    return AuditRow(
+        id=int(row["id"]),
+        ts_ms=int(row["ts_ms"]),
+        actor=str(row["actor"]),
+        method=str(row["method"]),
+        path=str(row["path"]),
+        status=int(row["status"]),
+        client_ip=str(row["client_ip"]),
+        result=str(row["result"]),
+        action=str(row["action"]),
+    )
 
 
 def _draft_row(row: sqlite3.Row) -> DraftRow:

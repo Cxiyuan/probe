@@ -248,7 +248,29 @@
 - [ ] T-40 限时/限额 pcap 诊断会话（先由 probe 实现，BFF 只暴露状态与下载）。
 - [ ] T-41 版本清单与升级（helper 固定白名单 + 校验和）。
 - [ ] T-42 单规则命中统计（先由 probe 加计数）。
-- [ ] T-43 审计日志表与查询端点。
+- [x] T-43 审计日志表与查询端点（W18，AC-93）：
+      1. `store.py` schema v4 新增 `audit_events(id AUTOINCREMENT, ts_ms, actor, method,
+         path, status, client_ip, result, action)` + `ts_ms` 索引，方法是 `append_audit` /
+         `list_audit(limit, since_ms?, action?, result?)` / `purge_audit(before_ms)`；
+         `CREATE TABLE IF NOT EXISTS` 让 v3 库直接升级，不改既有表。
+      2. `manger/app.py::audit_writes` 中间件（注册在 `request_guard` 之后 → 位于其外层）：
+         只记写方法，GET/SSE 天然排除；路径不带 query，**不记**请求体/Cookie/CSRF/
+         Authorization；`actor` 在处理器之前从会话取（logout 会删行），登录/bootstrap
+         成功时按刚认证的管理员记；`result` = 2xx/3xx `ok`、401/403 `denied`、
+         其余 4xx `failed`、5xx `error`；未知路径回 `http.<method>`。
+      3. 审计写失败只记 warning，原请求状态码/响应体不变（`append_audit` 抛错用例覆盖
+         200/403/404 三条路径）。
+      4. `GET /api/ui/v1/audit`（session 必需，GET 免 CSRF）：`limit` 1..500（默认 100）、
+         `since_ms` ≥0、`action` 1..64 字符、`result` ∈ `ok|denied|failed|error`；
+         非法回既有 `invalid_limit`/`invalid_since`/`invalid_argument`（不新增错误码）。
+         响应模型 `AuditEvent`/`AuditListResponse` 定义在 `routes/audit.py`，
+         未改 `manger/schemas.py`、未改既有路由的 `response_model`。
+      5. 维护协程追加 `purge_audit(now - AUDIT_RETENTION_S)`，保留期固定 90 天；
+         `GET /settings` 的 `capabilities` 增加 `audit`。
+      新增 `tests/test_audit.py`：登录成功/失败、规则删除 403/200、配置 apply 503、
+      logout、GET 不记录、未知写路径回退、过滤/倒序/limit 边界、参数非法、未登录 401、
+      响应字段白名单、不泄密（正文/口令/CSRF 不入库）、审计写失败不影响原请求、
+      保留期与 action/result 映射表。
 - [ ] T-44 多管理员与角色（单管理员够用时不做）。
 
 ## T.5 前端协作交付物
