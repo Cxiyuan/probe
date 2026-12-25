@@ -1,6 +1,6 @@
+import { API_PREFIX } from "./contract"
+import type { ApiPathArg } from "./contract"
 import type { ApiErrorEnvelope } from "./types"
-
-const API_PREFIX = "/api/ui/v1"
 
 export class ApiError extends Error {
   readonly status: number
@@ -45,8 +45,12 @@ function parseJson(text: string): unknown {
   }
 }
 
+/**
+ * 唯一出口：路径必须来自生成契约（`ApiPath`），端点改名/删除会在这里编译失败。
+ * 运行时行为（Cookie、CSRF、错误封套）保持不变。
+ */
 export async function apiFetch<T>(
-  path: string,
+  path: ApiPathArg,
   options: ApiOptions = {}
 ): Promise<T> {
   const { method = "GET", body, signal } = options

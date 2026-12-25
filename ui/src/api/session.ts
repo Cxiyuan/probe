@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 
 import { apiFetch, setCsrfToken } from "./client"
-import type { SessionResponse } from "./types"
+import type { BootstrapInput, LoginInput, SessionResponse } from "./types"
 
 export const sessionQueryKey = ["session"] as const
 
@@ -24,10 +24,11 @@ export function applySession(session: SessionResponse): SessionResponse {
 }
 
 export async function login(password: string): Promise<SessionResponse> {
+  const body: LoginInput = { password }
   return applySession(
     await apiFetch<SessionResponse>("/auth/login", {
       method: "POST",
-      body: { password },
+      body,
     })
   )
 }
@@ -36,10 +37,11 @@ export async function bootstrap(
   token: string,
   password: string
 ): Promise<SessionResponse> {
+  const body: BootstrapInput = { token, password }
   return applySession(
     await apiFetch<SessionResponse>("/auth/bootstrap", {
       method: "POST",
-      body: { token, password },
+      body,
     })
   )
 }

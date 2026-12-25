@@ -1,7 +1,11 @@
 import { useQuery } from "@tanstack/react-query"
 
 import { apiFetch } from "./client"
-import type { PasswordChangeResponse, SettingsResponse } from "./types"
+import type {
+  PasswordChangeInput,
+  PasswordChangeResponse,
+  SettingsResponse,
+} from "./types"
 
 export function useSettingsQuery() {
   return useQuery({
@@ -15,11 +19,12 @@ export function changePassword(
   currentPassword: string,
   newPassword: string
 ): Promise<PasswordChangeResponse> {
+  const body: PasswordChangeInput = {
+    current_password: currentPassword,
+    new_password: newPassword,
+  }
   return apiFetch<PasswordChangeResponse>("/settings/password", {
     method: "POST",
-    body: {
-      current_password: currentPassword,
-      new_password: newPassword,
-    },
+    body,
   })
 }

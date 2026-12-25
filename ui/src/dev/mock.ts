@@ -1,6 +1,8 @@
 import { http, HttpResponse } from "msw"
 import { setupWorker } from "msw/browser"
 
+import { API_PREFIX } from "@/api/contract"
+import type { MockApiPath } from "@/api/contract"
 import type {
   ConfigDraft,
   ConfigRevision,
@@ -19,7 +21,13 @@ import type {
   StatsSample,
 } from "@/api/types"
 
-const API = "/api/ui/v1"
+/**
+ * mock 的路由名同样来自生成契约（`paths`）：端点改名/删除会让 e2e 的 mock 直接
+ * 编译失败，而不是静默返回 404。
+ */
+function apiRoute(path: MockApiPath): string {
+  return `${API_PREFIX}${path}`
+}
 
 const counter = (packets: number, bytes: number) => ({ packets, bytes })
 
@@ -480,10 +488,10 @@ function parseBody<T>(request: Request): Promise<T> {
 }
 
 export const worker = setupWorker(
-  http.get(`${API}/auth/session`, () =>
+  http.get(apiRoute("/auth/session"), () =>
     HttpResponse.json(sessionPayload(isAuthenticated()))
   ),
-  http.post(`${API}/auth/login`, async ({ request }) => {
+  http.post(apiRoute("/auth/login"), async ({ request }) => {
     const body = await parseBody<{ password?: string }>(request)
     const password = body.password ?? ""
     if (!password.trim()) {
@@ -506,20 +514,20 @@ export const worker = setupWorker(
     setAuthenticated(true)
     return HttpResponse.json(sessionPayload(true))
   }),
-  http.post(`${API}/auth/bootstrap`, () => {
+  http.post(apiRoute("/auth/bootstrap"), () => {
     setAuthenticated(true)
     return HttpResponse.json(sessionPayload(true))
   }),
-  http.post(`${API}/auth/logout`, () => {
+  http.post(apiRoute("/auth/logout"), () => {
     setAuthenticated(false)
     return HttpResponse.json(sessionPayload(false))
   }),
-  http.get(`${API}/overview`, () =>
+  http.get(apiRoute("/overview"), () =>
     HttpResponse.json(
       pageMockMode() === "offline" ? offlineOverview() : overview()
     )
   ),
-  http.get(`${API}/stats/history`, () => {
+  http.get(apiRoute("/stats/history"), () => {
     if (pageMockMode() === "offline") {
       return HttpResponse.json<HistoryResponse>({
         window_s: 900,
@@ -533,7 +541,7 @@ export const worker = setupWorker(
     }
     return HttpResponse.json(history())
   }),
-  http.get(`${API}/rules/export`, () =>
+  http.get(apiRoute("/rules/export"), () =>
     HttpResponse.json({
       schema: "probe.rules/v1",
       exported_at: new Date().toISOString(),
@@ -541,7 +549,7 @@ export const worker = setupWorker(
       rules,
     })
   ),
-  http.post(`${API}/rules/delete`, async ({ request }) => {
+  http.post(apiRoute("/rules/delete"), async ({ request }) => {
     const body = await parseBody<{ ids: number[] }>(request)
     let deleted = 0
     for (const id of body.ids) {
@@ -553,7 +561,7 @@ export const worker = setupWorker(
     }
     return HttpResponse.json({ deleted })
   }),
-  http.post(`${API}/rules/import`, async ({ request }) => {
+  http.post(apiRoute("/rules/import"), async ({ request }) => {
     const body = await parseBody<{ rules: RuleInput[]; dry_run: boolean }>(
       request
     )
@@ -591,7 +599,7 @@ export const worker = setupWorker(
       results,
     })
   }),
-  http.get(`${API}/rules`, ({ request }) => {
+  http.get(apiRoute("/rules"), ({ request }) => {
     const url = new URL(request.url)
     const proto = url.searchParams.get("proto")
     const src = url.searchParams.get("src_ip")
@@ -607,7 +615,7 @@ export const worker = setupWorker(
       count: filtered.length,
     })
   }),
-  http.post(`${API}/rules`, async ({ request }) => {
+  http.post(apiRoute("/rules"), async ({ request }) => {
     const body = await parseBody<RuleInput>(request)
     const rule: Rule = {
       id: nextRuleId,
@@ -619,8 +627,8 @@ export const worker = setupWorker(
     rules.push(rule)
     return HttpResponse.json({ rule }, { status: 201 })
   }),
-  http.put(`${API}/rules/:id`, async ({ request, params }) => {
-    const id = Number(params.id)
+  http.put(apiRoute("/rules/:rule_id"), async ({ request, params }) => {
+    const id = Number(params.rule_id)
     const body = await parseBody<RuleInput>(request)
     const index = rules.findIndex((rule) => rule.id === id)
     if (index < 0) {
@@ -637,8 +645,8 @@ export const worker = setupWorker(
     rules[index] = rule
     return HttpResponse.json({ rule })
   }),
-  http.delete(`${API}/rules/:id`, ({ params }) => {
-    const id = Number(params.id)
+  http.delete(apiRoute("/rules/:rule_id"), ({ params }) => {
+    const id = Number(params.rule_id)
     const index = rules.findIndex((rule) => rule.id === id)
     if (index < 0) {
       return HttpResponse.json(
@@ -649,7 +657,7 @@ export const worker = setupWorker(
     rules.splice(index, 1)
     return HttpResponse.json({ deleted: 1 })
   }),
-  http.get(`${API}/logs`, ({ request }) => {
+  http.get(apiRoute("/logs"), ({ request }) => {
     const url = new URL(request.url)
     const limit = Number(url.searchParams.get("limit") ?? "100")
     const level = url.searchParams.get("level")
@@ -682,15 +690,15 @@ export const worker = setupWorker(
       entries,
     })
   }),
-  http.get(`${API}/settings`, () => HttpResponse.json(settingsPayload())),
-  http.get(`${API}/config`, () =>
+  http.get(apiRoute("/settings"), () => HttpResponse.json(settingsPayload())),
+  http.get(apiRoute("/config"), () =>
     HttpResponse.json<EffectiveConfigResponse>({
       config: CONFIG_TEMPLATE,
       redacted: true,
       auth_enabled: true,
     })
   ),
-  http.get(`${API}/config/draft`, () => {
+  http.get(apiRoute("/config/draft"), () => {
     if (!configDraft) {
       return HttpResponse.json(
         { error: { code: "draft_not_found", message: "还没有草稿" } },
@@ -699,7 +707,7 @@ export const worker = setupWorker(
     }
     return HttpResponse.json(configDraft)
   }),
-  http.put(`${API}/config/draft`, async ({ request }) => {
+  http.put(apiRoute("/config/draft"), async ({ request }) => {
     const body = await parseBody<{ content?: string }>(request)
     const content = body.content ?? ""
     const size = configByteSize(content)
@@ -729,7 +737,7 @@ export const worker = setupWorker(
     configDraft = draft
     return HttpResponse.json(draft)
   }),
-  http.post(`${API}/config/validate`, async ({ request }) => {
+  http.post(apiRoute("/config/validate"), async ({ request }) => {
     if (helperOfflineMode()) {
       return helperUnavailableResponse()
     }
@@ -778,7 +786,7 @@ export const worker = setupWorker(
       stderr_tail: "",
     })
   }),
-  http.post(`${API}/config/apply`, async ({ request }) => {
+  http.post(apiRoute("/config/apply"), async ({ request }) => {
     if (helperOfflineMode()) {
       return helperUnavailableResponse()
     }
@@ -829,7 +837,7 @@ export const worker = setupWorker(
       draft_revision: draft.revision,
     })
   }),
-  http.get(`${API}/config/revisions`, () => {
+  http.get(apiRoute("/config/revisions"), () => {
     if (helperOfflineMode()) {
       return helperUnavailableResponse()
     }
@@ -839,7 +847,7 @@ export const worker = setupWorker(
     })
   }),
   http.post(
-    `${API}/config/revisions/:revision/rollback`,
+    apiRoute("/config/revisions/:revision/rollback"),
     async ({ request, params }) => {
       if (helperOfflineMode()) {
         return helperUnavailableResponse()
@@ -866,7 +874,7 @@ export const worker = setupWorker(
       })
     }
   ),
-  http.post(`${API}/system/restart`, () => {
+  http.post(apiRoute("/system/restart"), () => {
     if (helperOfflineMode()) {
       return helperUnavailableResponse()
     }
@@ -876,7 +884,7 @@ export const worker = setupWorker(
       stderr_tail: "",
     })
   }),
-  http.post(`${API}/settings/password`, () => {
+  http.post(apiRoute("/settings/password"), () => {
     setAuthenticated(true)
     return HttpResponse.json({
       ...sessionPayload(true),

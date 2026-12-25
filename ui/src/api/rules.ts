@@ -7,6 +7,8 @@ import type {
   Rule,
   RuleFilters,
   RuleInput,
+  RulesDeleteInput,
+  RulesImportInput,
   RulesResponse,
 } from "./types"
 
@@ -49,9 +51,10 @@ export function deleteRule(id: number): Promise<{ deleted: number }> {
 }
 
 export function deleteRules(ids: number[]): Promise<{ deleted: number }> {
+  const body: RulesDeleteInput = { ids }
   return apiFetch<{ deleted: number }>("/rules/delete", {
     method: "POST",
-    body: { ids },
+    body,
   })
 }
 
@@ -63,8 +66,9 @@ export function importRules(
   rules: unknown[],
   dryRun: boolean
 ): Promise<ImportResult> {
+  const body: RulesImportInput = { rules, dry_run: dryRun }
   return apiFetch<ImportResult>("/rules/import", {
     method: "POST",
-    body: { rules, dry_run: dryRun },
+    body,
   })
 }

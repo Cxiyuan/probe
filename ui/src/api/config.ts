@@ -2,10 +2,14 @@ import { useQuery } from "@tanstack/react-query"
 
 import { ApiError, apiFetch, errorMessage } from "./client"
 import type {
+  ConfigApplyInput,
   ConfigApplyResult,
   ConfigDraft,
+  ConfigDraftInput,
   ConfigRevision,
   ConfigRevisionsResponse,
+  ConfigRollbackInput,
+  ConfigValidateInput,
   ConfigValidationResult,
   EffectiveConfigResponse,
   SystemRestartResponse,
@@ -58,14 +62,15 @@ export function useConfigRevisionsQuery() {
 }
 
 export function saveConfigDraft(content: string): Promise<ConfigDraft> {
+  const body: ConfigDraftInput = { content }
   return apiFetch<ConfigDraft>("/config/draft", {
     method: "PUT",
-    body: { content },
+    body,
   })
 }
 
 export function validateConfig(
-  body: { content: string } | { revision: string }
+  body: ConfigValidateInput
 ): Promise<ConfigValidationResult> {
   return apiFetch<ConfigValidationResult>("/config/validate", {
     method: "POST",
@@ -73,11 +78,9 @@ export function validateConfig(
   })
 }
 
-export function applyConfig(body: {
-  revision: string
-  expected_revision?: string
-  restart: boolean
-}): Promise<ConfigApplyResult> {
+export function applyConfig(
+  body: ConfigApplyInput
+): Promise<ConfigApplyResult> {
   return apiFetch<ConfigApplyResult>("/config/apply", {
     method: "POST",
     body,
@@ -88,13 +91,15 @@ export function rollbackConfig(
   revision: string,
   restart: boolean
 ): Promise<ConfigApplyResult> {
+  const body: ConfigRollbackInput = { restart }
   return apiFetch<ConfigApplyResult>(
     `/config/revisions/${encodeURIComponent(revision)}/rollback`,
-    { method: "POST", body: { restart } }
+    { method: "POST", body }
   )
 }
 
 export function restartProbe(): Promise<SystemRestartResponse> {
+  // 契约里 /system/restart 没有请求体；BFF 仍接受空 JSON 对象，保持既有运行时行为。
   return apiFetch<SystemRestartResponse>("/system/restart", {
     method: "POST",
     body: {},
