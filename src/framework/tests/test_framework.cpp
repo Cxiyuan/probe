@@ -527,6 +527,16 @@ void test_default_paths_and_root() {
     CHECK(defaults.flow.max_flows == 65536);
     CHECK(defaults.flow.capacity_policy == probe::FlowPolicy::kFailClosed);
     CHECK(defaults.flow.internal_error_policy == probe::FlowPolicy::kFailOpen);
+    CHECK(defaults.spool.enabled);
+    CHECK(defaults.spool.path == "/xbits/data/spool");
+    CHECK(defaults.spool.max_bytes == 120000000000ULL);
+    CHECK(defaults.spool.segment_bytes == 1073741824ULL);
+    CHECK(defaults.spool.segment_interval_ms == 60000);
+    CHECK(defaults.spool.retention_ms == 900000);
+    CHECK(defaults.spool.min_free_bytes == 10737418240ULL);
+    CHECK(defaults.spool.queue_capacity == 8192);
+    CHECK(defaults.spool.queue_bytes == 8388608);
+    CHECK(defaults.spool.recovery_interval_ms == 1000);
 
     std::string output;
     std::string error;
@@ -537,6 +547,11 @@ void test_default_paths_and_root() {
     CHECK(parsed.at("flow").at("max_flows") == 65536);
     CHECK(parsed.at("flow").at("capacity_policy") == "fail_closed");
     CHECK(parsed.at("flow").at("internal_error_policy") == "fail_open");
+    CHECK(parsed.at("spool").at("enabled") == true);
+    CHECK(parsed.at("spool").at("path") == "/xbits/data/spool");
+    CHECK(parsed.at("spool").at("max_bytes") == 120000000000ULL);
+    CHECK(parsed.at("spool").at("segment_bytes") == 1073741824ULL);
+    CHECK(parsed.at("spool").at("retention_ms") == 900000);
     // 默认 JSON 不能多出 token 字段：runtime-verification 做全量默认配置相等断言。
     CHECK(!parsed.at("api").contains("token"));
 }
@@ -1079,6 +1094,72 @@ void test_offload_ioctl_unsupported() {
     probe::set_ioctl_hook_for_tests(nullptr);
 }
 
+void test_spool_config() {
+    std::error_code ec;
+    const auto data_dir = std::filesystem::current_path() / "probe-framework-spool-data";
+    std::filesystem::remove_all(data_dir, ec);
+
+    const auto load = [&](const std::string& name, const std::string& json_text,
+                          probe::AppConfig& loaded, std::string& load_error) {
+        const auto path = write_temp_config(name, json_text);
+        probe::CliOptions options;
+        options.config_path = path.string();
+        options.db_path = (data_dir / "filters.db").string();
+        load_error.clear();
+        const bool ok = probe::load_config(options, loaded, load_error);
+        std::filesystem::remove(path);
+        return ok;
+    };
+
+    probe::AppConfig config;
+    std::string error;
+    CHECK(load("probe-spool-ok.json",
+               R"json({"spool":{"enabled":true,"path":"/tmp/probe-spool","max_bytes":2097152,"segment_bytes":1048576,"segment_interval_ms":500,"retention_ms":60000,"min_free_bytes":0,"queue_capacity":16,"queue_bytes":4096,"recovery_interval_ms":100}})json",
+               config, error));
+    CHECK(config.spool.enabled);
+    CHECK(config.spool.path == "/tmp/probe-spool");
+    CHECK(config.spool.max_bytes == 2097152ULL);
+    CHECK(config.spool.segment_bytes == 1048576ULL);
+    CHECK(config.spool.segment_interval_ms == 500);
+    CHECK(config.spool.retention_ms == 60000);
+    CHECK(config.spool.queue_capacity == 16);
+    CHECK(config.spool.queue_bytes == 4096);
+    CHECK(config.spool.recovery_interval_ms == 100);
+
+    // 未配置 spool 段时使用内置默认值。
+    CHECK(load("probe-spool-defaults.json",
+               R"json({"capture":{"interface":"any"}})json", config, error));
+    CHECK(config.spool.enabled);
+    CHECK(config.spool.path == "/xbits/data/spool");
+    CHECK(config.spool.max_bytes == 120000000000ULL);
+
+    // 关闭 spool 时不要求 path。
+    CHECK(load("probe-spool-disabled.json",
+               R"json({"spool":{"enabled":false,"path":""}})json", config, error));
+    CHECK(!config.spool.enabled);
+
+    // segment_bytes > max_bytes 非法（否则轮转无法完成任务）。
+    CHECK(!load("probe-spool-segment-too-large.json",
+                R"json({"spool":{"max_bytes":1048576,"segment_bytes":2097152}})json", config,
+                error));
+    CHECK(!error.empty());
+
+    // 范围校验。
+    CHECK(!load("probe-spool-bad-retention.json",
+                R"json({"spool":{"retention_ms":1}})json", config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-spool-bad-queue.json",
+                R"json({"spool":{"queue_bytes":1}})json", config, error));
+    CHECK(!error.empty());
+
+    // 未知键必须被拒绝，避免拼写错误静默失效。
+    CHECK(!load("probe-spool-unknown-key.json",
+                R"json({"spool":{"max_byte":1048576}})json", config, error));
+    CHECK(!error.empty());
+
+    std::filesystem::remove_all(data_dir, ec);
+}
+
 void test_engine_names() {
     CHECK(probe::kEngineCount == static_cast<std::size_t>(1));
     CHECK(std::string(probe::engine_name(probe::Engine::kZeek)) == "zeek");
@@ -1106,6 +1187,7 @@ int main() {
     test_check_config_file();
     test_api_token_env_override();
     test_engine_netns_config();
+    test_spool_config();
     test_network_system_sysfs();
     test_veth_mtu_resolution();
     test_rule_service();

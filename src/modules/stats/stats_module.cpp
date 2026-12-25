@@ -285,6 +285,18 @@ public:
                                             std::memory_order_relaxed);
     }
 
+    // 只由 spool worker 线程调用；与 snapshot 共享 spool_mutex_，但不与任何 on_*
+    // （capture 线程）共享，因此不会阻塞收包路径。
+    void on_spool_gauges(const SpoolGauges& gauges) noexcept override {
+        try {
+            std::lock_guard<std::mutex> guard(spool_mutex_);
+            spool_ = gauges;
+        } catch (...) {
+            // 锁获取失败只丢失一次快照更新，不影响 spool/capture。
+            (void)0;
+        }
+    }
+
     StatsSnapshot snapshot() const override {
         StatsSnapshot out;
         const auto now = std::chrono::steady_clock::now();
@@ -309,6 +321,10 @@ public:
             for (std::size_t index = 0; index < kEngineCount; ++index) {
                 out.engines[index].sent_rates = rates_.engines[index];
             }
+        }
+        {
+            std::lock_guard<std::mutex> guard(spool_mutex_);
+            out.spool = spool_;
         }
         return out;
     }
@@ -402,6 +418,10 @@ private:
     AtomicFlowCounters flow_;
 
     mutable RateCache rates_;
+
+    // spool worker 线程写、snapshot/API 读；该锁不与 capture 线程的 on_* 共享。
+    mutable std::mutex spool_mutex_;
+    SpoolGauges spool_;
 
     std::mutex control_mutex_;
     std::condition_variable control_cv_;

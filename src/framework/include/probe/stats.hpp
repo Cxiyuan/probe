@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 
+#include "probe/spool.hpp"
 #include "probe/types.hpp"
 
 namespace probe {
@@ -85,6 +86,54 @@ struct FlowCounters {
     std::uint64_t buffered_fragment_bytes = 0;
 };
 
+// pcap spool 的计数与当前值（FEAT-02）。累计字段只增不减；gauge 字段反映最近一次
+// 发布时刻。淘汰/丢弃按原因分开命名，不复用同一个 drop 计数（SPK-04 §5）。
+struct SpoolGauges {
+    bool enabled = false;
+    bool running = false;
+    SpoolState state = SpoolState::kDisabled;
+
+    // 累计计数
+    // frames_written/bytes_written 只统计已 fsync+close+rename 完成的段；当前 .part
+    // 中的记录先体现在 current_segment_bytes，段完成时提交。
+    std::uint64_t frames_written = 0;
+    std::uint64_t bytes_written = 0;
+    std::uint64_t queue_drops = 0;  // 有界队列满（含拷贝失败），不阻塞 capture
+    std::uint64_t queue_drop_bytes = 0;
+    // 非正常状态期间丢弃的帧，以及“已写出但整段被丢弃”（写/fsync/close/rename
+    // 失败）的帧；与 frames_written 互斥，用于对账。
+    std::uint64_t degraded_drops = 0;
+    std::uint64_t degraded_drop_bytes = 0;
+    std::uint64_t write_errors = 0;  // 建段/写/fsync/close/rename/删除失败（含权限/满盘）
+    std::uint64_t short_writes = 0;  // 短写次数（重试后仍成功，用于诊断）
+    std::uint64_t fsync_errors = 0;
+    std::uint64_t segments_completed = 0;
+    std::uint64_t segments_evicted_budget = 0;     // 超 max_bytes 删除最旧完整段
+    std::uint64_t segments_evicted_retention = 0;  // 超 retention_ms 删除最旧完整段
+    std::uint64_t bytes_evicted_budget = 0;
+    std::uint64_t bytes_evicted_retention = 0;
+    std::uint64_t startup_partials_removed = 0;  // 启动恢复删除的未完成 .part 段
+    std::uint64_t startup_files_skipped = 0;     // 启动时无法识别/校验不通过而保留的文件
+    std::uint64_t disk_low_events = 0;           // 进入 disk_low 的次数
+    std::uint64_t disk_recovered_events = 0;     // 从 disk_low/write_error 恢复的次数
+    std::uint64_t budget_warnings = 0;           // 启动时预算超出磁盘容量的告警次数
+
+    // 当前值（gauge）
+    std::uint64_t used_bytes = 0;  // 完整段 + 当前段（含 pcap 全局头）
+    std::uint64_t max_bytes = 0;   // 生效上限（可能因磁盘容量被收紧）
+    std::uint64_t watermark_bytes = 0;  // combined watermark = 磁盘容量 - min_free；0 = 未知
+    std::uint64_t segment_bytes = 0;
+    std::uint64_t retention_ms = 0;
+    std::uint64_t segment_count = 0;
+    std::uint64_t current_segment_bytes = 0;
+    std::int64_t current_segment_started_ms = 0;  // Unix epoch ms；0 = 无当前段
+    std::int64_t oldest_segment_started_ms = 0;   // 最旧完整段的起始时间
+    std::uint64_t queue_depth = 0;
+    std::uint64_t queue_bytes = 0;
+    std::uint64_t free_bytes = 0;  // 最近一次 statvfs 的可用空间；0 = 未知
+    std::uint64_t min_free_bytes = 0;
+};
+
 struct StatsSnapshot {
     std::uint64_t uptime_ms = 0;
     Counter captured;
@@ -96,6 +145,7 @@ struct StatsSnapshot {
     Rates captured_rates;
     std::array<EngineCounters, kEngineCount> engines{};
     FlowCounters flow;
+    SpoolGauges spool;
 };
 
 // 计数类接口由 capture 线程、dispatch 工作线程与 API 线程并发调用，实现必须线程安全。
@@ -119,6 +169,10 @@ public:
     // 与 on_* 一样必须无锁、可在 capture 线程调用。
     virtual void on_flow_event(FlowEvent event) noexcept { (void)event; }
     virtual void on_flow_gauges(const FlowGauges& gauges) noexcept { (void)gauges; }
+
+    // pcap spool 计数/状态（FEAT-02）。默认空实现。只能由 spool worker 线程调用；
+    // 实现可以在此加与 snapshot 共享的互斥锁（该锁不与 capture 线程的 on_* 共享）。
+    virtual void on_spool_gauges(const SpoolGauges& gauges) noexcept { (void)gauges; }
 
     // 快照必须可在抓包过程中调用，不阻塞收包路径。实现约束：
     //  - on_* 使用 std::atomic 以 relaxed 累加；snapshot 以 relaxed 读取，允许非严格一致视图；

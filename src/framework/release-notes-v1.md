@@ -28,6 +28,20 @@
     设置后所有 `/api/v1/*` 请求必须带 `Authorization: Bearer <token>`；默认空值保持无鉴权，
     向后兼容。token 要求 16..512 个可打印非空白 ASCII 字符；建议用环境变量注入，
     避免把 token 写进默认权限为 0644 的配置文件。
+- FEAT-02 有界 pcap spool（v1 加法，`contract-v1.4.0` 不变）：
+  - 只旁路保存 FEAT-01 流级筛选后的副本（不改变原始流量/flow 决策），默认目录
+    `/xbits/data/spool`（0700，段文件 0600），按大小或时间轮转，保留窗口默认 15 分钟。
+  - 容量评估默认 `max_bytes=120000000000`（约 120 GB，15 分钟 @1 Gbps 上限评估，
+    非实测值）；容量估算方法与部署口径见 `src/modules/spool/DESIGN.md`。
+  - 与 egress cache 同盘：combined watermark = 磁盘容量 − `min_free_bytes`；超预算/
+    超保留窗口删除最旧完整段，可用空间低于 OS 预留或写/fsync/权限失败时只降级 spool，
+    绝不反压 capture；spool 与 cache 的淘汰/丢弃审计字段分开。
+  - 启动恢复清理未完成 `.part` 段、校验并保留已有完整段、按保留策略清理，不覆盖/重写；
+  - `GET /api/v1/stats` 新增 `spool` 指标，`GET /api/v1/health` 新增 `spool.state/degraded`，
+    停机摘要追加 spool 状态、写入、丢弃与按原因分开的淘汰计数；
+    配置新增 `spool.*`（enabled/path/max_bytes/segment_bytes/segment_interval_ms/
+    retention_ms/min_free_bytes/queue_capacity/queue_bytes/recovery_interval_ms），
+    默认配置文件与 runtime-verification 全量默认 JSON 同步。
 - CI：编译、cppcheck、ctest、gitleaks、actionlint/yamllint、独立非阻塞 veth 探测；
   runtime-verification 覆盖真实 veth 建链、EMSGSIZE、MTU 恢复、netns 直挂与容器重启自愈。
 

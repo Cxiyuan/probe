@@ -215,6 +215,23 @@ bool App::initialize(std::string& error) {
         return false;
     }
 
+    // 有界 pcap spool：只保存 flow 筛选后的副本，与 capture 线程解耦。
+    // 目录/权限问题只降级 spool，绝不阻止 capture 启动。
+    spool_ = create_spool(config_.spool, logger_, *stats_, error);
+    if (!spool_) {
+        error = "spool init failed: " + error;
+        return false;
+    }
+    result = spool_->start();
+    if (!result.ok()) {
+        logger_.log(LogLevel::kError,
+                    "spool start failed, capture continues: " + result.message);
+    } else if (config_.spool.enabled) {
+        logger_.log(LogLevel::kInfo, "spool: enabled at " + config_.spool.path);
+    } else {
+        logger_.log(LogLevel::kInfo, "spool: disabled by configuration");
+    }
+
     capture_ = create_capture(config_.capture, *network_, logger_, error);
     if (!capture_) {
         return false;
@@ -301,6 +318,10 @@ void App::flow_forward_callback(void* context, FrameView frame) {
     }
     auto* app = static_cast<App*>(context);
     app->stats_->on_matched(frame.size);
+    // spool 只是旁路副本：入队失败/降级由 spool 自行计数，不影响 dispatch/flow 决策。
+    if (app->spool_) {
+        app->spool_->submit(frame);
+    }
     try {
         app->dispatch_->submit(frame);
     } catch (const std::exception& ex) {
@@ -383,6 +404,9 @@ void App::shutdown() {
     }
     capture_running_ = false;
     capture_opened_ = false;
+    if (spool_) {
+        spool_->stop();
+    }
     if (dispatch_) {
         dispatch_->stop();
     }

@@ -234,7 +234,8 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
         return false;
     }
     if (!only_keys(root,
-                   {"capture", "filter", "flow", "store", "dispatch", "api", "platform", "log"},
+                   {"capture", "filter", "flow", "store", "dispatch", "spool", "api", "platform",
+                    "log"},
                    "config", error)) {
         return false;
     }
@@ -426,6 +427,75 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
         }
     }
 
+    if (root.contains("spool")) {
+        const auto& section = root.at("spool");
+        if (!section.is_object()) {
+            error = "config.spool must be an object";
+            return false;
+        }
+        if (!only_keys(section,
+                       {"enabled", "path", "max_bytes", "segment_bytes", "segment_interval_ms",
+                        "retention_ms", "min_free_bytes", "queue_capacity", "queue_bytes",
+                        "recovery_interval_ms"},
+                       "config.spool", error)) {
+            return false;
+        }
+        if (!get_bool(section, "enabled", config.spool.enabled, "config.spool", error)) {
+            return false;
+        }
+        if (!get_string(section, "path", config.spool.path, "config.spool", error)) {
+            return false;
+        }
+        std::uint64_t max_bytes = config.spool.max_bytes;
+        if (!get_uint(section, "max_bytes", 1048576, 1099511627776ULL, max_bytes, "config.spool",
+                      error)) {
+            return false;
+        }
+        config.spool.max_bytes = max_bytes;
+        std::uint64_t segment_bytes = config.spool.segment_bytes;
+        if (!get_uint(section, "segment_bytes", 65536, 1099511627776ULL, segment_bytes,
+                      "config.spool", error)) {
+            return false;
+        }
+        config.spool.segment_bytes = segment_bytes;
+        std::uint64_t segment_interval = config.spool.segment_interval_ms;
+        if (!get_uint(section, "segment_interval_ms", 100, 3600000, segment_interval,
+                      "config.spool", error)) {
+            return false;
+        }
+        config.spool.segment_interval_ms = static_cast<std::uint32_t>(segment_interval);
+        std::uint64_t retention = config.spool.retention_ms;
+        if (!get_uint(section, "retention_ms", 1000, 86400000, retention, "config.spool",
+                      error)) {
+            return false;
+        }
+        config.spool.retention_ms = static_cast<std::uint32_t>(retention);
+        std::uint64_t min_free = config.spool.min_free_bytes;
+        if (!get_uint(section, "min_free_bytes", 0, 1099511627776ULL, min_free, "config.spool",
+                      error)) {
+            return false;
+        }
+        config.spool.min_free_bytes = min_free;
+        std::uint64_t queue_capacity = config.spool.queue_capacity;
+        if (!get_uint(section, "queue_capacity", 1, 1000000, queue_capacity, "config.spool",
+                      error)) {
+            return false;
+        }
+        config.spool.queue_capacity = static_cast<std::size_t>(queue_capacity);
+        std::uint64_t queue_bytes = config.spool.queue_bytes;
+        if (!get_uint(section, "queue_bytes", 1024, 1073741824, queue_bytes, "config.spool",
+                      error)) {
+            return false;
+        }
+        config.spool.queue_bytes = static_cast<std::size_t>(queue_bytes);
+        std::uint64_t recovery_interval = config.spool.recovery_interval_ms;
+        if (!get_uint(section, "recovery_interval_ms", 50, 60000, recovery_interval,
+                      "config.spool", error)) {
+            return false;
+        }
+        config.spool.recovery_interval_ms = static_cast<std::uint32_t>(recovery_interval);
+    }
+
     if (root.contains("api")) {
         const auto& section = root.at("api");
         if (!section.is_object()) {
@@ -547,6 +617,53 @@ bool validate_config(const AppConfig& config, std::string& error) {
     }
     if (config.store.path.empty()) {
         error = "store.path must not be empty";
+        return false;
+    }
+    if (config.spool.enabled) {
+        if (config.spool.path.empty()) {
+            error = "spool.path must not be empty";
+            return false;
+        }
+        if (has_control_character(config.spool.path)) {
+            error = "spool.path must not contain control characters";
+            return false;
+        }
+    }
+    if (config.spool.max_bytes < 1048576 || config.spool.max_bytes > 1099511627776ULL) {
+        error = "spool.max_bytes is out of range [1048576, 1099511627776]";
+        return false;
+    }
+    if (config.spool.segment_bytes < 65536 ||
+        config.spool.segment_bytes > 1099511627776ULL) {
+        error = "spool.segment_bytes is out of range [65536, 1099511627776]";
+        return false;
+    }
+    if (config.spool.segment_bytes > config.spool.max_bytes) {
+        error = "spool.segment_bytes must not exceed spool.max_bytes";
+        return false;
+    }
+    if (config.spool.segment_interval_ms < 100 || config.spool.segment_interval_ms > 3600000) {
+        error = "spool.segment_interval_ms is out of range [100, 3600000]";
+        return false;
+    }
+    if (config.spool.retention_ms < 1000 || config.spool.retention_ms > 86400000) {
+        error = "spool.retention_ms is out of range [1000, 86400000]";
+        return false;
+    }
+    if (config.spool.min_free_bytes > 1099511627776ULL) {
+        error = "spool.min_free_bytes is out of range [0, 1099511627776]";
+        return false;
+    }
+    if (config.spool.queue_capacity == 0 || config.spool.queue_capacity > 1000000) {
+        error = "spool.queue_capacity is out of range [1, 1000000]";
+        return false;
+    }
+    if (config.spool.queue_bytes < 1024 || config.spool.queue_bytes > 1073741824) {
+        error = "spool.queue_bytes is out of range [1024, 1073741824]";
+        return false;
+    }
+    if (config.spool.recovery_interval_ms < 50 || config.spool.recovery_interval_ms > 60000) {
+        error = "spool.recovery_interval_ms is out of range [50, 60000]";
         return false;
     }
     if (config.dispatch.queue_capacity == 0 || config.dispatch.queue_capacity > 1000000) {
@@ -939,6 +1056,16 @@ bool config_to_json(const AppConfig& config, std::string& out, std::string& erro
         root["flow"]["fragment_max_entries"] = config.flow.fragment_max_entries;
         root["flow"]["fragment_max_bytes"] = config.flow.fragment_max_bytes;
         root["store"]["path"] = config.store.path;
+        root["spool"]["enabled"] = config.spool.enabled;
+        root["spool"]["path"] = config.spool.path;
+        root["spool"]["max_bytes"] = config.spool.max_bytes;
+        root["spool"]["segment_bytes"] = config.spool.segment_bytes;
+        root["spool"]["segment_interval_ms"] = config.spool.segment_interval_ms;
+        root["spool"]["retention_ms"] = config.spool.retention_ms;
+        root["spool"]["min_free_bytes"] = config.spool.min_free_bytes;
+        root["spool"]["queue_capacity"] = config.spool.queue_capacity;
+        root["spool"]["queue_bytes"] = config.spool.queue_bytes;
+        root["spool"]["recovery_interval_ms"] = config.spool.recovery_interval_ms;
         for (std::size_t i = 0; i < kEngineCount; ++i) {
             const auto engine = static_cast<Engine>(i);
             const auto& endpoint = config.dispatch.endpoints[i];

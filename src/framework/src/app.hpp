@@ -14,6 +14,7 @@
 #include "probe/filter.hpp"
 #include "probe/flow.hpp"
 #include "probe/network.hpp"
+#include "probe/spool.hpp"
 #include "probe/stats.hpp"
 #include "probe/store.hpp"
 #include "rule_service.hpp"
@@ -54,6 +55,7 @@ private:
     std::unique_ptr<RuleService> rule_service_;
     std::unique_ptr<INetworkSystem> network_;
     std::unique_ptr<IDispatch> dispatch_;
+    std::unique_ptr<ISpool> spool_;
     std::unique_ptr<IApiServer> api_;
     std::unique_ptr<ICapture> capture_;
 

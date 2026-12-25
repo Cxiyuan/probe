@@ -30,6 +30,13 @@ inline std::string format_shutdown_summary(const StatsSnapshot& snapshot) {
         << ", evictions " << snapshot.flow.evictions << ", capacity_drops "
         << snapshot.flow.capacity_drops << ", internal_errors "
         << snapshot.flow.internal_errors << ", active " << snapshot.flow.active_flows;
+    out << "; spool " << spool_state_name(snapshot.spool.state) << ", written "
+        << snapshot.spool.frames_written << " frames/" << snapshot.spool.bytes_written
+        << " B, segments " << snapshot.spool.segment_count << ", queue_drops "
+        << snapshot.spool.queue_drops << ", degraded_drops " << snapshot.spool.degraded_drops
+        << ", write_errors " << snapshot.spool.write_errors << ", evicted_budget "
+        << snapshot.spool.segments_evicted_budget << ", evicted_retention "
+        << snapshot.spool.segments_evicted_retention;
     return out.str();
 }
 

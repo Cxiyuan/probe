@@ -299,6 +299,10 @@ void test_health_and_unknown_routes(Fixture& fixture) {
     CHECK_EQ(body["version"].get<std::string>(), std::string(PROBE_VERSION));
     CHECK_TRUE(body.contains("contract"));
     CHECK_TRUE(body.contains("uptime_ms"));
+    // spool 降级不改变 capture 可用性，但必须能从健康接口解释。
+    CHECK_TRUE(body.contains("spool"));
+    CHECK_EQ(body["spool"]["state"].get<std::string>(), std::string("disabled"));
+    CHECK_FALSE(body["spool"]["degraded"].get<bool>());
 
     const Response unknown = request(fixture, "GET", "/api/v1/nope");
     CHECK_EQ(unknown.status, 404);
@@ -497,6 +501,24 @@ void test_engines_and_stats(Fixture& fixture) {
     snapshot.flow.denied = 1;
     snapshot.flow.fragments_buffered = 2;
     snapshot.flow.active_flows = 2;
+    snapshot.spool.enabled = true;
+    snapshot.spool.running = true;
+    snapshot.spool.state = probe::SpoolState::kNormal;
+    snapshot.spool.frames_written = 11;
+    snapshot.spool.bytes_written = 12345;
+    snapshot.spool.queue_drops = 2;
+    snapshot.spool.degraded_drops = 3;
+    snapshot.spool.write_errors = 1;
+    snapshot.spool.segments_completed = 4;
+    snapshot.spool.segments_evicted_budget = 1;
+    snapshot.spool.segments_evicted_retention = 5;
+    snapshot.spool.bytes_evicted_retention = 4096;
+    snapshot.spool.segment_count = 4;
+    snapshot.spool.used_bytes = 8192;
+    snapshot.spool.max_bytes = 1048576;
+    snapshot.spool.watermark_bytes = 2097152;
+    snapshot.spool.oldest_segment_started_ms = 1700000000000;
+    snapshot.spool.current_segment_started_ms = 1700000300000;
     fixture.stats.snapshot_data = snapshot;
 
     const Response stats = request(fixture, "GET", "/api/v1/stats");
@@ -514,6 +536,20 @@ void test_engines_and_stats(Fixture& fixture) {
     CHECK_EQ(stats_body["flow"]["denied"].get<int>(), 1);
     CHECK_EQ(stats_body["flow"]["fragments"]["buffered"].get<int>(), 2);
     CHECK_EQ(stats_body["flow"]["active_flows"].get<int>(), 2);
+    CHECK_EQ(stats_body["spool"]["state"].get<std::string>(), std::string("normal"));
+    CHECK_TRUE(stats_body["spool"]["enabled"].get<bool>());
+    CHECK_FALSE(stats_body["spool"]["degraded"].get<bool>());
+    CHECK_EQ(stats_body["spool"]["frames_written"].get<int>(), 11);
+    CHECK_EQ(stats_body["spool"]["queue_drops"].get<int>(), 2);
+    CHECK_EQ(stats_body["spool"]["degraded_drops"].get<int>(), 3);
+    CHECK_EQ(stats_body["spool"]["write_errors"].get<int>(), 1);
+    CHECK_EQ(stats_body["spool"]["evicted"]["budget_segments"].get<int>(), 1);
+    CHECK_EQ(stats_body["spool"]["evicted"]["retention_segments"].get<int>(), 5);
+    CHECK_EQ(stats_body["spool"]["used_bytes"].get<int>(), 8192);
+    CHECK_EQ(stats_body["spool"]["max_bytes"].get<int>(), 1048576);
+    CHECK_EQ(stats_body["spool"]["watermark_bytes"].get<int>(), 2097152);
+    CHECK_EQ(stats_body["spool"]["oldest_segment_started_ms"].get<std::int64_t>(),
+             static_cast<std::int64_t>(1700000000000));
 }
 
 void test_config_effective() {
