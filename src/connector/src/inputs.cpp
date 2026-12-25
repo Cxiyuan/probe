@@ -213,6 +213,8 @@ private:
     std::thread thread_;
 };
 
+}  // namespace
+
 struct ZeekInputServer::Impl {
     Impl(const ZeekInputConfig& config_ref, std::uint64_t epoch_ref, ConnectorMetrics& metrics_ref,
          AuditLog& audit_ref, EventIngestor& ingestor_ref, ILogger& logger_ref)
@@ -509,8 +511,6 @@ struct EveInputServer::Impl {
         connections.clear();
     }
 };
-
-}  // namespace
 
 ZeekInputServer::ZeekInputServer(const ZeekInputConfig& config, std::uint64_t epoch,
                                  ConnectorMetrics& metrics, AuditLog& audit,
