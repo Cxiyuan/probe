@@ -20,11 +20,16 @@ void set_wall_clock(WallClock clock) noexcept;
 
 // 写入故障注入：
 //   0 = 关闭
-//   1 = 建段/打开段文件失败（模拟权限/目录不可写）
+//   1 = 建段/打开段文件失败（模拟权限/目录不可写，EACCES）
 //   2 = 每次 write 失败（模拟 ENOSPC/EIO）
 //   3 = 第一次 write 短写（半长）后恢复正常
 //   4 = fsync 失败（模拟落盘失败）
+//   5 = close 失败（模拟延迟写回错误；fd 仍会真实关闭）
+//   6 = rename 失败（模拟完成段时 EACCES/只读目录）
 void set_write_fault(unsigned mode) noexcept;
+
+// 删除失败注入：作用于 .part 清理/淘汰路径，用于验证残留文件的重试与占用计数。
+void set_remove_fail(bool fail) noexcept;
 
 // 暂停/恢复 worker 消费队列，用于确定性的队列溢出测试。
 void set_writer_stall(bool stalled) noexcept;

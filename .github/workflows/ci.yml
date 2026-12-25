@@ -501,7 +501,8 @@ jobs:
 
   dispatch-repeat:
     # item 305：dispatch 单测历史上的挂死不可复现，单独压测 20 轮作为证据。
-    # 只跑 dispatch 一个测试；--timeout 120 保证挂起快速失败并指名用例。
+    # spool 的 worker 线程/时钟注入同样有并发时序，纳入重复范围。
+    # 只跑这两个测试；--timeout 120 保证挂起快速失败并指名用例。
     # 这是新增的独立 job，不改动上面的 build-test 与其它 job。
     name: dispatch-repeat
     runs-on: ubuntu-24.04
@@ -520,6 +521,10 @@ jobs:
       - name: Repeat dispatch test 50 times
         run: |
           ctest --test-dir build -R dispatch_dispatch_test --repeat until-fail:50 \
+            --output-on-failure --timeout 120
+      - name: Repeat spool test 20 times
+        run: |
+          ctest --test-dir build -R '^spool_spool_test$' --repeat until-fail:20 \
             --output-on-failure --timeout 120
 
   runtime-verification:

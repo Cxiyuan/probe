@@ -10,8 +10,9 @@
 //
 // 降级（默认“保 capture、spool 优先、egress cache 可丢”）：
 //  - 可用空间 < min_free_bytes：state=disk_low，停止写入、丢弃新帧、审计；
-//  - 建段/写/短写/fsync 失败：state=write_error，删除未完成的 .part，按
+//  - 建段/写/短写/close/rename 失败：state=write_error，删除未完成的 .part，按
 //    recovery_interval_ms 重试；期间丢弃新帧并审计；
+//  - fsync 失败：state=write_error，删除未落盘的 .part，不 rename 成完成段；
 //  - 启动目录/权限失败：state=unavailable，进程与 capture 继续；
 //  - spool 自身超预算/超保留窗口：删除最旧完整段，budget/retention 分开计数。
 // 本模块只处理自己的降级与淘汰，不删除 egress cache 的任何文件，也不与之共用审计名。
@@ -68,6 +69,7 @@ std::atomic<spool_testing::MonotonicClock> g_monotonic_clock{nullptr};
 std::atomic<spool_testing::WallClock> g_wall_clock{nullptr};
 std::atomic<unsigned> g_write_fault{0};
 std::atomic<bool> g_short_injected{false};
+std::atomic<bool> g_remove_fail{false};
 std::atomic<bool> g_writer_stall{false};
 std::atomic<bool> g_free_override_set{false};
 std::atomic<std::uint64_t> g_free_override{0};
@@ -197,6 +199,36 @@ bool fsync_segment(int fd) {
     return true;
 }
 
+// 关闭在轮转路径中是“提交”的一部分：close 失败说明延迟写回/文件系统错误，
+// 不能再把文件 rename 成完成段。注入模式 5 仍会真实关闭 fd，避免句柄泄漏。
+bool close_segment(int fd) {
+    if (g_write_fault.load(std::memory_order_relaxed) == 5) {
+        ::close(fd);
+        errno = EIO;
+        return false;
+    }
+    return ::close(fd) == 0;
+}
+
+bool rename_segment(const fs::path& from, const fs::path& to, std::error_code& ec) {
+    if (g_write_fault.load(std::memory_order_relaxed) == 6) {
+        ec = std::error_code(EACCES, std::generic_category());
+        return false;
+    }
+    fs::rename(from, to, ec);
+    return !ec;
+}
+
+// 删除失败注入（独立开关）：用于验证 .part 残留计数与后续重试。
+bool remove_file(const fs::path& path, std::error_code& ec) {
+    if (g_remove_fail.load(std::memory_order_relaxed)) {
+        ec = std::error_code(EACCES, std::generic_category());
+        return false;
+    }
+    fs::remove(path, ec);
+    return !ec;
+}
+
 bool parse_uint64(const std::string& text, std::size_t begin, std::size_t end,
                   std::uint64_t& out) {
     if (begin >= end) {
@@ -287,44 +319,69 @@ struct ScannedSegment {
     SegmentInfo info;
 };
 
+// 删除失败的未完成段：仍占用磁盘，必须继续计入 used_bytes_ 并在周期扫描中重试删除。
+struct OrphanPartial {
+    fs::path path;
+    std::uint64_t bytes = 0;
+};
+
+bool has_control_character(const std::string& text) {
+    for (const char value : text) {
+        const auto byte = static_cast<unsigned char>(value);
+        if (byte < 0x20 || byte == 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 与框架配置层（src/framework/src/config.cpp 的 spool.* 校验）保持同一组范围：
+// 直接调用 create_spool 的测试/嵌入方得到的接受/拒绝结果必须与 --check-config 一致。
 bool valid_config(const SpoolConfig& config, std::string& error) {
-    if (!config.enabled) {
-        return true;
+    if (config.enabled) {
+        if (config.path.empty()) {
+            error = "spool.path must not be empty";
+            return false;
+        }
+        if (has_control_character(config.path)) {
+            error = "spool.path must not contain control characters";
+            return false;
+        }
     }
-    if (config.path.empty()) {
-        error = "spool.path must not be empty";
+    if (config.max_bytes < 1048576ULL || config.max_bytes > 1099511627776ULL) {
+        error = "spool.max_bytes is out of range [1048576, 1099511627776]";
         return false;
     }
-    if (config.max_bytes == 0) {
-        error = "spool.max_bytes must be greater than 0";
-        return false;
-    }
-    if (config.segment_bytes == 0) {
-        error = "spool.segment_bytes must be greater than 0";
+    if (config.segment_bytes < 65536ULL || config.segment_bytes > 1099511627776ULL) {
+        error = "spool.segment_bytes is out of range [65536, 1099511627776]";
         return false;
     }
     if (config.segment_bytes > config.max_bytes) {
         error = "spool.segment_bytes must not exceed spool.max_bytes";
         return false;
     }
-    if (config.segment_interval_ms == 0) {
-        error = "spool.segment_interval_ms must be greater than 0";
+    if (config.segment_interval_ms < 100 || config.segment_interval_ms > 3600000) {
+        error = "spool.segment_interval_ms is out of range [100, 3600000]";
         return false;
     }
-    if (config.retention_ms == 0) {
-        error = "spool.retention_ms must be greater than 0";
+    if (config.retention_ms < 1000 || config.retention_ms > 86400000) {
+        error = "spool.retention_ms is out of range [1000, 86400000]";
         return false;
     }
-    if (config.queue_capacity == 0) {
-        error = "spool.queue_capacity must be greater than 0";
+    if (config.min_free_bytes > 1099511627776ULL) {
+        error = "spool.min_free_bytes is out of range [0, 1099511627776]";
         return false;
     }
-    if (config.queue_bytes == 0) {
-        error = "spool.queue_bytes must be greater than 0";
+    if (config.queue_capacity == 0 || config.queue_capacity > 1000000) {
+        error = "spool.queue_capacity is out of range [1, 1000000]";
         return false;
     }
-    if (config.recovery_interval_ms == 0) {
-        error = "spool.recovery_interval_ms must be greater than 0";
+    if (config.queue_bytes < 1024ULL || config.queue_bytes > 1073741824ULL) {
+        error = "spool.queue_bytes is out of range [1024, 1073741824]";
+        return false;
+    }
+    if (config.recovery_interval_ms < 50 || config.recovery_interval_ms > 60000) {
+        error = "spool.recovery_interval_ms is out of range [50, 60000]";
         return false;
     }
     return true;
@@ -668,10 +725,12 @@ private:
             }
             if (partial) {
                 std::error_code remove_error;
-                if (fs::remove(entry.path(), remove_error) && !remove_error) {
+                if (remove_file(entry.path(), remove_error)) {
                     startup_partials_removed_++;
                 } else {
-                    write_errors_++;
+                    // 启动恢复时该文件尚未计入 used_bytes_，accounted_bytes 传 0；
+                    // 登记后按实际大小计入，避免磁盘占用被低估。
+                    retain_orphan_partial(entry.path(), 0);
                     log_rate_limited(LogLevel::kWarn,
                                      "spool: cannot remove partial segment " +
                                          entry.path().string() + ": " +
@@ -790,6 +849,7 @@ private:
             }
             if (now_mono >= next_sweep_ms_) {
                 next_sweep_ms_ = now_mono + kSweepIntervalMs;
+                retry_orphan_partials();
                 refresh_free_bytes();
                 evict_segments(wall_millis());
             }
@@ -798,10 +858,21 @@ private:
         if (current != SpoolState::kNormal) {
             return;
         }
+        // 空闲时也必须按段存活时间完成轮转：否则 .part 长时间不变成 .pcap，
+        // 保留窗口/预算看不到它。worker 每 250 ms 醒来一次，因此延迟有上限。
+        if (segment_time_due(now_mono)) {
+            rotate_segment();
+            if (state_.load(std::memory_order_relaxed) != SpoolState::kNormal) {
+                drop_pending_queue_as_degraded();
+                return;
+            }
+            evict_segments(wall_millis());
+        }
         if (now_mono < next_sweep_ms_) {
             return;
         }
         next_sweep_ms_ = now_mono + kSweepIntervalMs;
+        retry_orphan_partials();
         const bool known = refresh_free_bytes();
         if (known && last_free_bytes_ < config_.min_free_bytes) {
             enter_disk_low();
@@ -932,7 +1003,9 @@ private:
             const int error = errno;
             ::close(fd);
             std::error_code remove_error;
-            fs::remove(partial_path, remove_error);
+            if (!remove_file(partial_path, remove_error)) {
+                retain_orphan_partial(partial_path, 0);
+            }
             write_errors_++;
             log_rate_limited(LogLevel::kError,
                              "spool: cannot write pcap header to " + partial_path.string() +
@@ -952,6 +1025,8 @@ private:
         active_start_ms_ = wall_ms;
         active_start_mono_ms_ = monotonic_millis();
         active_bytes_ = header.size();
+        active_frames_ = 0;
+        active_payload_bytes_ = 0;
         used_bytes_ += header.size();
         return true;
     }
@@ -987,6 +1062,8 @@ private:
         const std::uint64_t record_bytes =
             static_cast<std::uint64_t>(header.size() + frame.data.size());
         active_bytes_ += record_bytes;
+        active_frames_++;
+        active_payload_bytes_ += static_cast<std::uint64_t>(frame.data.size());
         used_bytes_ += record_bytes;
         return true;
     }
@@ -1002,31 +1079,42 @@ private:
                 state_.store(SpoolState::kWriteError, std::memory_order_relaxed);
                 next_recovery_ms_ = monotonic_millis() + config_.recovery_interval_ms;
                 drop_batch_as_degraded(batch, index, degraded_drops_, degraded_drop_bytes_);
+                // 降级期间不再写队列旧帧，立即计入丢弃，避免它们滞留到停机才可见。
+                drop_pending_queue_as_degraded();
                 return;
             }
             if (!write_record(batch[index])) {
                 state_.store(SpoolState::kWriteError, std::memory_order_relaxed);
                 next_recovery_ms_ = monotonic_millis() + config_.recovery_interval_ms;
                 drop_batch_as_degraded(batch, index, degraded_drops_, degraded_drop_bytes_);
+                drop_pending_queue_as_degraded();
                 return;
             }
-            frames_written_++;
-            bytes_written_ += static_cast<std::uint64_t>(batch[index].data.size());
+            // 成功计数只在段完成（fsync + close + rename）时提交，见 rotate_segment()。
             const bool size_due = active_bytes_ >= config_.segment_bytes;
-            const bool time_due = now_mono >= active_start_mono_ms_ &&
-                                  static_cast<std::uint64_t>(now_mono - active_start_mono_ms_) >=
-                                      config_.segment_interval_ms;
-            if (size_due || time_due) {
+            if (size_due || segment_time_due(now_mono)) {
                 rotate_segment();
                 if (state_.load(std::memory_order_relaxed) != SpoolState::kNormal) {
                     drop_batch_as_degraded(batch, index + 1, degraded_drops_,
                                            degraded_drop_bytes_);
+                    drop_pending_queue_as_degraded();
                     return;
                 }
                 evict_segments(wall_millis());
             }
         }
         batch.clear();
+    }
+
+    bool segment_time_due(std::int64_t now_mono) const noexcept {
+        return fd_ >= 0 && now_mono >= active_start_mono_ms_ &&
+               static_cast<std::uint64_t>(now_mono - active_start_mono_ms_) >=
+                   config_.segment_interval_ms;
+    }
+
+    void enter_write_error() {
+        state_.store(SpoolState::kWriteError, std::memory_order_relaxed);
+        next_recovery_ms_ = monotonic_millis() + config_.recovery_interval_ms;
     }
 
     void rotate_segment() {
@@ -1048,36 +1136,31 @@ private:
                                  describe_errno(error) + "); discarding active segment",
                              monotonic_millis());
             discard_active_segment();
-            state_.store(SpoolState::kWriteError, std::memory_order_relaxed);
-            next_recovery_ms_ = monotonic_millis() + config_.recovery_interval_ms;
+            enter_write_error();
             return;
         }
-        if (::close(fd_) != 0) {
+        if (!close_segment(fd_)) {
+            const int error = errno;
             write_errors_++;
-            log_rate_limited(LogLevel::kWarn,
-                             "spool: close failed on " + partial_path.string() + ": " +
-                                 describe_errno(errno),
+            log_rate_limited(LogLevel::kError,
+                             "spool: close failed on " + partial_path.string() + " (" +
+                                 describe_errno(error) + "); discarding active segment",
                              monotonic_millis());
+            fd_ = -1;  // close_segment 已真实关闭，避免二次 close
+            discard_active_segment();
+            enter_write_error();
+            return;
         }
         fd_ = -1;
         std::error_code rename_error;
-        fs::rename(partial_path, final_path, rename_error);
-        if (rename_error) {
+        if (!rename_segment(partial_path, final_path, rename_error)) {
             write_errors_++;
             log_rate_limited(LogLevel::kError,
                              "spool: cannot complete segment " + final_path.string() + ": " +
-                                 rename_error.message(),
+                                 rename_error.message() + "; discarding active segment",
                              monotonic_millis());
-            std::error_code remove_error;
-            fs::remove(partial_path, remove_error);
-            used_bytes_ -= segment_size;
-            active_bytes_ = 0;
-            active_start_ms_ = 0;
-            active_seq_ = 0;
-            active_path_.clear();
-            active_final_path_.clear();
-            state_.store(SpoolState::kWriteError, std::memory_order_relaxed);
-            next_recovery_ms_ = monotonic_millis() + config_.recovery_interval_ms;
+            discard_active_segment();
+            enter_write_error();
             return;
         }
         SegmentInfo info;
@@ -1087,35 +1170,96 @@ private:
         info.bytes = segment_size;
         segments_.push_back(std::move(info));
         segments_completed_++;
+        // 段已 fsync 并 rename 成 .pcap：此时才把这些记录计入成功写入。
+        frames_written_ += active_frames_;
+        bytes_written_ += active_payload_bytes_;
+        reset_active_segment();
+    }
+
+    void reset_active_segment() noexcept {
         active_bytes_ = 0;
+        active_frames_ = 0;
+        active_payload_bytes_ = 0;
         active_start_ms_ = 0;
+        active_start_mono_ms_ = 0;
         active_seq_ = 0;
         active_path_.clear();
         active_final_path_.clear();
     }
 
+    // used_bytes_ 只减真实计入过的字节；夹到 0 防止任何异常路径产生无符号回绕。
+    void release_used_bytes(std::uint64_t bytes) noexcept {
+        used_bytes_ = bytes <= used_bytes_ ? used_bytes_ - bytes : 0;
+    }
+
+    // 丢弃当前段：磁盘字节从 used_bytes_ 回退（删不掉则继续计入并登记重试），
+    // 段内已经“写出”但未完成的记录计入 degraded_drops/degraded_drop_bytes，
+    // 保证成功计数与丢弃计数可对账。
     void discard_active_segment() {
         if (fd_ >= 0) {
             ::close(fd_);
             fd_ = -1;
         }
         if (!active_path_.empty()) {
-            std::error_code ec;
-            fs::remove(active_path_, ec);
-            if (ec) {
-                write_errors_++;
+            std::error_code remove_error;
+            if (remove_file(active_path_, remove_error)) {
+                release_used_bytes(active_bytes_);
+            } else {
+                retain_orphan_partial(active_path_, active_bytes_);
                 log_rate_limited(LogLevel::kWarn,
                                  "spool: cannot remove partial segment " +
-                                     active_path_.string() + ": " + ec.message(),
+                                     active_path_.string() + ": " +
+                                     remove_error.message() +
+                                     "; keeping its bytes in used_bytes and retrying",
                                  monotonic_millis());
             }
+        } else {
+            release_used_bytes(active_bytes_);
         }
-        used_bytes_ -= active_bytes_;
-        active_bytes_ = 0;
-        active_start_ms_ = 0;
-        active_seq_ = 0;
-        active_path_.clear();
-        active_final_path_.clear();
+        const std::uint64_t lost_frames = active_frames_;
+        const std::uint64_t lost_bytes = active_payload_bytes_;
+        reset_active_segment();
+        if (lost_frames > 0) {
+            degraded_drops_.fetch_add(lost_frames, std::memory_order_relaxed);
+            degraded_drop_bytes_.fetch_add(lost_bytes, std::memory_order_relaxed);
+        }
+    }
+
+    // .part 删除失败时继续计入 used_bytes_：按实际文件大小修正（写失败可能留下
+    // 半条记录），并等待周期扫描重试删除；只有删除成功才释放字节。
+    // accounted_bytes 是调用方已经计入 used_bytes_ 的本段字节数：
+    // 丢弃活动段时传 active_bytes_（已计入），启动恢复/建段失败时传 0（未计入）。
+    void retain_orphan_partial(const fs::path& path, std::uint64_t accounted_bytes) {
+        std::error_code size_error;
+        const std::uintmax_t actual_size = fs::file_size(path, size_error);
+        const std::uint64_t bytes =
+            size_error ? accounted_bytes : static_cast<std::uint64_t>(actual_size);
+        if (bytes >= accounted_bytes) {
+            used_bytes_ += bytes - accounted_bytes;
+        } else {
+            release_used_bytes(accounted_bytes - bytes);
+        }
+        orphan_partials_.push_back(OrphanPartial{path, bytes});
+        write_errors_++;
+    }
+
+    void retry_orphan_partials() {
+        if (orphan_partials_.empty()) {
+            return;
+        }
+        for (auto it = orphan_partials_.begin(); it != orphan_partials_.end();) {
+            std::error_code ec;
+            if (!remove_file(it->path, ec)) {
+                ++it;
+                continue;
+            }
+            release_used_bytes(it->bytes);
+            log_rate_limited(LogLevel::kInfo,
+                             "spool: removed residual partial " + it->path.string() +
+                                 " bytes=" + std::to_string(it->bytes),
+                             monotonic_millis());
+            it = orphan_partials_.erase(it);
+        }
     }
 
     void evict_segments(std::int64_t now_wall_ms) {
@@ -1141,7 +1285,7 @@ private:
                                  monotonic_millis());
                 return;  // 下轮再试，避免忙循环
             }
-            used_bytes_ -= bytes;
+            release_used_bytes(bytes);
             const char* reason = expired ? "retention" : "budget";
             if (expired) {
                 segments_evicted_retention_++;
@@ -1288,8 +1432,10 @@ private:
     LogLimiter log_limiter_;
 
     std::deque<SegmentInfo> segments_;
+    std::vector<OrphanPartial> orphan_partials_;
 
-    // 当前写入段。
+    // 当前写入段。段内记录只有 fsync+close+rename 成功后才提交到 frames_written_/
+    // bytes_written_；段被丢弃时这些记录转入 degraded_drops_/degraded_drop_bytes_。
     int fd_ = -1;
     fs::path active_path_;
     fs::path active_final_path_;
@@ -1297,6 +1443,8 @@ private:
     std::int64_t active_start_ms_ = 0;
     std::int64_t active_start_mono_ms_ = 0;
     std::uint64_t active_bytes_ = 0;
+    std::uint64_t active_frames_ = 0;
+    std::uint64_t active_payload_bytes_ = 0;
 };
 
 }  // namespace
@@ -1327,6 +1475,10 @@ void set_wall_clock(WallClock clock) noexcept {
 void set_write_fault(unsigned mode) noexcept {
     g_short_injected.store(false, std::memory_order_relaxed);
     g_write_fault.store(mode, std::memory_order_relaxed);
+}
+
+void set_remove_fail(bool fail) noexcept {
+    g_remove_fail.store(fail, std::memory_order_relaxed);
 }
 
 void set_writer_stall(bool stalled) noexcept {

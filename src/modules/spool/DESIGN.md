@@ -26,6 +26,8 @@
   `fsync` → `close` → `rename` 成 `.pcap`。只有完成的 `.pcap` 会被保留策略识别。
 - 轮转条件（先到者）：当前段字节数 ≥ `spool.segment_bytes`，或当前段存活时间 ≥
   `spool.segment_interval_ms`。默认 1 GiB / 60 s。
+- 时间轮转不依赖新帧：worker 空闲时也按约 250 ms 的维护节拍检查存活时间，超时即
+  完成轮转并执行保留/预算淘汰，因此没有流量时段不会长期停留在 `.part` 状态。
 - 保留窗口：完整段起始时间早于 `now - spool.retention_ms` 即删除；默认 900000 ms
   （15 分钟）。默认 `spool.max_bytes=120000000000`（120 GB，容量评估见 §3）。
 - 目录不存在时按 0700 创建（原始包只允许属主访问），段文件 0600；目录已存在时不改权限。
@@ -65,6 +67,9 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
 - 启动时若 `spool.max_bytes + R > C`，记录 `budget_warnings` 审计并把生效上限收紧到 W；
   若 `C ≤ R`，生效预算为 0：启动后直接处于 `disk_low`、不写盘，已有完整段按预算 0
   清理（释放空间给 OS 预留；spool 数据可丢，OS 预留不可侵蚀）。
+- 同盘联合预算 `S + K + R ≤ C` 依赖 WP3 对 egress cache 份额 K 的强制与本模块的
+  S 收紧共同成立；WP3 落地前这是**依赖说明，不是已验证结论**。本模块只验证自己的
+  S 收紧与零预算分支（注入容量），不验证 cache 侧行为。
 - spool 自身超过 S：删除最旧**完整**段（budget 计数）；超过保留窗口：删除最旧完整段
   （retention 计数）。当前正在写的 `.part` 段不会被淘汰。
 - 生效上限按“已 fsync 完成的段 + 当前段”计量；淘汰只发生在轮转/周期扫描后，因此
@@ -83,7 +88,7 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
 | 有界队列满（帧数或字节） | normal | 丢弃新帧，capture 继续 | `queue_drops` / `queue_drop_bytes` |
 | 可用空间 < `min_free_bytes` | `disk_low` | 停止写、清空待写队列、丢弃新帧 | `disk_low_events`、`degraded_drops` |
 | 建段/写/短写后重试失败 | `write_error` | 删除未完成 `.part`，按 `recovery_interval_ms` 重试；丢弃新帧 | `write_errors`、`short_writes`、`degraded_drops` |
-| `fsync` 失败 | `write_error` | 不把未落盘段 rename 成 `.pcap`，删除 `.part` | `fsync_errors`、`write_errors` |
+| `fsync`/`close`/`rename` 失败 | `write_error` | 不把段 rename 成 `.pcap`，删除 `.part`；段内已写记录计入降级丢弃 | `fsync_errors`、`write_errors`、`degraded_drops` |
 | 目录/权限/只读文件系统（启动） | `unavailable` | 记录错误，进程与 capture 继续 | 健康/`spool.state` |
 | 超 `max_bytes` / 超保留窗口 | 不变 | 删除最旧完整段 | `evicted.budget*` / `evicted.retention*` |
 
@@ -97,6 +102,7 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
 
 - 只识别 `spool-<start_ms>-<seq>.pcap[.part]`：
   - `.part`：上次崩溃/停机的未完成段，删除并计 `startup.partials_removed`；
+    删除失败时该文件仍计入 `used_bytes` 并登记到周期重试，不虚报已清理；
   - `.pcap`：校验大小 ≥ 24 B 且 pcap magic 正确后纳入保留窗口；校验失败/无法识别
     的文件**保留原样**并计 `startup.files_skipped`（不删除非本模块文件）；
   - 其它文件名一律不动。
@@ -128,9 +134,15 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
 - 状态：`enabled`、`running`、`state`（disabled/starting/normal/disk_low/write_error/
   stopped/unavailable）、`degraded`；
 - 写入：`frames_written`、`bytes_written`、`write_errors`、`short_writes`、`fsync_errors`、
-  `segments_completed`；
+  `segments_completed`。成功计数只在段 `fsync`+`close`+`rename` 完成后一次性提交：
+  记录在 `.part` 期间只体现在 `current_segment_bytes`/`used_bytes`；段被丢弃（写/
+  fsync/close/rename 失败）时，段内已写出但未提交的记录转入
+  `degraded_drops`/`degraded_drop_bytes`，`used_bytes` 同步回退（删除失败则保留并
+  重试），因此成功计数与错误丢弃不会重复或遗漏；段内尚未提交的记录保存在 `.part`，
+  可用 `current_segment_bytes` 与文件本身核对；
 - 丢弃/淘汰（分开计数）：`queue_drops`/`queue_drop_bytes`、`degraded_drops`/
-  `degraded_drop_bytes`、`evicted.{budget,retention}_{segments,bytes}`；
+  `degraded_drop_bytes`（含“段已写出但被整段丢弃”的记录）、
+  `evicted.{budget,retention}_{segments,bytes}`；
 - 恢复/启动：`startup.{partials_removed,files_skipped}`、`disk_low_events`、
   `disk_recovered_events`、`budget_warnings`；
 - 当前值：`used_bytes`、`max_bytes`、`watermark_bytes`、`segment_bytes`、`retention_ms`、
@@ -148,14 +160,20 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
 
 ## 8. 测试与验证边界
 
-- 单测（`tests/unit/spool/spool_test.cpp`）：按大小/时间轮转、保留窗口与预算淘汰、
-  队列溢出（writer 暂停时 capture 侧仍快速返回）、注入可用空间的 `disk_low` 暂停与
-  恢复、短写重试、注入容量的 combined watermark 收紧与零预算（容量 ≤ OS 预留）、
-  写失败/fsync 失败降级与恢复、启动恢复（`.part` 清理、保留策略、不覆盖已有段、
-  未知文件保留）、目录不存在时按 0700 创建、目录不可用、disabled 语义与指标计数。
-  测试用注入时钟/容量/故障，不依赖真实大磁盘。
+- 单测（`tests/unit/spool/spool_test.cpp`）：按大小/时间轮转（含**空闲不提交新帧**
+  时的时间轮转与随即生效的保留/预算淘汰）、保留窗口与预算淘汰、队列帧数与
+  **字节数**双上限（writer 暂停时 capture 侧仍快速返回）、注入可用空间的
+  `disk_low` 暂停与恢复、短写重试、注入容量的 combined watermark 收紧与零预算
+  （容量 ≤ OS 预留时启动恢复按预算 0 清理已有完整段）、写失败/fsync 失败/close
+  失败/rename 失败降级与恢复（成功计数只在段完成后提交，段内记录转入
+  degraded 且 `used_bytes` 回退）、运行期建段 EACCES 与只读目录、`.part` 删除
+  失败时占用保留与周期重试、启动恢复（`.part` 清理、保留策略、不覆盖已有段、
+  未知文件保留、`.part` 删除失败重试）、目录不存在时按 0700 创建、目录不可用、
+  disabled 语义、直接调用模块的范围校验与框架配置层一致、指标计数。
+  测试用注入时钟/容量/故障，不依赖真实大磁盘；只读目录用例在 root 下自动跳过。
 - 配置测试：默认值、范围校验、`segment_bytes ≤ max_bytes`、未知键拒绝、
   `config_to_json` 全量默认 JSON 断言。
 - API 测试：`/api/v1/stats` 的 `spool` 字段与 `/api/v1/health` 的 spool 状态。
 - **未验证**：真实 1 Gbps/高 PPS 吞吐、真实磁盘满盘（CI 用故障注入模拟 ENOSPC/fsync/
-  EACCES，不写虚假实测数字）；egress cache 的联合淘汰由 WP3 验证。
+  close/rename/EACCES，不写虚假实测数字）；同盘联合预算/联合淘汰由 WP3 验证，
+  本模块的单测**不构成** combined watermark 已验证的结论。

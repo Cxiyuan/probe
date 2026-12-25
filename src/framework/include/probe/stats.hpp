@@ -94,13 +94,17 @@ struct SpoolGauges {
     SpoolState state = SpoolState::kDisabled;
 
     // 累计计数
+    // frames_written/bytes_written 只统计已 fsync+close+rename 完成的段；当前 .part
+    // 中的记录先体现在 current_segment_bytes，段完成时提交。
     std::uint64_t frames_written = 0;
     std::uint64_t bytes_written = 0;
     std::uint64_t queue_drops = 0;  // 有界队列满（含拷贝失败），不阻塞 capture
     std::uint64_t queue_drop_bytes = 0;
-    std::uint64_t degraded_drops = 0;  // 非正常状态期间丢弃的帧（disk_low/write_error 等）
+    // 非正常状态期间丢弃的帧，以及“已写出但整段被丢弃”（写/fsync/close/rename
+    // 失败）的帧；与 frames_written 互斥，用于对账。
+    std::uint64_t degraded_drops = 0;
     std::uint64_t degraded_drop_bytes = 0;
-    std::uint64_t write_errors = 0;  // 建段/写/fsync/rename/删除失败（含权限/满盘）
+    std::uint64_t write_errors = 0;  // 建段/写/fsync/close/rename/删除失败（含权限/满盘）
     std::uint64_t short_writes = 0;  // 短写次数（重试后仍成功，用于诊断）
     std::uint64_t fsync_errors = 0;
     std::uint64_t segments_completed = 0;
