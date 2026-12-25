@@ -12,7 +12,9 @@
   内容哈希必须命中 allowlist 才允许替换，RPC 入参的 ``sha256`` 只是“请求方声明”；
   签名 / 受控上传列为未来项（DESIGN §14.5）。本期 501 不下载也不读 allowlist；
 * 路径纪律与 ``validate_config_path`` 同构：先 ``realpath`` 再判前缀，``..`` 直接
-  拒绝，末段符号链接也拒绝（升级会执行这个文件，内容寻址的 artifact 不该是别名）。
+  拒绝，末段符号链接也拒绝（升级会执行这个文件，内容寻址的 artifact 不该是别名）；
+  **硬链接（``st_nlink != 1``）同样拒绝**：第二个名字可能在 ``updates/`` 之外，
+  helper 校验完的字节与稍后要复制的字节会变成两回事（allowlist 也会被绕过）。
 
 校验顺序刻意分成“纯内存”和“碰文件系统”两段，供 ``actions._upgrade_probe`` 在
 开关关闭时不 stat 调用方给的路径：``validate_artifact_shape`` →
@@ -84,7 +86,7 @@ def validate_artifact_shape(raw: object) -> str:
 
 
 def resolve_artifact_path(raw: str, *, base: str = UPDATES_DIR) -> str:
-    """把已通过形态校验的 ``artifact_path`` 收敛成 ``base`` 内的真实普通文件。"""
+    """把已通过形态校验的 ``artifact_path`` 收敛成 ``base`` 内的单链接普通文件。"""
 
     base_real = os.path.realpath(base)
     real = os.path.realpath(raw)
@@ -105,6 +107,14 @@ def resolve_artifact_path(raw: str, *, base: str = UPDATES_DIR) -> str:
         raise PathNotAllowedError(f"artifact is not readable: {real}") from exc
     if not stat.S_ISREG(info.st_mode):
         raise PathNotAllowedError(f"artifact must be a regular file: {real}")
+    if info.st_nlink != 1:
+        # 硬链接：同一 inode 有第二个名字，第二个名字可以在 updates/ 之外（BFF 可写
+        # 的目录里），校验与复制之间内容可被改写。只接受单链接的普通文件。
+        # 实现期仍需用 ``O_NOFOLLOW``/``openat2(RESOLVE_NO_SYMLINKS)`` 在**打开时**
+        # 把这条纪律闭环（stat 与 open 之间还有 TOCTOU 窗口，DESIGN §14.4）。
+        raise PathNotAllowedError(
+            f"artifact must not be a hard link (st_nlink={info.st_nlink}): {real}"
+        )
     return real
 
 

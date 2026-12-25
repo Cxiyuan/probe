@@ -70,6 +70,9 @@ jobs:
           else
             echo "shellcheck not installed on this runner; bash -n only"
           fi
+          # 纯函数自检：ReadWritePaths 归一化（'-' 前缀/尾随斜杠/重复斜杠）、
+          # 双路径 drop-in、信任根边界。不需要 root/systemd/helper 二进制。
+          bash "${script}" --self-test
 
       - name: Privilege guard
         working-directory: .
@@ -98,7 +101,15 @@ jobs:
             echo "the main unit must not grant write access to /usr/local/bin" >&2
             exit 1
           fi
-          grep -q '^ReadWritePaths=/usr/local/bin$' src/helper/deploy/probe-helper-upgrade.conf
+          # 升级 drop-in 必须同时放开 probe_bin 同目录（os.replace 同盘）与 releases（备份旧二进制），
+          # 且**不得**放开整个 /var/lib/probe-helper（父目录里是 allowlist.json 信任根）。
+          grep -qxF 'ReadWritePaths=/usr/local/bin /var/lib/probe-helper/releases' \
+            src/helper/deploy/probe-helper-upgrade.conf
+          if grep -qE '^ReadWritePaths=.*/var/lib/probe-helper(/[[:space:]]|$)' \
+              src/helper/deploy/probe-helper-upgrade.conf; then
+            echo "the upgrade drop-in must not grant write access to the whole state dir" >&2
+            exit 1
+          fi
           echo "privilege guard passed"
 
       - name: Setup Python

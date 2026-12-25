@@ -37,14 +37,7 @@ from .errors import (
     RevisionConflictError,
     UpstreamFailedError,
 )
-from .proc import (
-    Runner,
-    execute,
-    redact_secrets,
-    run_command,
-    subprocess_env,
-    tail_text,
-)
+from .proc import Runner, execute, redact_tail, run_command, subprocess_env
 from .protocol import MAX_FRAME_BYTES
 from .settings import APPLY_LOCK_PATH, CONFIG_TARGET, DRAFTS_DIR, REVISIONS_DIR
 
@@ -288,7 +281,7 @@ class ConfigStore:
             )
             exit_code = completed.returncode
             # 回传前按行掩码疑似密钥：probe 的报错经常把值原样打出来。
-            stderr_tail = redact_secrets(tail_text(completed.stderr or b""))
+            stderr_tail = redact_tail(completed.stderr or b"")
             if exit_code not in _CHECK_OK_EXIT_CODES:
                 raise UpstreamFailedError(
                     f"probe --check-config exited with {exit_code}: {stderr_tail[-512:]}"

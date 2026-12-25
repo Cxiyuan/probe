@@ -104,13 +104,31 @@ def execute(
         ) from exc
 
 
-def tail_text(raw: bytes, *, limit: int = STDERR_TAIL_CHARS) -> str:
-    text = raw.decode("utf-8", errors="replace")
+def _decode(raw: bytes) -> str:
+    return raw.decode("utf-8", errors="replace")
+
+
+def _truncate_tail(text: str, *, limit: int) -> str:
     return text[-limit:] if len(text) > limit else text
 
 
+def tail_text(raw: bytes, *, limit: int = STDERR_TAIL_CHARS) -> str:
+    """只取尾部 ``limit`` 个字符。
+
+    **会**从行中间切断：截断后的第一行可能只剩半行，行首的 ``token``/``secret``
+    关键词也一起没了。因此回传给 BFF 的输出必须走 :func:`redact_tail`（先脱敏后截断），
+    这个函数只留给“已经脱敏/明确安全”的场景与测试使用。
+    """
+
+    return _truncate_tail(_decode(raw), limit=limit)
+
+
 def redact_secrets(text: str) -> str:
-    """按行掩码疑似密钥，保留行数与换行，方便 BFF 定位第几行出错。"""
+    """按行掩码疑似密钥，保留行数与换行，方便 BFF 定位第几行出错。
+
+    掩码判据是**整行**匹配：行内出现关键词就整行替换。因此脱敏必须发生在任何
+    截断之前——先截断会把行从中间切开，关键词可能被切掉，掩码就漏了。
+    """
 
     if not text:
         return text
@@ -124,11 +142,40 @@ def redact_secrets(text: str) -> str:
     return "".join(redacted)
 
 
+def redact_tail(raw: bytes, *, limit: int = STDERR_TAIL_CHARS) -> str:
+    """**先**按行脱敏完整输出，**再**截断尾部（S3：顺序不能反）。
+
+    ``redact_secrets(tail_text(raw))`` 是错的：``tail_text`` 从行中间切断时，
+    被切掉行首的那一行不再命中掩码关键词（例如 ``PROBE_API_TOKEN=...`` 只剩
+    ``=...`` 之后的部分），整行如实地把密钥回给了 BFF。这里先对**完整**输出
+    做整行掩码，此时任何带关键词的行都已经是 ``[redacted: ...]``，尾部截断最多
+    切到这个标记或已经安全的行，不会暴露密钥。
+    """
+
+    return _truncate_tail(redact_secrets(_decode(raw)), limit=limit)
+
+
+def redact_first_line(raw: bytes, *, limit: int) -> str:
+    """先对完整输出按行脱敏，再取第一个非空行并截断到 ``limit``。
+
+    与 :func:`redact_tail` 同一条纪律：先脱敏后截断。反过来的话，行尾的关键词
+    会被截掉，而它前面的密钥片段留在结果里（``version`` 的版本串也可能带 token）。
+    """
+
+    for line in redact_secrets(_decode(raw)).splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped[:limit]
+    return ""
+
+
 __all__ = [
     "STDERR_TAIL_CHARS",
     "Runner",
     "execute",
+    "redact_first_line",
     "redact_secrets",
+    "redact_tail",
     "run_command",
     "subprocess_env",
     "systemctl_env",

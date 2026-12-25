@@ -27,7 +27,7 @@ from probe_helper.actions import (
     tail_text,
 )
 from probe_helper.configstore import effective_max_content_bytes, sha256_hex
-from probe_helper.proc import redact_secrets
+from probe_helper.proc import redact_first_line, redact_secrets, redact_tail
 from probe_helper.settings import PROBE_UNIT, SYSTEMCTL_BIN
 from tests.conftest import FakeRunner, SequencedRunner
 
@@ -319,9 +319,79 @@ def test_stderr_tail_is_truncated(config_dir: Path) -> None:
     assert result["stderr_tail"] == "e" * 4096
 
 
+def test_stderr_tail_redacts_before_truncating(config_dir: Path) -> None:
+    # 先 tail_text 会把这一行从中间切开：行首的 PROBE_API_TOKEN 关键词没了，掩码
+    # 匹配不到整行，5000 字节的密钥就原样回给 BFF。必须先按行脱敏再截断。
+    secret = "s" * 5000
+    runner = FakeRunner(returncode=2, stderr=b"PROBE_API_TOKEN=" + secret.encode() + b"\n")
+    result = make_actions(config_dir, runner).invoke(
+        "config.validate", {"path": str(config_dir / "probe.json")}
+    )
+    tail = result["stderr_tail"]
+    assert "s" * 200 not in tail
+    assert secret not in tail
+    assert "[redacted" in tail
+    assert len(tail) <= 4096
+
+
+def test_stderr_tail_keeps_a_cut_marker_at_the_start(config_dir: Path) -> None:
+    # 脱敏后再截断，最多把 [redacted: ...] 标记切开，不会露出密钥本体。
+    runner = FakeRunner(
+        returncode=2,
+        stderr=b"normal line\n" + b"x" * 4000 + b"\nPROBE_API_TOKEN=deadbeef\n",
+    )
+    tail = make_actions(config_dir, runner).invoke(
+        "config.validate", {"path": str(config_dir / "probe.json")}
+    )["stderr_tail"]
+    assert "deadbeef" not in tail
+    assert len(tail) <= 4096
+
+
 def test_tail_text_handles_invalid_utf8() -> None:
     assert tail_text(b"\xff\xfeok") == "\ufffd\ufffdok"
     assert tail_text(b"abcdef", limit=3) == "def"
+
+
+def test_redact_tail_masks_a_secret_line_cut_by_truncation() -> None:
+    # 回归点（S3）：截断切断 token 行时，先截断再脱敏会漏掩码。
+    secret = "s" * 5000
+    redacted = redact_tail(b"PROBE_API_TOKEN=" + secret.encode() + b"\n")
+    assert secret not in redacted
+    assert "s" * 200 not in redacted
+    assert redacted.startswith("[redacted")
+    assert len(redacted) <= 4096
+
+
+def test_redact_tail_keeps_short_output_and_masks_several_lines() -> None:
+    raw = b"token=abc\nplain detail\nsecret: def\n"
+    redacted = redact_tail(raw)
+    assert "abc" not in redacted
+    assert "def" not in redacted
+    assert "plain detail" in redacted
+    assert redacted.count("[redacted") == 2
+    # 短输出不被截断，行数与换行保留（BFF 能定位第几行）。
+    assert redacted.count("\n") == raw.count(b"\n")
+
+
+def test_redact_tail_truncates_only_after_redaction() -> None:
+    raw = b"a" * 10_000
+    assert redact_tail(raw) == "a" * 4096
+    assert redact_tail(raw, limit=100) == "a" * 100
+
+
+def test_redact_first_line_masks_before_truncating() -> None:
+    # 版本串：先截 200 字符会把行尾的 token 关键词切掉，前面的密钥片段就漏了。
+    payload = b"v" * 300 + b" PROBE_API_TOKEN=deadbeef" + b"\n"
+    line = redact_first_line(payload, limit=200)
+    assert line.startswith("[redacted")
+    assert "deadbeef" not in line
+    assert len(line) <= 200
+
+
+def test_redact_first_line_keeps_a_clean_first_line() -> None:
+    payload = b"\nprobe 1.0.0\nPROBE_API_TOKEN=deadbeef\n"
+    assert redact_first_line(payload, limit=200) == "probe 1.0.0"
+    assert redact_first_line(b"", limit=200) == ""
 
 
 @pytest.mark.parametrize(
