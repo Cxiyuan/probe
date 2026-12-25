@@ -1221,6 +1221,11 @@ class HandoffMonitor:
         if final:
             self.final_spool = spool
             self.final_ready = ready
+            # Include the final snapshot in the "seen" evidence: a segment can
+            # be completed by a rotation that lands between the last periodic
+            # sample and the final one, and the evidence must not look vacuous.
+            self.spool_seen.update(spool)
+            self.ready_seen.update(ready)
             return
         self.spool_seen.update(spool)
         self.ready_seen.update(ready)
