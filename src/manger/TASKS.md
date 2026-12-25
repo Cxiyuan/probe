@@ -246,7 +246,11 @@
 ## T.4 P2
 
 - [ ] T-40 限时/限额 pcap 诊断会话（先由 probe 实现，BFF 只暴露状态与下载）。
-- [ ] T-41 版本清单与升级（helper 固定白名单 + 校验和）。
+- [x] T-41 版本清单与升级骨架（PR #106）：`version` 只读动作（helper/probe 版本、
+      socket、动作表、upgrade_enabled）；`upgrade.probe` 本期 501，但参数/路径/hash/size
+      校验与 DESIGN §14 协议已固定（staged artifact、sha256、原子替换、备份、可选 restart、
+      不下载）。真实替换/签名/回滚待发布产物与验收机。
+      302 tests / 92.05%（helper CI run 51808764827）。
 - [ ] T-42 单规则命中统计（先由 probe 加计数）。
 - [x] T-43 审计日志表与查询端点（W18，AC-93）：
       1. `store.py` schema v4 新增 `audit_events(id AUTOINCREMENT, ts_ms, actor, method,

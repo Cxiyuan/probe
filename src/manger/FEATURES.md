@@ -182,7 +182,7 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
 | 编号 | 功能点 | 归属 | 依赖 |
 | --- | --- | --- | --- |
 | F-30 | 限时限额 pcap 诊断会话与导出 | probe 新增 | 放 M4 性能基线之后，避免干扰 500M/1G 验证 |
-| F-31 | 版本查询与升级 | root helper | artifact 校验 + 替换 + 重启 |
+| F-31 | 版本查询与升级 | root helper | artifact 校验 + 替换 + 重启（骨架：`version` 已实现，`upgrade.probe` 501 + DESIGN §14） |
 | F-32 | 单规则命中统计 | probe 新增 | stats 只有聚合计数 |
 | F-33 | 操作审计日志 | BFF + helper | 谁在什么时候改了什么规则/配置（BFF 侧已实现，见「P1 操作审计日志」；helper 侧仍走 journald） |
 | F-34 | 多管理员 / RBAC | BFF | 单管理员够用时不做 |
