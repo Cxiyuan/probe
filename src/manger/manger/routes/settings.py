@@ -1,6 +1,7 @@
 """设置页后端：只读运行参数 + 能力矩阵 + 管理口令修改。
 
-P0 只开放「改自己的口令」；配置编辑/重启/引擎检查/pcap 都还没有对应能力，
+P0 只开放「改自己的口令」；配置编辑/应用/重启经由 root helper（v2）执行，
+BFF 不持 root；helper 不在线时对应端点返回 503，UI 按错误码提示。
 用 capabilities 显式告知 UI 依赖什么，避免设置页出现点了没反应的按钮。
 """
 
@@ -50,21 +51,21 @@ CAPABILITIES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "edit_config",
-        "available": False,
-        "path": None,
-        "requires": "probe --check-config + root helper (P1)",
+        "available": True,
+        "path": "/api/ui/v1/config/draft",
+        "requires": None,
     },
     {
         "id": "apply_config",
-        "available": False,
-        "path": None,
-        "requires": "root helper /run/probe-helper.sock (P1)",
+        "available": True,
+        "path": "/api/ui/v1/config/apply",
+        "requires": None,
     },
     {
         "id": "restart_probe",
-        "available": False,
-        "path": None,
-        "requires": "root helper /run/probe-helper.sock (P1)",
+        "available": True,
+        "path": "/api/ui/v1/system/restart",
+        "requires": None,
     },
     {
         "id": "engine_check",

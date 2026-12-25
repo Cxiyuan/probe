@@ -13,7 +13,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def _best_effort_chmod(path: Path, mode: int) -> None:
@@ -47,7 +47,19 @@ CREATE TABLE IF NOT EXISTS login_failures (
     failed_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS login_failures_failed_at ON login_failures (failed_at);
+CREATE TABLE IF NOT EXISTS config_drafts (
+    revision TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS config_drafts_created_at ON config_drafts (created_at);
 """
+
+# 草稿表只保留最新 N 份：内容本身不敏感于 probe 凭据（probe 的 token 不在配置里，
+# 但为稳妥仍靠库文件 0600 + 只给已登录会话读取），保留太多没有收益。
+DEFAULT_KEEP_DRAFTS = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +72,15 @@ class SessionRow:
 
     def expired(self, now_s: int) -> bool:
         return now_s >= self.expires_at
+
+
+@dataclass(frozen=True, slots=True)
+class DraftRow:
+    revision: str
+    content: str
+    sha256: str
+    size: int
+    created_at: int
 
 
 class StateStore:
@@ -240,3 +261,74 @@ class StateStore:
         with self._cursor() as cursor:
             cursor.execute("DELETE FROM login_failures WHERE client_ip = ?", (key,))
             return int(cursor.rowcount)
+
+    # ---- 配置草稿（按规范化文本的 sha256 寻址；同内容同 revision） ----
+
+    def put_draft(
+        self,
+        revision: str,
+        content: str,
+        sha256: str,
+        size: int,
+        created_at: int,
+    ) -> DraftRow:
+        """写入草稿；同 revision 幂等（保留首次写入的 created_at）。"""
+
+        with self._cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO config_drafts (revision, content, sha256, size, created_at) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(revision) DO NOTHING",
+                (revision, content, sha256, size, created_at),
+            )
+        row = self.get_draft(revision)
+        if row is None:  # pragma: no cover - 刚写入的行读不到属于库损坏
+            raise sqlite3.Error(f"config draft {revision} vanished after insert")
+        return row
+
+    def get_draft(self, revision: str) -> DraftRow | None:
+        with self._cursor() as cursor:
+            cursor.execute(
+                "SELECT revision, content, sha256, size, created_at "
+                "FROM config_drafts WHERE revision = ?",
+                (revision,),
+            )
+            row = cursor.fetchone()
+        return None if row is None else _draft_row(row)
+
+    def latest_draft(self) -> DraftRow | None:
+        with self._cursor() as cursor:
+            cursor.execute(
+                "SELECT revision, content, sha256, size, created_at "
+                "FROM config_drafts ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            )
+            row = cursor.fetchone()
+        return None if row is None else _draft_row(row)
+
+    def prune_drafts(self, keep: int = DEFAULT_KEEP_DRAFTS) -> int:
+        """只留最新 ``keep`` 份（created_at 相同按插入顺序）；返回删掉的行数。"""
+
+        limit = max(1, keep)
+        with self._cursor() as cursor:
+            cursor.execute(
+                "DELETE FROM config_drafts WHERE revision NOT IN ("
+                "SELECT revision FROM config_drafts "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?)",
+                (limit,),
+            )
+            return int(cursor.rowcount)
+
+    def count_drafts(self) -> int:
+        with self._cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS total FROM config_drafts")
+            row = cursor.fetchone()
+        return int(row["total"]) if row is not None else 0
+
+
+def _draft_row(row: sqlite3.Row) -> DraftRow:
+    return DraftRow(
+        revision=str(row["revision"]),
+        content=str(row["content"]),
+        sha256=str(row["sha256"]),
+        size=int(row["size"]),
+        created_at=int(row["created_at"]),
+    )

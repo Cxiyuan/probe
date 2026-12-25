@@ -25,6 +25,17 @@
       否则任何人可伪造来源 IP 绕过登录限速。
 - [x] T-09 写请求统一要求 `application/json` 且 `Origin`（若存在）必须在回环白名单内；
       错误码新增 `unsupported_media_type`（415）与 `origin_not_allowed`（403）。
+- [x] T-0A 配置草稿正文上限定 **48 KiB（UTF-8 字节）**：helper 的帧上限是 64 KiB，
+      正文作为 JSON 字符串还要算转义开销，BFF 留 16 KiB 余量；`PUT /config/draft` 与
+      `POST /config/validate` 都在同一口径上拒绝（`400 invalid_draft`，message 写清字节数）。
+- [x] T-0B helper 错误码映射冻结：`unsupported`→501 `helper_unsupported`、
+      `invalid_params`→400 `invalid_argument`（detail 保留 helper code/message）、
+      `invalid_content`→400 `invalid_draft`、`config_invalid`→422 `config_invalid`
+      （detail.stderr_tail = helper message）、`revision_conflict`→409 `revision_conflict`、
+      `apply_busy`→409 `helper_error`（detail.helper_code 保留原码）、其它→502 `helper_error`。
+- [x] T-0C apply/rollback 的 `502 upstream_failed` 只在 helper message 以
+      `config applied as revision ` 开头时标 `detail.applied=true`（已落盘、仅重启失败），
+      写路径其它 502 不谎报已应用；helper 的 `restart` 只认 JSON bool。
 
 ## T.1 P0 骨架（本期）
 
@@ -87,13 +98,35 @@
       `src/helper/`（PR #83）。本期只有 `ping`、`config.validate`、`system.restart_probe`
       （需 `HELPER_ALLOW_RESTART=1`，默认关闭）可用；`config.apply` 返回 `unsupported`（501），
       原子替换/备份/revision 协议见 `src/helper/DESIGN.md` §7，BFF 侧接入在 T-36..T-38。
-- [x] T-35 BFF `GET /config`：只读透传 probe `config/effective`（写入/应用仍等 T-34）。
-- [ ] T-36 BFF `PUT /config/draft` + `POST /config/validate`（调 probe `--check-config`）。
-- [ ] T-37 BFF `POST /config/apply` + `GET /config/revisions` + `POST /config/revisions/{rev}/rollback`。
-- [ ] T-38 BFF `POST /system/restart`（经 helper）。
+      （后续：helper v2，PR #87 已交付 `config.validate_content`、`config.apply`、
+      `config.revisions`、`config.rollback`，对应的 BFF 接入见 T-36/T-37/T-38。）
+- [x] T-35 BFF `GET /config`：只读透传 probe `config/effective`；T-36 把路由从 overview
+      移到 `routes/config.py`（契约不变、避免重复注册）。
+- [x] T-36 配置草稿与校验（`routes/config.py`）：`PUT /config/draft` 规范化
+      `json.dumps(obj, indent=2, ensure_ascii=False)` 后存 SQLite（schema v3 `config_drafts`，
+      `revision = sha256(正文)`，同内容幂等，保留最新 20 份）；`GET /config/draft` 取最新；
+      `POST /config/validate` 支持 `content` 或 `revision`（恰一），经 helper
+      `config.validate_content` 跑 `probe --check-config`，返回
+      `{revision,valid,exit_code,stderr_tail}`（`valid=false` 仍是 200）。
+- [x] T-37 应用/列表/回滚：`POST /config/apply` 从草稿表取正文，传
+      `expected_revision`/`restart` 给 helper `config.apply`，响应加 `draft_revision`，
+      应用成功后保留草稿；`GET /config/revisions` 透传；
+      `POST /config/revisions/{rev}/rollback` 先校验 64 位小写 hex（否则 400）再透传。
+- [x] T-38 `POST /system/restart`：经 helper `system.restart_probe`；开关关闭时
+      helper 回 `unsupported` → BFF 501 `helper_unsupported`。
 - [x] T-39 BFF `POST /engines/zeek/check` 透传给 probe（CSRF 校验，同步返回 check_once 结果）。
+- [x] T-3B 配置草稿的前置校验一律来自 probe（经 helper `config.validate_content`），
+      BFF 只做 JSON 对象/字节上限形态检查，不复刻配置 schema。
+- [x] T-3C `helper_client.py`：asyncio Unix socket 客户端，连接超时 2s、整请求超时
+      `MANGER_HELPER_TIMEOUT_S`（默认 10s）、响应帧上限 1 MiB；连接失败→
+      `HelperUnavailable`、超时→`HelperTimeout`、`ok:false`→`HelperError(code,message,status)`、
+      帧异常→`HelperProtocolError`。socket 不存在不阻止 BFF 启动（只影响写端点）。
+- [x] T-3D 测试：`asyncio.start_unix_server` 假 helper（可按 action 返回成功/错误/延迟/
+      断连/非法帧），覆盖全部新端点、CSRF、草稿幂等与保留 20、503/504/501/409/422/400、
+      rollback revision 格式与 `detail.applied` 语义。
+- [x] T-3E 能力矩阵：`view_config/edit_config/apply_config/restart_probe` 均
+      `available=true` 并给出 BFF 路径（helper 不在线由端点 503 表达）。
 - [ ] T-3A BFF `GET /logs/stream`（SSE，journald `--follow`）。
-- [ ] T-3B 配置草稿的前置校验必须来自 probe，不在 BFF 复刻 schema（防漂移）。
 
 ## T.6 探针侧状态（外部依赖，不在本分支实现）
 
@@ -123,7 +156,13 @@
       `weak_password`、`invalid_password`、`bootstrap_invalid`、`already_initialized`、`not_initialized`、`probe_unreachable`、
       `probe_timeout`、`invalid_window`、`invalid_limit`、`invalid_since`、`invalid_import`、
       `logs_unavailable`、`host_not_allowed`、`origin_not_allowed`、`unsupported_media_type`、
-      `not_found`、`method_not_allowed`、`http_error`、`invalid_argument`、`internal_error`（已随代码冻结，新增需走本节）。
+      `not_found`、`method_not_allowed`、`http_error`、`invalid_argument`、`internal_error`
+      （已随代码冻结，新增需走本节）。
+      P1 配置写路径新增：`helper_unavailable`(503)、`helper_timeout`(504)、
+      `helper_unsupported`(501)、`helper_error`(502，apply_busy 复用为 409)、
+      `revision_conflict`(409)、`config_invalid`(422，detail.stderr_tail)、
+      `draft_not_found`(404)、`invalid_draft`(400)；helper 的 `invalid_params` 映射到现有
+      `invalid_argument`(400)，detail 保留 `helper_code`/`helper_message`。
       `invalid_since` 同时覆盖 `/logs?since=` 字符串与 `/overview?since_ms=` 整数。
 - [x] T-52 离线态约定：`overview.probe.available=false` 时 UI 保留上次成功数据并打标记
       （见 FEATURES「UI 消费约定」）。

@@ -75,7 +75,7 @@ MANGER_UI_DIR=/opt/probe-ui/ui
   **只写日志告警**并退化为纯 API 模式（`GET /` 是 JSON 404），不创建目录、不退出。
 - 只服务 `GET`/`HEAD`；`/api/**` 永远先命中 FastAPI 路由（未知 API 路径仍是 JSON 封套 404，
   `/api/ui/v1/healthz`、`/api/ui/v1/openapi.json` 不被遮蔽），写方法保持原有 404/405。
-- History 路由（`/`、`/login`、`/rules`、`/logs`、`/settings`）命中不到文件时回退
+- History 路由（`/`、`/login`、`/rules`、`/logs`、`/settings`、`/config`）命中不到文件时回退
   `index.html`；`resolve()` 后必须仍在 `ui_dir` 内，`..`、绝对路径注入、越界符号链接
   一律拒绝，目录不列清单。
 - 缓存：`index.html` 为 `no-cache`（保证发版即生效），`assets/*` 可长缓存。
@@ -95,6 +95,37 @@ MANGER_UI_DIR=/opt/probe-ui/ui
 | 规则            | `/rules`    | 已实现（列表/筛选/增删改/批量/导入导出）             |
 | 日志            | `/logs`     | 已实现（level/since/q/limit + 503 降级）             |
 | 设置            | `/settings` | 已实现（只读参数 + capabilities + 改口令）           |
+| 配置            | `/config`   | 已实现（草稿/校验/应用/历史版本/回滚/重启，需 helper） |
+
+## 配置页与 root helper 依赖
+
+配置写路径不在 BFF 进程里执行特权动作：BFF 只做正文规范化、草稿存储和错误码映射，
+实际写 `/xbits/etc/probe.json` 与 `systemctl restart` 由 root helper
+（`probe-helper.service`，socket `/run/probe-helper.sock`，默认 `root:probe-ui 0660`）完成。
+
+```text
+编辑正文 ──PUT /config/draft──▶ SQLite config_drafts（revision = sha256(规范化文本)）
+   │                                        │
+   ├──POST /config/validate {revision}──▶ helper config.validate_content ──▶ probe --check-config
+   │        ↳ 200 {valid,exit_code,stderr_tail}；helper config_invalid → 422 detail.stderr_tail
+   ├──POST /config/apply {revision,restart,expected_revision?}──▶ helper config.apply
+   │        ↳ 200 {revision,previous_revision,backup,restarted,draft_revision}（草稿保留）
+   ├──GET /config/revisions ──▶ helper config.revisions（只有备份元数据，无正文）
+   └──POST /config/revisions/{rev}/rollback {restart} ──▶ helper config.rollback
+```
+
+- 正文上限 **48 KiB（UTF-8 字节）**：helper 的帧上限是 64 KiB，正文作为 JSON 字符串
+  还要算转义开销；超限/非 JSON/非对象 → `400 invalid_draft`，message 写清字节数。
+- 校验失败分两种：probe 拒绝配置是 `200 + valid=false`（`stderr_tail` 在响应体）；
+  helper 判定 `config_invalid` 才是 `422`，`stderr_tail` 在 `error.detail.stderr_tail`。
+- `expected_revision` 用 `GET /config/revisions` 的 `active`（空串表示无基线，BFF 省略）。
+- `502 helper_error` + `error.detail.applied=true` = **已落盘、仅重启失败**，UI 不要提示
+  “未写入”；`501 helper_unsupported` = helper 的 `HELPER_ALLOW_CONFIG_APPLY` /
+  `HELPER_ALLOW_RESTART` 开关关闭；`503 helper_unavailable` = helper 没装/没起。
+- 部署前置：`probe-helper.service` 运行中、BFF 用户 `probe-ui` 在 helper socket 的组里、
+  `/xbits/etc` 与 `/xbits/etc/.revisions` 可写（均由 helper 以 root 完成）。
+- 能力门禁：`GET /settings` 的 `capabilities` 中 `edit_config/apply_config/restart_probe`
+  均为 `available=true`；helper 不在线时端点返回 503，UI 按错误码提示，不隐藏按钮。
 
 ## 契约与数据
 

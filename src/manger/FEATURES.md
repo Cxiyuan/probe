@@ -11,7 +11,7 @@
 - 把 probe 已有的只读状态（health / engines / stats）和规则 CRUD 包装成 UI 契约。
 - BFF 自己能造的东西：登录会话、概览聚合、stats 采样历史、规则导入导出、
   运行日志读取、进程/服务状态、管理口令与运行参数（设置页）。
-- UI 的五个闭环（owner 定稿）：**登录 → 概览 → 规则 → 日志 → 设置**。
+- UI 的六个闭环（owner 定稿）：**登录 → 概览 → 规则 → 日志 → 设置 → 配置**。
 
 非目标（不做，且不得以"顺手实现"的方式混进来）：
 
@@ -61,13 +61,13 @@
 | F-1F | probe 调用并发上限 + 响应体上限 + 逐条路径白名单 | BFF | 所有 probe 调用 | 配置 | 已实现 |
 | F-1G | 写请求 JSON/Origin 门禁、未预期异常统一封套 | BFF | 所有写端点 | — | 已实现 |
 
-## P1（需 probe 配合或 root helper，本期不实现）
+## P1（需 probe 配合或 root helper）
 
 | 编号 | 功能点 | 归属 | 依赖 |
 | --- | --- | --- | --- |
 | F-20 | 有效配置只读（脱敏） | probe 新增 | `GET /api/v1/config/effective` |
-| F-21 | 配置草稿 + 校验 | BFF + probe | `probe --check-config <path>` 或 `POST /api/v1/config/validate` |
-| F-22 | 配置应用 / 回滚 / 重启 | root helper | `/run/probe-helper.sock`（`SO_PEERCRED` 校验，固定动作白名单） |
+| F-21 | 配置草稿 + 校验 | BFF + root helper | `PUT/GET /api/ui/v1/config/draft`、`POST /api/ui/v1/config/validate` → helper `config.validate_content` |
+| F-22 | 配置应用 / 回滚 / 重启 | root helper | `POST /config/apply`、`GET /config/revisions`、`POST /config/revisions/{rev}/rollback`、`POST /system/restart` → helper v2 |
 | F-23 | 引擎安全 `check`（幂等重试建链） | probe 新增 | `POST /api/v1/engines/zeek/check` → `dispatch_->check_once()` |
 | F-24 | 日志 SSE 流 | BFF | journald `--follow` |
 | F-25 | stats 历史落库与保留策略 | BFF | 已提前到 P0（F-1D），本行仅留记录 |
@@ -82,9 +82,30 @@
 | F-1J | probe Bearer token 统一注入 | BFF | 所有 probe 调用（`MANGER_PROBE_TOKEN`） | 已实现 |
 
 > 2026-12-25：probe PR #58 交付 F-20/F-23/F-26；BFF 已接入上述三项。
-> `probe --check-config` 与配置应用/回滚/重启仍待 root helper：T-34 骨架已交付
-> （`src/helper/`，PR #83）——`config.validate`/`ping` 可用，`system.restart_probe` 默认关闭，
-> `config.apply` 返回 `unsupported`；BFF 侧接入见 T-36/T-37/T-38。
+> root helper v2（PR #87）交付配置写路径：`config.validate_content` / `config.apply` /
+> `config.revisions` / `config.rollback` 已可用，`system.restart_probe` 仍受
+> `HELPER_ALLOW_RESTART` 控制（默认关闭 → BFF 501 `helper_unsupported`）。
+
+### P1 配置写路径（root helper v2，BFF 已接入）
+
+| 编号 | 功能点 | 归属 | 端点 | 状态 |
+| --- | --- | --- | --- | --- |
+| F-21 | 配置草稿 + 校验 | BFF + root helper | `PUT/GET /api/ui/v1/config/draft`、`POST /config/validate` | 已实现 |
+| F-22 | 配置应用 / 回滚 / 重启 | root helper | `POST /config/apply`、`GET /config/revisions`、`POST /config/revisions/{rev}/rollback`、`POST /system/restart` | 已实现 |
+
+BFF → root helper 的映射（白名单，无通配）：
+
+| BFF | helper 动作 | 说明 |
+| --- | --- | --- |
+| `POST /config/validate` | `config.validate_content` | helper 写临时草稿跑 `probe --check-config`，随即删除 |
+| `POST /config/apply` | `config.apply` | 校验 → 备份 → 原子替换；`expected_revision` 做乐观锁 |
+| `GET /config/revisions` | `config.revisions` | 只列备份元数据，不返回正文 |
+| `POST /config/revisions/{rev}/rollback` | `config.rollback` | 把备份当新内容再 apply 一次 |
+| `POST /system/restart` | `system.restart_probe` | unit 固定 `probe.service`；开关关闭 → 501 |
+
+约束：草稿正文上限 **48 KiB（UTF-8 字节）**——helper 的帧上限是 64 KiB，正文嵌进
+JSON 字符串后还要算转义开销。BFF 只存规范化后的 `json.dumps(obj, indent=2, ensure_ascii=False)`，
+`revision = sha256(规范化文本)`，同内容幂等。应用成功后保留草稿（便于再校验/回滚展示）。
 
 ## P2（诊断与运维，前置依赖未完成前不做）
 
@@ -112,7 +133,16 @@
 - 日志：`limit` 是过滤前的抓取上限，带 `q` 时返回条数可以更少；
   `limit` 也有上限（默认 500）。
 - 设置页：只按 `capabilities` 渲染；`available=false` 的项显示 `requires` 文案，
-  不渲染可点击按钮。
+  不渲染可点击按钮。`view_config/edit_config/apply_config/restart_probe` 均为
+  `available=true` 并给出 BFF 路径；helper 不在线时端点返回 503，由 UI 提示。
+- 配置页（第六个闭环）：
+  - 草稿正文上限 48 KiB（UTF-8 字节）；超限/非 JSON/非对象 → `400 invalid_draft`。
+  - 校验失败是 **200 + `valid=false`**（probe 的 `--check-config` 退出 2）；只有 helper
+    报 `config_invalid` 才是 `422`，stderr 尾部在 `error.detail.stderr_tail`。
+  - `POST /config/apply` 与 `rollback` 必须显式传 `restart: bool`；`expected_revision`
+    用 `GET /config/revisions` 的 `active`（空串会被 BFF 省略，表示无基线）。
+  - `502 helper_error` 且 `error.detail.applied=true` 表示**配置已落盘、仅重启失败**，
+    不要提示“未写入”；`501 helper_unsupported` 表示 helper 的 apply/restart 开关关闭。
 
 ## 与 probe 主线的顺序关系
 

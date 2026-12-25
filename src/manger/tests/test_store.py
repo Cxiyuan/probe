@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import time
@@ -58,6 +59,34 @@ def test_login_failure_lifecycle(tmp_path: Path) -> None:
     assert store.delete_login_failures("login:a") == 2
     assert store.purge_login_failures(25.0) == 1
     assert store.login_failures(0.0) == []
+
+
+def test_draft_lifecycle(tmp_path: Path) -> None:
+    store = StateStore(str(tmp_path / "drafts.db"))
+    store.initialize()
+    assert store.latest_draft() is None
+    assert store.get_draft("a" * 64) is None
+
+    first = store.put_draft("a" * 64, '{\n  "a": 1\n}', "a" * 64, 12, 100)
+    assert first.created_at == 100
+    assert store.latest_draft() == first
+    assert store.count_drafts() == 1
+
+    # 同 revision 幂等：保留首次 created_at，不新增行。
+    again = store.put_draft("a" * 64, '{\n  "a": 1\n}', "a" * 64, 12, 999)
+    assert again == first
+    assert store.count_drafts() == 1
+
+    for index in range(25):
+        revision = f"{index:064x}"
+        store.put_draft(revision, json.dumps({"n": index}), revision, 9, 200 + index)
+    assert store.count_drafts() == 26
+    assert store.prune_drafts(20) == 6
+    assert store.count_drafts() == 20
+    latest = store.latest_draft()
+    assert latest is not None
+    assert latest.revision == f"{24:064x}"
+    assert store.get_draft("a" * 64) is None
 
 
 def test_run_maintenance_purges_expired_rows(
