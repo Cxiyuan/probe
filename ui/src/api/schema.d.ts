@@ -462,6 +462,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Audit
+         * @description 按 ``ts_ms`` 倒序列出审计事件（session 必需，GET 免 CSRF）。
+         *
+         *     同步处理器：store 是短连接 SQLite 读，交给 FastAPI 的线程池，不阻塞事件循环
+         *     （同 ``journald`` 读取走 ``asyncio.to_thread`` 的理由）。
+         */
+        get: operations["read_audit_api_ui_v1_audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ui/v1/system": {
         parameters: {
             query?: never;
@@ -511,6 +534,37 @@ export interface components {
             draft_revision: string;
         };
         /**
+         * AuditEvent
+         * @description 一条审计事件。字段是白名单，没有 detail，也就没有夹带请求体的可能。
+         */
+        AuditEvent: {
+            /** Id */
+            id: number;
+            /** Ts Ms */
+            ts_ms: number;
+            /** Actor */
+            actor: string;
+            /** Method */
+            method: string;
+            /** Path */
+            path: string;
+            /** Status */
+            status: number;
+            /** Result */
+            result: string;
+            /** Action */
+            action: string;
+            /** Client Ip */
+            client_ip: string;
+        };
+        /** AuditListResponse */
+        AuditListResponse: {
+            /** Count */
+            count: number;
+            /** Events */
+            events: components["schemas"]["AuditEvent"][];
+        };
+        /**
          * BffInfo
          * @description BFF 自身的版本/阶段/契约与进程运行时长。
          */
@@ -531,10 +585,32 @@ export interface components {
             /** Password */
             password: string;
         };
+        /**
+         * Capability
+         * @description 能力矩阵的一项：UI 据此渲染「已开放 / 待开放 + 依赖什么」。
+         */
+        Capability: {
+            /** Id */
+            id: string;
+            /** Available */
+            available: boolean;
+            /** Path */
+            path?: string | null;
+            /** Requires */
+            requires?: string | null;
+        };
         /** DeleteBody */
         DeleteBody: {
             /** Ids */
             ids: unknown[];
+        };
+        /**
+         * DeleteResult
+         * @description ``DELETE /rules/{id}`` 与 ``POST /rules/delete``：删掉的条数。
+         */
+        DeleteResult: {
+            /** Deleted */
+            deleted: number;
         };
         /** DraftBody */
         DraftBody: {
@@ -557,10 +633,64 @@ export interface components {
             /** Content */
             content: string;
         };
+        /**
+         * ExportDocument
+         * @description ``GET /rules/export``：导出的 JSON 文件（``schema`` 是文件格式标识）。
+         *
+         *     字段名带下划线 + ``alias``：``schema`` 与 ``BaseModel.schema`` 撞名，直接当字段名
+         *     会触发 pydantic 的 shadows-attribute 警告；``alias`` 保证 JSON 与 OpenAPI 里的键
+         *     仍是 ``schema``（FastAPI 序列化与生成 schema 都走 ``by_alias``）。
+         */
+        ExportDocument: {
+            /** Schema */
+            schema: string;
+            /** Exported At */
+            exported_at: string;
+            /** Count */
+            count: number;
+            /** Rules */
+            rules: components["schemas"]["Rule"][];
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
+        };
+        /**
+         * HealthzResponse
+         * @description ``GET /healthz``（公开）：只回存活与版本，不泄漏任何状态。
+         */
+        HealthzResponse: {
+            /** Status */
+            status: string;
+            /** Service */
+            service: string;
+            /** Version */
+            version: string;
+            /** Phase */
+            phase: string;
+            /** Contract */
+            contract: string;
+        };
+        /**
+         * HistoryResponse
+         * @description ``GET /stats/history``：窗口参数回显 + 采样序列。
+         */
+        HistoryResponse: {
+            /** Window S */
+            window_s: number;
+            /** Requested */
+            requested: string;
+            /** Retention S */
+            retention_s: number;
+            /** Interval S */
+            interval_s: number;
+            /** Source */
+            source: string;
+            /** Count */
+            count: number;
+            /** Samples */
+            samples: components["schemas"]["StatsSample"][];
         };
         /** ImportBody */
         ImportBody: {
@@ -572,10 +702,81 @@ export interface components {
              */
             dry_run: boolean;
         };
+        /**
+         * ImportItemError
+         * @description 导入时 probe 拒绝单条规则的原因（与错误封套的 ``error`` 同构）。
+         */
+        ImportItemError: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+        };
+        /**
+         * ImportItemResult
+         * @description 逐条导入结果：成功带 ``rule``，失败带 ``error``，不成功的一侧是 null。
+         */
+        ImportItemResult: {
+            /** Index */
+            index: number;
+            /** Ok */
+            ok: boolean;
+            rule?: components["schemas"]["Rule"] | null;
+            error?: components["schemas"]["ImportItemError"] | null;
+        };
+        /**
+         * ImportResult
+         * @description ``POST /rules/import``：试运行只回 ``count``，真导入回 ``created``/``failed``。
+         *
+         *     两种形态共用这个模型；路由用 ``response_model_exclude_none=True`` 输出，所以没值的
+         *     顶层/逐条字段不会以 null 出现，响应体与建模前逐字段一致。
+         */
+        ImportResult: {
+            /** Dry Run */
+            dry_run: boolean;
+            /** Count */
+            count?: number | null;
+            /** Created */
+            created?: number | null;
+            /** Failed */
+            failed?: number | null;
+            /** Results */
+            results: components["schemas"]["ImportItemResult"][];
+        };
+        /**
+         * LogEntry
+         * @description 一条 journald 记录（与 SSE 帧的 ``data`` 同构）。
+         */
+        LogEntry: {
+            /** Ts */
+            ts: string;
+            /** Level */
+            level: string;
+            /** Unit */
+            unit: string;
+            /** Message */
+            message: string;
+        };
         /** LoginBody */
         LoginBody: {
             /** Password */
             password: string;
+        };
+        /**
+         * LogsResponse
+         * @description ``GET /logs``：一次性读取的日志列表；``q`` 是规范化后的关键字（没给就是 null）。
+         */
+        LogsResponse: {
+            /** Unit */
+            unit: string;
+            /** Source */
+            source: string;
+            /** Q */
+            q?: string | null;
+            /** Count */
+            count: number;
+            /** Entries */
+            entries: components["schemas"]["LogEntry"][];
         };
         /**
          * OverviewResponse
@@ -627,6 +828,18 @@ export interface components {
             } | null;
         };
         /**
+         * RestartResponse
+         * @description ``POST /system/restart``：helper 的 ``systemctl restart`` 结果（stderr 尾部）。
+         */
+        RestartResponse: {
+            /** Unit */
+            unit: string;
+            /** Exit Code */
+            exit_code: number;
+            /** Stderr Tail */
+            stderr_tail: string;
+        };
+        /**
          * RevisionEntry
          * @description ``.revisions/`` 下的一份备份（不含内容）。
          */
@@ -672,6 +885,43 @@ export interface components {
             rolled_back_from: string;
         };
         /**
+         * Rule
+         * @description 单条规则（probe 的 filters 记录）；``dst_port`` 可以是数字或 ``"any"``。
+         */
+        Rule: {
+            /** Id */
+            id: number;
+            /** Src Ip */
+            src_ip: string;
+            /** Dst Ip */
+            dst_ip: string;
+            /** Dst Port */
+            dst_port: number | string;
+            /** Proto */
+            proto: string;
+            /** Created At */
+            created_at?: string | null;
+            /** Updated At */
+            updated_at?: string | null;
+        };
+        /**
+         * RuleResponse
+         * @description ``GET|PUT /rules/{id}`` 与 ``POST /rules``（201）：单条规则封套。
+         */
+        RuleResponse: {
+            rule: components["schemas"]["Rule"];
+        };
+        /**
+         * RulesResponse
+         * @description ``GET /rules``：过滤后的规则列表 + 条数。
+         */
+        RulesResponse: {
+            /** Rules */
+            rules: components["schemas"]["Rule"][];
+            /** Count */
+            count: number;
+        };
+        /**
          * SamplerOverview
          * @description 采样器参数与计数器。
          */
@@ -711,6 +961,165 @@ export interface components {
             phase?: string | null;
         };
         /**
+         * SettingsBff
+         * @description ``GET /settings`` 的 ``bff`` 段：监听地址与库路径。
+         */
+        SettingsBff: {
+            /** Version */
+            version: string;
+            /** Phase */
+            phase: string;
+            /** Contract */
+            contract: string;
+            /** Uptime S */
+            uptime_s: number;
+            /** Host */
+            host: string;
+            /** Port */
+            port: number;
+            /** Db Path */
+            db_path: string;
+        };
+        /**
+         * SettingsLogs
+         * @description ``GET /settings`` 的 ``logs`` 段：日志来源/上限与 SSE 名额观测值。
+         */
+        SettingsLogs: {
+            /** Source */
+            source: string;
+            /** Unit */
+            unit: string;
+            /** Limit Max */
+            limit_max: number;
+            /** Query Max Len */
+            query_max_len: number;
+            /** Stream Max */
+            stream_max: number;
+            /** Active Streams */
+            active_streams: number;
+        };
+        /**
+         * SettingsProbe
+         * @description ``GET /settings`` 的 ``probe`` 段：探针地址/unit/鉴权方式。
+         */
+        SettingsProbe: {
+            /** Base Url */
+            base_url: string;
+            /** Unit */
+            unit: string;
+            /** Api Scope */
+            api_scope: string;
+            /** Probe Auth */
+            probe_auth: string;
+        };
+        /**
+         * SettingsResponse
+         * @description ``GET /settings``：只读运行参数 + 能力矩阵。
+         */
+        SettingsResponse: {
+            /** Generated At Ms */
+            generated_at_ms: number;
+            bff: components["schemas"]["SettingsBff"];
+            probe: components["schemas"]["SettingsProbe"];
+            security: components["schemas"]["SettingsSecurity"];
+            sampler: components["schemas"]["SettingsSampler"];
+            logs: components["schemas"]["SettingsLogs"];
+            /** Capabilities */
+            capabilities: components["schemas"]["Capability"][];
+        };
+        /**
+         * SettingsSampler
+         * @description ``GET /settings`` 的 ``sampler`` 段：采样开关/窗口与落库计数。
+         */
+        SettingsSampler: {
+            /** Enabled */
+            enabled: boolean;
+            /** Interval S */
+            interval_s: number;
+            /** Retention S */
+            retention_s: number;
+            /** Persist Retention S */
+            persist_retention_s: number;
+            /** Samples */
+            samples: number;
+            /** Persisted Samples */
+            persisted_samples: number;
+            /** Persist Errors */
+            persist_errors: number;
+        };
+        /**
+         * SettingsSecurity
+         * @description ``GET /settings`` 的 ``security`` 段：Cookie/会话/口令策略与当前会话数。
+         */
+        SettingsSecurity: {
+            /** Admin Username */
+            admin_username: string;
+            /** Cookie Name */
+            cookie_name: string;
+            /** Cookie Secure */
+            cookie_secure: boolean;
+            /** Session Ttl S */
+            session_ttl_s: number;
+            /** Min Password Len */
+            min_password_len: number;
+            /** Password Initialized */
+            password_initialized: boolean;
+            /** Active Sessions */
+            active_sessions: number;
+        };
+        /**
+         * StatsSample
+         * @description 一条采样（``sampler.StatsSample.to_dict()`` 的逐字段镜像）。
+         */
+        StatsSample: {
+            /** Ts Ms */
+            ts_ms: number;
+            /** Uptime Ms */
+            uptime_ms: number;
+            /** Captured Packets */
+            captured_packets: number;
+            /** Captured Bytes */
+            captured_bytes: number;
+            /** Matched Packets */
+            matched_packets: number;
+            /** Filtered Out Packets */
+            filtered_out_packets: number;
+            /** Accepted Packets */
+            accepted_packets: number;
+            /** Queue Drops */
+            queue_drops: number;
+            /** All Down Drops */
+            all_down_drops: number;
+            /** Captured Pps 1S */
+            captured_pps_1s: number;
+            /** Engine */
+            engine: string;
+            /** Engine State */
+            engine_state: string;
+            /** Engine Sent Packets */
+            engine_sent_packets: number;
+            /** Engine Send Errors */
+            engine_send_errors: number;
+            /** Engine Mtu Errors */
+            engine_mtu_errors: number;
+        };
+        /**
+         * SystemBffInfo
+         * @description ``GET /system`` 的 ``bff`` 段：BFF 版本/阶段/契约/运行时长与探针地址。
+         */
+        SystemBffInfo: {
+            /** Version */
+            version: string;
+            /** Phase */
+            phase: string;
+            /** Contract */
+            contract: string;
+            /** Uptime S */
+            uptime_s: number;
+            /** Probe Url */
+            probe_url: string;
+        };
+        /**
          * SystemOverview
          * @description 本机 unit + 进程；任一环缺失只置 null 并 ``degraded=true``。
          */
@@ -719,6 +1128,24 @@ export interface components {
             process?: components["schemas"]["SystemProcess"] | null;
             /** Degraded */
             degraded: boolean;
+        };
+        /**
+         * SystemProbeInfo
+         * @description ``GET /system`` 的 ``probe`` 段：只取 health 里 UI 要用的四个字段。
+         */
+        SystemProbeInfo: {
+            /** Available */
+            available: boolean;
+            /** Version */
+            version?: string | null;
+            /** Contract */
+            contract?: string | null;
+            /** Uptime Ms */
+            uptime_ms?: number | null;
+            /** Error */
+            error?: {
+                [key: string]: unknown;
+            } | null;
         };
         /**
          * SystemProcess
@@ -733,6 +1160,20 @@ export interface components {
             threads: number;
             /** Rss Bytes */
             rss_bytes: number;
+        };
+        /**
+         * SystemState
+         * @description ``GET /system``：本机 unit/进程 + 探针版本 + BFF 自身信息，缺失只降级不 5xx。
+         */
+        SystemState: {
+            /** Generated At Ms */
+            generated_at_ms: number;
+            bff: components["schemas"]["SystemBffInfo"];
+            unit?: components["schemas"]["SystemUnit"] | null;
+            process?: components["schemas"]["SystemProcess"] | null;
+            /** Degraded */
+            degraded: boolean;
+            probe: components["schemas"]["SystemProbeInfo"];
         };
         /**
          * SystemUnit
@@ -806,9 +1247,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["HealthzResponse"];
                 };
             };
         };
@@ -1033,9 +1472,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["HistoryResponse"];
                 };
             };
             /** @description Validation Error */
@@ -1260,9 +1697,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["RestartResponse"];
                 };
             };
         };
@@ -1282,9 +1717,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["RulesResponse"];
                 };
             };
         };
@@ -1310,9 +1743,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["RuleResponse"];
                 };
             };
             /** @description Validation Error */
@@ -1341,7 +1772,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ExportDocument"];
                 };
             };
         };
@@ -1365,9 +1796,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["ImportResult"];
                 };
             };
             /** @description Validation Error */
@@ -1400,9 +1829,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["DeleteResult"];
                 };
             };
             /** @description Validation Error */
@@ -1433,9 +1860,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["RuleResponse"];
                 };
             };
             /** @description Validation Error */
@@ -1472,9 +1897,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["RuleResponse"];
                 };
             };
             /** @description Validation Error */
@@ -1505,9 +1928,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["DeleteResult"];
                 };
             };
             /** @description Validation Error */
@@ -1541,9 +1962,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["LogsResponse"];
                 };
             };
             /** @description Validation Error */
@@ -1606,9 +2025,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SettingsResponse"];
                 };
             };
         };
@@ -1648,6 +2065,40 @@ export interface operations {
             };
         };
     };
+    read_audit_api_ui_v1_audit_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                since_ms?: number | null;
+                action?: string | null;
+                result?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     system_info_api_ui_v1_system_get: {
         parameters: {
             query?: never;
@@ -1663,9 +2114,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SystemState"];
                 };
             };
         };

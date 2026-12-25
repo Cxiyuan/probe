@@ -1,22 +1,24 @@
 /**
- * 前端消费的 BFF 类型（T-50 / W16：契约唯一来源是生成 schema）。
+ * 前端消费的 BFF 类型（T-50 / W16 / W20：契约唯一来源是生成 schema）。
  *
  * - 请求体：直接取生成契约的 `components["schemas"]`（`SchemaOf<...>`），BFF 改字段
  *   会让调用点编译失败；
  * - 响应体（已建模端点）：BFF 声明了 `response_model` 的端点直接派生
- *   `OpOk<operation>` —— `/auth/*`、`/overview`、`/config/draft|validate|apply|
- *   revisions|rollback`。这些端点没有 UI 侧投影，字段改名/改类型会立刻在 typecheck
- *   里暴露。
- * - 响应体（未建模端点）：`/settings`、`/rules*`、`/logs`、`/stats/history`、
- *   `GET /config`、`/system/restart` 的 2xx 仍是自由 dict（`unknown` 或
- *   `{[key: string]: unknown}`），继续用 `SchemaOr<operation, UI 侧投影>` 回落到下面
- *   的手写投影；BFF 补模型后 `SchemaOr` 会自动切到生成类型，投影随之作废。
+ *   `OpOk<operation>`（创建类端点用 `OpCreated`）—— `/auth/*`、`/healthz`、`/overview`、
+ *   `/stats/history`、`/rules*`、`/logs`、`/settings`、`/system`、`/audit`、
+ *   `/config/draft|validate|apply|revisions|rollback`、`/system/restart`。这些端点没有
+ *   UI 侧投影，字段改名/改类型会立刻在 typecheck 里暴露。
+ * - 响应体（未建模端点）：`GET /stats`、`GET /engines`、`POST /engines/zeek/check`
+ *   （probe 透传）与 `GET /config`（有效配置，凭据脱敏后仍是自由 dict）继续用
+ *   `SchemaOr<operation, UI 侧投影>` 回落到下面的手写投影；`POST /settings/password`
+ *   也是自由 dict（`SessionResponse` + `sessions_revoked`），同样保留投影。BFF 补模型后
+ *   `SchemaOr` 会自动切到生成类型，投影随之作废。
  * - 错误封套：`errors.py` 冻结的 `{"error": {...}}`，OpenAPI 里没有对应 schema
  *   （只有 422 的 `HTTPValidationError`），只能手写。
  *
  * 路径与端点名的派生见 `./contract`（`ApiPath`、`OpOk`、`SchemaOf`…）。
  */
-import type { OpOk, SchemaOf, SchemaOr } from "./contract"
+import type { OpCreated, OpOk, SchemaOf, SchemaOr } from "./contract"
 
 export type {
   ApiPath,
@@ -49,8 +51,7 @@ export type SessionResponse = OpOk<"session_info_api_ui_v1_auth_session_get">
 export type LoginResponse = OpOk<"login_api_ui_v1_auth_login_post">
 
 /** `POST /auth/bootstrap`：与 `GET /auth/session` 共用契约模型。 */
-export type BootstrapResponse =
-  OpOk<"bootstrap_api_ui_v1_auth_bootstrap_post">
+export type BootstrapResponse = OpOk<"bootstrap_api_ui_v1_auth_bootstrap_post">
 
 /** `POST /auth/logout`：登出后返回匿名会话。 */
 export type LogoutResponse = OpOk<"logout_api_ui_v1_auth_logout_post">
@@ -69,12 +70,18 @@ export type PasswordChangeResponse = SchemaOr<
   PasswordChangeProjection
 >
 
+/** `GET /healthz`（公开）：契约里的 `HealthzResponse`，只回存活与版本。 */
+export type HealthzResponse = OpOk<"healthz_api_ui_v1_healthz_get">
+
 // ——— 概览 ———
 
 /**
- * 探针子对象视图：契约里 `OverviewResponse.probe` 的 `health`/`engines`/`stats`/
- * `error` 仍是 `{[key: string]: unknown}`（BFF 还没给这几块建模），概览页用这些视图
- * 读取已知字段。等 BFF 补上子模型，页面改为直接读生成类型并删掉这里。
+ * 探针子对象视图：契约里 `ProbeOverview` 的 `health`/`engines`/`stats`/`error` 仍是
+ * `{[key: string]: unknown}`（BFF 还没给这几块建模），概览页用这些视图读取已知字段。
+ * 等 BFF 补上子模型，页面改为直接读生成类型并删掉这里。
+ *
+ * `StatsPayload`/`EnginesPayload` 同时是 `GET /stats`、`GET /engines` 两个 probe 透传
+ * 端点的 UI 侧投影（见文件末尾的 `StatsResponse`/`EnginesResponse`）。
  */
 export interface Counter {
   packets: number
@@ -146,67 +153,28 @@ export type OverviewResponse = OpOk<"overview_api_ui_v1_overview_get">
 
 // ——— 历史采样 ———
 
-export interface StatsSample {
-  ts_ms: number
-  uptime_ms: number
-  captured_packets: number
-  captured_bytes: number
-  matched_packets: number
-  filtered_out_packets: number
-  accepted_packets: number
-  queue_drops: number
-  all_down_drops: number
-  captured_pps_1s: number
-  engine: string
-  engine_state: string
-  engine_sent_packets: number
-  engine_send_errors: number
-  engine_mtu_errors: number
-}
+/** 一条采样：契约里的 `StatsSample`（`sampler.StatsSample.to_dict()` 的镜像）。 */
+export type StatsSample = SchemaOf<"StatsSample">
 
-/** UI 侧投影：`GET /stats/history`。 */
-export interface HistoryProjection {
-  window_s: number
-  requested: string
-  retention_s: number
-  interval_s: number
-  source: "sqlite" | "memory"
-  count: number
-  samples: StatsSample[]
-}
-
-export type HistoryResponse = SchemaOr<
-  "stats_history_api_ui_v1_stats_history_get",
-  HistoryProjection
->
+/** `GET /stats/history`：窗口参数回显 + 采样序列。 */
+export type HistoryResponse = OpOk<"stats_history_api_ui_v1_stats_history_get">
 
 // ——— 规则 ———
 
+/** 单条规则：契约里的 `Rule`（`dst_port` 可以是数字或 `"any"`）。 */
+export type Rule = SchemaOf<"Rule">
+
+/** `GET /rules`：过滤后的规则列表 + 条数。 */
+export type RulesResponse = OpOk<"list_rules_api_ui_v1_rules_get">
+
 /**
- * 单条规则。契约里没有规则模型：`GET /rules` 的响应是裸 dict，`POST /rules`、
- * `PUT /rules/{rule_id}` 的请求体也是裸 dict，所以这条只能手写。BFF 补
- * `RuleOut`/`RuleBody` 后应改为 `SchemaOf<...>`。
+ * 单条规则封套 `{rule}`：`GET`/`PUT /rules/{rule_id}` 的 200 与 `POST /rules` 的
+ * 201 在契约里共用 `RuleResponse`。
  */
-export interface Rule {
-  id: number
-  src_ip: string
-  dst_ip: string
-  dst_port: number | string
-  proto: string
-  created_at?: string
-  updated_at?: string
-}
+export type RuleResponse = SchemaOf<"RuleResponse">
 
-/** UI 侧投影：`GET /rules`。 */
-export interface RulesProjection {
-  rules: Rule[]
-  count: number
-}
-
-export type RulesResponse = SchemaOr<
-  "list_rules_api_ui_v1_rules_get",
-  RulesProjection
->
+/** `POST /rules` 的 201 响应（与 `RuleResponse` 同一个模型，单独派生以锁住状态码）。 */
+export type RuleCreated = OpCreated<"create_rule_api_ui_v1_rules_post">
 
 export interface RuleFilters {
   src_ip: string
@@ -214,125 +182,56 @@ export interface RuleFilters {
   proto: string
 }
 
-/** UI 侧投影：`GET /rules/export`。 */
-export interface ExportProjection {
-  schema: string
-  exported_at: string
-  count: number
-  rules: Rule[]
-}
-
-export type ExportDocument = SchemaOr<
-  "export_rules_api_ui_v1_rules_export_get",
-  ExportProjection
->
-
-/** UI 侧投影：`POST /rules/import`。 */
-export interface ImportProjection {
-  dry_run: boolean
-  count?: number
-  created?: number
-  failed?: number
-  results?: Array<{
-    index: number
-    ok: boolean
-    rule?: Rule
-    error?: { code: string; message: string }
-  }>
-}
-
-export type ImportResult = SchemaOr<
-  "import_rules_api_ui_v1_rules_import_post",
-  ImportProjection
->
+/** `GET /rules/export`：导出的 JSON 文件（`schema` 是文件格式标识）。 */
+export type ExportDocument = OpOk<"export_rules_api_ui_v1_rules_export_get">
 
 /**
- * 规则写请求体：规则端点在契约里是裸 dict（没有 schema），只能从 `Rule` 取可写字段。
+ * `POST /rules/import`：试运行只回 `count`，真导入回 `created`/`failed`；逐条结果在
+ * `results`（成功带 `rule`，失败带 `error`，另一侧是 null）。
+ */
+export type ImportResult = OpOk<"import_rules_api_ui_v1_rules_import_post">
+
+/** `DELETE /rules/{rule_id}` 与 `POST /rules/delete`：删掉的条数。 */
+export type RulesDeleteResult = OpOk<"delete_rules_api_ui_v1_rules_delete_post">
+
+/**
+ * 规则写请求体。规则写端点在契约里仍是裸 dict（没有 `RuleBody`），所以这里只从
+ * 生成的 `Rule` 取可写字段；BFF 补 `RuleBody` 后应改为 `SchemaOf<"RuleBody">`。
  */
 export type RuleInput = Pick<Rule, "src_ip" | "dst_ip" | "dst_port" | "proto">
 
 // ——— 日志 ———
 
-export interface LogEntry {
-  ts: string
-  level: string
-  unit: string
-  message: string
-}
+/** 一条 journald 记录：契约里的 `LogEntry`（与 SSE 帧的 `data` 同构）。 */
+export type LogEntry = SchemaOf<"LogEntry">
 
-/** UI 侧投影：`GET /logs`。 */
-export interface LogsProjection {
-  unit: string
-  source: string
-  q: string | null
-  count: number
-  entries: LogEntry[]
-}
-
-export type LogsResponse = SchemaOr<"logs_api_ui_v1_logs_get", LogsProjection>
+/** `GET /logs`：一次性读取的日志列表（`q` 是规范化后的关键字，没给就是 null）。 */
+export type LogsResponse = OpOk<"logs_api_ui_v1_logs_get">
 
 // ——— 设置 ———
 
-export interface Capability {
-  id: string
-  available: boolean
-  path: string | null
-  requires: string | null
-}
+/** 能力矩阵的一项：契约里的 `Capability`（UI 据此渲染「已开放 / 待开放」）。 */
+export type Capability = SchemaOf<"Capability">
 
-/** UI 侧投影：`GET /settings`。 */
-export interface SettingsProjection {
-  generated_at_ms: number
-  bff: {
-    version: string
-    phase: string
-    contract: string
-    uptime_s: number
-    host: string
-    port: number
-    db_path: string
-  }
-  probe: {
-    base_url: string
-    unit: string
-    api_scope: string
-    probe_auth: string
-  }
-  security: {
-    admin_username: string
-    cookie_name: string
-    cookie_secure: boolean
-    session_ttl_s: number
-    min_password_len: number
-    password_initialized: boolean
-    active_sessions: number
-  }
-  sampler: {
-    enabled: boolean
-    interval_s: number
-    retention_s: number
-    persist_retention_s: number
-    samples: number
-    persisted_samples: number
-    persist_errors: number
-  }
-  logs: {
-    source: string
-    unit: string
-    limit_max: number
-    query_max_len: number
-  }
-  capabilities: Capability[]
-}
+/** `GET /settings`：契约里的 `SettingsResponse`（bff/probe/security/sampler/logs 都是具名模型）。 */
+export type SettingsResponse = OpOk<"read_settings_api_ui_v1_settings_get">
 
-export type SettingsResponse = SchemaOr<
-  "read_settings_api_ui_v1_settings_get",
-  SettingsProjection
->
+// ——— 审计 ———
+
+/** 一条审计事件：契约里的 `AuditEvent`（字段是白名单，没有 detail）。 */
+export type AuditEvent = SchemaOf<"AuditEvent">
+
+/** `GET /audit`：按 `ts_ms` 倒序的审计事件列表（本轮只补类型，页面另做）。 */
+export type AuditListResponse = OpOk<"read_audit_api_ui_v1_audit_get">
+
+// ——— 系统 ———
+
+/** `GET /system`：契约里的 `SystemState`（unit/process 缺失只降级不 5xx）。 */
+export type SystemState = OpOk<"system_info_api_ui_v1_system_get">
 
 // ——— 配置管理（BFF /api/ui/v1/config*，写操作经 root helper） ———
 
-/** UI 侧投影：`GET /config`（有效配置，凭据已脱敏）。 */
+/** UI 侧投影：`GET /config`（有效配置，凭据已脱敏；probe 透传，仍是自由 dict）。 */
 export interface EffectiveConfigProjection {
   config: unknown
   redacted: boolean
@@ -352,8 +251,7 @@ export type ConfigValidationResult =
   OpOk<"validate_config_api_ui_v1_config_validate_post">
 
 /** `POST /config/apply` 的响应。 */
-export type ConfigApplyResult =
-  OpOk<"apply_config_api_ui_v1_config_apply_post">
+export type ConfigApplyResult = OpOk<"apply_config_api_ui_v1_config_apply_post">
 
 /** `POST /config/revisions/{revision}/rollback` 的响应（多一个 `rolled_back_from`）。 */
 export type ConfigRollbackResult =
@@ -366,16 +264,22 @@ export type ConfigRevision = SchemaOf<"RevisionEntry">
 export type ConfigRevisionsResponse =
   OpOk<"list_revisions_api_ui_v1_config_revisions_get">
 
-/** UI 侧投影：`POST /system/restart`。 */
-export interface SystemRestartProjection {
-  unit: string
-  exit_code: number
-  stderr_tail: string
-}
+/** `POST /system/restart`：契约里的 `RestartResponse`（helper 的 systemctl 结果）。 */
+export type RestartResponse =
+  OpOk<"restart_probe_api_ui_v1_system_restart_post">
 
-export type SystemRestartResponse = SchemaOr<
-  "restart_probe_api_ui_v1_system_restart_post",
-  SystemRestartProjection
+// ——— 仍是自由 dict 的 probe 透传端点 ———
+
+/**
+ * UI 侧投影：`GET /stats`（probe 的 stats 原样透传，BFF 没有 `response_model`）。
+ * 与概览页读 `overview.probe.stats` 用的是同一份视图。
+ */
+export type StatsResponse = SchemaOr<"stats_api_ui_v1_stats_get", StatsPayload>
+
+/** UI 侧投影：`GET /engines`（probe 的 engines 原样透传，BFF 没有 `response_model`）。 */
+export type EnginesResponse = SchemaOr<
+  "engines_api_ui_v1_engines_get",
+  EnginesPayload
 >
 
 // ——— 请求体（全部来自生成契约 `components["schemas"]`） ———

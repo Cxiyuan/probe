@@ -423,6 +423,8 @@ function settingsPayload(): SettingsResponse {
       unit: "probe.service",
       limit_max: 500,
       query_max_len: 128,
+      stream_max: 8,
+      active_streams: 0,
     },
     // W5 配置契约：edit/apply/restart 都可用；helper 不在线时端点返回 503，由 UI 提示。
     capabilities: [

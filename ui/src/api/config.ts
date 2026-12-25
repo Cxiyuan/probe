@@ -13,7 +13,7 @@ import type {
   ConfigValidateInput,
   ConfigValidationResult,
   EffectiveConfigResponse,
-  SystemRestartResponse,
+  RestartResponse,
 } from "./types"
 import { formatIso, formatTime } from "@/lib/format"
 
@@ -99,9 +99,9 @@ export function rollbackConfig(
   )
 }
 
-export function restartProbe(): Promise<SystemRestartResponse> {
+export function restartProbe(): Promise<RestartResponse> {
   // 契约里 /system/restart 没有请求体；BFF 仍接受空 JSON 对象，保持既有运行时行为。
-  return apiFetch<SystemRestartResponse>("/system/restart", {
+  return apiFetch<RestartResponse>("/system/restart", {
     method: "POST",
     body: {},
   })

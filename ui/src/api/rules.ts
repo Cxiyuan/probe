@@ -4,10 +4,12 @@ import { apiFetch } from "./client"
 import type {
   ExportDocument,
   ImportResult,
-  Rule,
+  RuleCreated,
   RuleFilters,
   RuleInput,
+  RuleResponse,
   RulesDeleteInput,
+  RulesDeleteResult,
   RulesImportInput,
   RulesResponse,
 } from "./types"
@@ -35,24 +37,21 @@ export function useRulesQuery(filters: RuleFilters) {
   })
 }
 
-export function createRule(body: RuleInput): Promise<{ rule: Rule }> {
-  return apiFetch<{ rule: Rule }>("/rules", { method: "POST", body })
+export function createRule(body: RuleInput): Promise<RuleCreated> {
+  return apiFetch<RuleCreated>("/rules", { method: "POST", body })
 }
 
-export function updateRule(
-  id: number,
-  body: RuleInput
-): Promise<{ rule: Rule }> {
-  return apiFetch<{ rule: Rule }>(`/rules/${id}`, { method: "PUT", body })
+export function updateRule(id: number, body: RuleInput): Promise<RuleResponse> {
+  return apiFetch<RuleResponse>(`/rules/${id}`, { method: "PUT", body })
 }
 
-export function deleteRule(id: number): Promise<{ deleted: number }> {
-  return apiFetch<{ deleted: number }>(`/rules/${id}`, { method: "DELETE" })
+export function deleteRule(id: number): Promise<RulesDeleteResult> {
+  return apiFetch<RulesDeleteResult>(`/rules/${id}`, { method: "DELETE" })
 }
 
-export function deleteRules(ids: number[]): Promise<{ deleted: number }> {
+export function deleteRules(ids: number[]): Promise<RulesDeleteResult> {
   const body: RulesDeleteInput = { ids }
-  return apiFetch<{ deleted: number }>("/rules/delete", {
+  return apiFetch<RulesDeleteResult>("/rules/delete", {
     method: "POST",
     body,
   })
