@@ -26,7 +26,9 @@ void test_health_json_contract() {
     ConnectorMetrics metrics;
     metrics.zeek_frames_received.store(5);
     metrics.zeek_frames_accepted.store(4);
+    metrics.zeek_invalid_timestamp.store(2);
     metrics.eve_rejected_c_state.store(1);
+    metrics.eve_invalid_timestamp.store(3);
     metrics.queue_depth.store(2);
     metrics.queue_high_water.store(7);
     metrics.queue_capacity.store(10);
@@ -91,8 +93,14 @@ void test_health_json_contract() {
                 static_cast<std::uint64_t>(1));
     CT_CHECK_EQ(health["inputs"]["zeek"].value("frames_received", std::uint64_t(0)),
                 static_cast<std::uint64_t>(5));
+    CT_CHECK_EQ(health["inputs"]["zeek"].value("invalid_timestamp", std::uint64_t(0)),
+                static_cast<std::uint64_t>(2));
     CT_CHECK_EQ(health["inputs"]["suricata"].value("rejected_c_state", std::uint64_t(0)),
                 static_cast<std::uint64_t>(1));
+    CT_CHECK_EQ(health["inputs"]["suricata"].value("invalid_timestamp", std::uint64_t(0)),
+                static_cast<std::uint64_t>(3));
+    CT_CHECK_FALSE(health["inputs"]["zeek"].contains("timestamp_fallback"));
+    CT_CHECK_FALSE(health["inputs"]["suricata"].contains("timestamp_fallback"));
     CT_CHECK_EQ(health["output"].value("published", std::uint64_t(0)),
                 static_cast<std::uint64_t>(3));
     CT_CHECK_EQ(health["control"].value("state_changes", std::uint64_t(0)),

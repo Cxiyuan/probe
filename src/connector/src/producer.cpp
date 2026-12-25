@@ -184,6 +184,7 @@ PublishOutcome NdjsonKafkaProducer::publish(const std::string& topic, const std:
     wrapper["partition"] = partition;
     wrapper["offset"] = offset;
     wrapper["key"] = key.empty() ? nlohmann::json(nullptr) : nlohmann::json(key);
+    // Kafka record timestamp（投递时刻），不是 envelope.observed_at（来源记录时间）。
     wrapper["timestamp_ms"] = system_now_ms();
     wrapper["value"] = std::move(parsed);
     const std::string line = wrapper.dump() + "\n";

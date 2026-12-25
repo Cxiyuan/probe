@@ -182,6 +182,23 @@ def wait_records(path, minimum, timeout=5.0):
     return read_records(path)
 
 
+def wait_invalid_timestamp_counts(port, zeek_expected, eve_expected, timeout=5.0):
+    """等待 health 的缺时间丢弃计数达到期望值（EVE 无 ACK，读取线程异步）。"""
+    deadline = time.time() + timeout
+    health = {}
+    while time.time() < deadline:
+        status, body = http_get(port, "/api/v1/health")
+        check(status == 200, "health endpoint status %s" % status)
+        health = json.loads(body)
+        inputs = health["inputs"]
+        if (inputs["zeek"]["invalid_timestamp"] == zeek_expected and
+                inputs["suricata"]["invalid_timestamp"] == eve_expected):
+            return health
+        time.sleep(0.05)
+    raise E2EFailure("invalid_timestamp counters did not reach expected values: %r"
+                     % health.get("inputs"))
+
+
 def pick_free_port():
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -302,6 +319,15 @@ def run_checks(process, config, health_port):
         time.sleep(0.2)
         check(len(read_records(zeek_sink)) == 2, "unregistered stream was published")
 
+        # 缺 ts：FEAT-05 契约要求审计丢弃，不得用接收时刻伪造 observed_at；
+        # 帧仍必须 ACK（writer 只有收到 ACK 才前移 seq），且不得进入 mock Kafka sink。
+        frame = send_expect_ack(zeek, 4, "conn", {"uid": "C-missing-ts"})
+        check(frame["type"] == TYPE_ACK and frame["code"] == CODE_OK,
+              "frame without ts must be ACKed but dropped: %r" % frame)
+        time.sleep(0.2)
+        check(len(read_records(zeek_sink)) == 2,
+              "record without ts must not be published (no fabricated observed_at)")
+
         non_alert = {"timestamp": "2026-12-25T12:34:56.789Z", "event_type": "dns"}
         alert = {
             "timestamp": "2026-12-25T12:34:56.789Z",
@@ -317,14 +343,24 @@ def run_checks(process, config, health_port):
         check(records[0]["key"] == "1:suricata", "wrong alert partition key")
         check(records[0]["value"]["event_type"] == "suricata.alert", "wrong alert type")
 
+        # alert 缺 timestamp：同样审计丢弃，不得伪造 observed_at。
+        eve.sendall((json.dumps({"event_type": "alert", "community_id": "1:no-ts"}) +
+                     "\n").encode())
+        time.sleep(0.2)
+        check(len(read_records(eve_sink)) == 1,
+              "alert without timestamp must not be published")
+
+        # 缺失时间的丢弃必须可观测：health 计数而非静默。
+        wait_invalid_timestamp_counts(health_port, zeek_expected=1, eve_expected=1)
+
         with open(probe_file, "w", encoding="utf-8") as handle:
             handle.write("down\n")
         wait_state(state_file, "C", timeout=10.0)
         drain_responses(zeek)
 
         before = len(read_records(zeek_sink))
-        send_request(zeek, 4, "conn", conn)
-        frame = read_until_seq(zeek, 4)
+        send_request(zeek, 5, "conn", conn)
+        frame = read_until_seq(zeek, 5)
         check(frame["type"] == TYPE_ERROR and frame["code"] == CODE_KAFKA_UNAVAILABLE,
               "C state must answer KAFKA_UNAVAILABLE: %r" % frame)
 
@@ -334,8 +370,11 @@ def run_checks(process, config, health_port):
         check(len(read_records(eve_sink)) == 1, "C state must not publish suricata alerts")
 
         status, body = http_get(health_port, "/api/v1/health")
-        check(status == 200 and json.loads(body)["state"] == "C",
+        health = json.loads(body)
+        check(status == 200 and health["state"] == "C",
               "health endpoint must report C")
+        check(health["inputs"]["zeek"]["rejected_c_state"] == 1,
+              "C-state zeek rejection was not counted: %r" % health["inputs"]["zeek"])
 
         for name in os.listdir(mock_dir):
             check(name.endswith(".ndjson"), "unexpected non-sink file in mock dir: %s" % name)
@@ -346,7 +385,7 @@ def run_checks(process, config, health_port):
 
         os.remove(probe_file)
         wait_state(state_file, "A", timeout=10.0)
-        frame = send_expect_ack(zeek, 5, "conn", conn)
+        frame = send_expect_ack(zeek, 6, "conn", conn)
         check(frame["type"] == TYPE_ACK and frame["code"] == CODE_OK,
               "data plane did not recover to A")
         check(len(wait_records(zeek_sink, before + 1)) > before,

@@ -18,12 +18,6 @@ using probe::connector::EnvelopeContext;
 using probe::connector::EnvelopeStatus;
 using probe::connector::IEventMapper;
 
-constexpr std::int64_t kFixedNowMs = 1798202096789;  // 2026-12-25T12:34:56.789Z
-
-std::int64_t fixed_now() {
-    return kFixedNowMs;
-}
-
 class TestMapper final : public IEventMapper {
 public:
     bool map_zeek(const std::string&, const json&, json& payload,
@@ -47,7 +41,6 @@ EnvelopeBuilder make_builder(probe::connector::UlidGenerator& generator,
     context.probe_id = "probe-01";
     context.id_generator = &generator;
     context.mapper = mapper;
-    context.now_ms = &fixed_now;
     return EnvelopeBuilder(context);
 }
 
@@ -78,7 +71,6 @@ void test_zeek_conn_with_community_id() {
     CT_CHECK_EQ(event.topic, std::string(probe::connector::kZeekTopic));
     CT_CHECK_EQ(event.event_type, std::string("zeek.conn"));
     CT_CHECK_EQ(event.key, std::string("1:abc"));
-    CT_CHECK_FALSE(event.timestamp_fallback);
 
     const json envelope = json::parse(event.value);
     CT_CHECK_TRUE(has_required_keys(envelope));
@@ -98,32 +90,58 @@ void test_zeek_conn_with_community_id() {
     CT_CHECK_EQ(envelope["raw"]["uid"].get<std::string>(), std::string("C1"));
 }
 
-void test_zeek_key_fallback_and_ts_forms() {
+void test_zeek_key_and_ts_forms() {
     probe::connector::UlidGenerator generator;
     EnvelopeBuilder builder = make_builder(generator);
-    {
-        const json record = {{"ts", "1798202096.789"}, {"uid", "C2"}};
+    // ts 为字符串数字同样合法（Zeek 某些配置会以字符串输出）。
+    const json record = {{"ts", "1798202096.789"}, {"uid", "C2"}};
+    BuiltEvent event;
+    std::string error;
+    CT_CHECK_EQ(static_cast<int>(builder.build_zeek("http", record.dump(), event, error)),
+                static_cast<int>(EnvelopeStatus::kOk));
+    CT_CHECK_EQ(event.key, std::string("probe-01:") + event.event_id);
+    const json envelope = json::parse(event.value);
+    CT_CHECK_EQ(envelope["observed_at"].get<std::string>(),
+                probe::connector::format_rfc3339_ms(1798202096789));
+    CT_CHECK_TRUE(envelope["community_id"].is_null());
+    CT_CHECK_TRUE(envelope["flow_id"].is_null());
+}
+
+void test_invalid_timestamp_rejected() {
+    // FEAT-05 CONTRACT §5.4 / MAPPING：缺 ts 或 timestamp 时无法生成 observed_at，
+    // 必须审计并丢弃，不得用接收时刻伪造。覆盖缺失、null、非数字、负数与非 RFC3339。
+    probe::connector::UlidGenerator generator;
+    EnvelopeBuilder builder = make_builder(generator);
+
+    const char* zeek_records[] = {
+        R"({"uid":"C3"})",
+        R"({"ts":null,"uid":"C3"})",
+        R"({"ts":"not-a-number","uid":"C3"})",
+        R"({"ts":-1,"uid":"C3"})",
+    };
+    for (const char* record : zeek_records) {
         BuiltEvent event;
         std::string error;
-        CT_CHECK_EQ(static_cast<int>(builder.build_zeek("http", record.dump(), event, error)),
-                    static_cast<int>(EnvelopeStatus::kOk));
-        CT_CHECK_EQ(event.key, std::string("probe-01:") + event.event_id);
-        const json envelope = json::parse(event.value);
-        CT_CHECK_EQ(envelope["observed_at"].get<std::string>(),
-                    probe::connector::format_rfc3339_ms(1798202096789));
-        CT_CHECK_TRUE(envelope["community_id"].is_null());
-        CT_CHECK_TRUE(envelope["flow_id"].is_null());
+        CT_CHECK_EQ(static_cast<int>(builder.build_zeek("dns", record, event, error)),
+                    static_cast<int>(EnvelopeStatus::kInvalidTimestamp));
+        CT_CHECK_FALSE(error.empty());
+        CT_CHECK_TRUE(event.value.empty());  // 不产生可投递事件
     }
-    {
-        const json record = {{"uid", "C3"}};
+
+    const char* eve_records[] = {
+        R"({"event_type":"alert"})",
+        R"({"event_type":"alert","timestamp":null})",
+        R"({"event_type":"alert","timestamp":"not-a-time"})",
+        R"({"event_type":"alert","timestamp":"2026-12-25T12:34:56"})",
+        R"({"event_type":"alert","timestamp":null,"community_id":"1:q"})",
+    };
+    for (const char* line : eve_records) {
         BuiltEvent event;
         std::string error;
-        CT_CHECK_EQ(static_cast<int>(builder.build_zeek("dns", record.dump(), event, error)),
-                    static_cast<int>(EnvelopeStatus::kOk));
-        CT_CHECK_TRUE(event.timestamp_fallback);
-        const json envelope = json::parse(event.value);
-        CT_CHECK_EQ(envelope["observed_at"].get<std::string>(),
-                    probe::connector::format_rfc3339_ms(kFixedNowMs));
+        CT_CHECK_EQ(static_cast<int>(builder.build_suricata_alert(line, event, error)),
+                    static_cast<int>(EnvelopeStatus::kInvalidTimestamp));
+        CT_CHECK_FALSE(error.empty());
+        CT_CHECK_TRUE(event.value.empty());
     }
 }
 
@@ -200,11 +218,12 @@ void test_suricata_rejections() {
     CT_CHECK_EQ(static_cast<int>(builder.build_suricata_alert("not-json", event, error)),
                 static_cast<int>(EnvelopeStatus::kInvalidRecord));
 
-    // alert 缺少 timestamp：回退接收时刻。
+    // alert 缺少 timestamp：契约要求审计并丢弃，不得回退接收时刻。
     CT_CHECK_EQ(static_cast<int>(builder.build_suricata_alert(
                     R"({"event_type":"alert","community_id":"1:q"})", event, error)),
-                static_cast<int>(EnvelopeStatus::kOk));
-    CT_CHECK_TRUE(event.timestamp_fallback);
+                static_cast<int>(EnvelopeStatus::kInvalidTimestamp));
+    CT_CHECK_FALSE(error.empty());
+    CT_CHECK_TRUE(event.value.empty());
 }
 
 void test_mapper_injection() {
@@ -275,8 +294,9 @@ void test_partition_key() {
 
 int main() {
     test_zeek_conn_with_community_id();
-    test_zeek_key_fallback_and_ts_forms();
+    test_zeek_key_and_ts_forms();
     test_zeek_routes_and_rejections();
+    test_invalid_timestamp_rejected();
     test_suricata_alert();
     test_suricata_rejections();
     test_mapper_injection();

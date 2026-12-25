@@ -76,8 +76,11 @@ producer 抽象。v1 只验收 **mock Kafka**（issue #70），真实 Kafka 连�
   `notice` 明确排除，未登记 stream 丢弃并审计，不动态拼 event_type。
 - `event_id`：48 位毫秒 + 80 位随机（同毫秒内单调 +1），Crockford Base32。
 - 分区键优先级：`community_id` → `probe_id:event_id` → 空键（轮询）。
-- 时间：Zeek `ts`（epoch 秒，浮点/字符串）与 EVE `timestamp`（RFC3339，支持小数/
-  时区偏移）；无法解析时回退接收时刻并计数 `*_timestamp_fallback`。
+- 时间：`observed_at` 只来自来源记录。Zeek `ts`（epoch 秒，浮点/字符串）与 EVE
+  `timestamp`（RFC3339，支持小数/时区偏移）；缺失或无法解析时**不生成事件**：
+  返回 `kInvalidTimestamp`，ingest 计数 `*_invalid_timestamp`、按 reason 审计并丢弃
+  （FEAT-05 CONTRACT §5.4 / MAPPING：不得伪造时间，禁止用接收时刻回退）。
+  ACK 策略不变：Zeek 丢弃帧仍按 ACK 规则应答（writer 才能前移 seq），EVE 无响应通道。
 - FEAT-05 注入点：实现 `IEventMapper::map_zeek/map_suricata_alert` 并放入
   `EnvelopeContext::mapper`；返回 true 时 `payload=<映射结果>`、`raw=null`。
 - raw 上限（FEAT-05 CONTRACT §6.2）：`raw` 序列化后不超过 64 KiB（65536 B），
@@ -108,6 +111,12 @@ producer 抽象。v1 只验收 **mock Kafka**（issue #70），真实 Kafka 连�
 - 状态文件 `/run/probe/egress/connector-state.json`（单行 JSON）：
   `state`、`epoch`、`pid`、`boot_id`、`updated_monotonic_ms`、`reason`。
   控制 UDS `/run/probe/egress/connector.ctl` 推送同样的单行 JSON 帧。
+- 状态发布失败策略（明确、非致命）：状态文件是持久副本，控制 UDS 是实时通道；
+  writer 的权威 A/C 信号来自数据面逐帧响应（错误帧优先于状态文件）。原子写失败时
+  计数 `state_file_errors` 并记 error 日志，**仍广播**控制 UDS，不回滚内存状态
+  （A/C 只由探活决定）；下一次心跳重试写盘，恢复后自动追平。health 的
+  `control.state_file_errors` 暴露该故障。故障注入见 `state_test.cpp`
+  `test_status_publish_broadcasts_when_state_file_fails`。
 - 探活是唯一 A/C 依据：v1 mock 使用 `<kafka.mock.probe_file>`，内容
   `down|unavailable|fail|false|c` 表示不可达；文件缺失视为可用。该文件仅用于
   CI/演练，**不是真实 Kafka 探活**。
@@ -169,10 +178,12 @@ producer 抽象。v1 只验收 **mock Kafka**（issue #70），真实 Kafka 连�
 
 - 单元/组件测试（`src/connector/tests/*_test.cpp`，ctest 名称
   `connector_<name>_test`）：帧编解码/边界、ULID/时间/脱敏、envelope/分区键、
-  配置校验与脱敏、A/C 状态机顺序、队列/背压/ingest、publisher 重试与丢弃、
-  健康 JSON、以及 mock writer+EVE → connector → NDJSON sink 的完整管线。
+  缺/非法时间丢弃（`kInvalidTimestamp`）、配置校验与脱敏、A/C 状态机顺序、
+  状态文件写失败仍广播的故障注入、队列/背压/ingest、publisher 重试与丢弃、
+  健康 JSON、以及 mock writer+EVE → connector → NDJSON sink 的完整管线
+  （含“缺 ts/timestamp 不进入 sink”的断言）。
 - `connector-e2e` job：构建真实 `probe-connector` 可执行文件，用 Python fixture
-  走 UDS 帧/EVE/健康端点/mock 探活文件，验证 A→C→A 与停机信号。
+  走 UDS 帧/EVE/健康端点/mock 探活文件，验证 A→C→A、缺时间丢弃计数与停机信号。
 - `connector-image` job：`docker build` + 非 root 启动 + Docker healthcheck。
 - build-test（cppcheck、ctest、`PROBE_WERROR=ON`）、clang-tidy（`clang-analyzer-*`、
   `bugprone-*` 作为 error）与 ASan+UBSan job 都覆盖 connector 源码。
@@ -180,7 +191,10 @@ producer 抽象。v1 只验收 **mock Kafka**（issue #70），真实 Kafka 连�
 ## 11. 已知限制 / 未验证
 
 - 真实 Kafka producer（SASL_SSL/TLS、admin/metadata 探活、broker ack 语义）未实现；
-  mock probe file 不是 broker 探活。
+  mock probe file 不是 broker 探活。真实 Kafka/SASL_SSL/TLS 与真实 SIGKILL 联调
+  按 issue #70 的 mock 范围不在本 PR 验证。
+- **真实 UDS 慢读者/队列满端到端压测未做**：BACKPRESSURE 语义只由单元/组件测试
+  （有界队列 + mock writer 重发）覆盖，未在真实 writer/capture 压力下验证。
 - NDJSON mock sink 无轮转/容量上限（仅测试/演练用途）；真实 Kafka 路径必须依赖
   broker 的重试与保留策略。
 - OCSF 映射库、schema/mapping/validator 属于 FEAT-05（契约见

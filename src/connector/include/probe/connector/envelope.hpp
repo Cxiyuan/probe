@@ -7,6 +7,10 @@
 // 提供的映射器实现；在映射器就绪前使用 raw fallback（payload=null、raw=原始记录），
 // 这是 SPK-03 §3.1 允许的合法形状，不得把未映射记录静默丢弃。
 //
+// 时间规则（FEAT-05 CONTRACT §5.4 / MAPPING）：observed_at 只能来自来源记录；
+// 缺 ts（Zeek）/缺或非法 timestamp（Suricata EVE）时无法生成 observed_at，
+// 返回 kInvalidTimestamp，由 ingest 审计并丢弃，不得用接收时刻伪造。
+//
 // 分区键优先级（SPK-03 §3）：
 //   1. community_id（非空）
 //   2. probe_id + ":" + event_id（probe_id 由配置保证非空）
@@ -84,6 +88,7 @@ enum class EnvelopeStatus : std::uint8_t {
     kUnknownStream,
     kExcludedStream,
     kInvalidRecord,
+    kInvalidTimestamp,
     kNotAlert,
 };
 
@@ -93,15 +98,12 @@ struct BuiltEvent {
     std::string value;  // envelope JSON（单行）
     std::string event_id;
     std::string event_type;
-    bool timestamp_fallback = false;
 };
 
 struct EnvelopeContext {
     std::string probe_id;
     UlidGenerator* id_generator = nullptr;
     IEventMapper* mapper = nullptr;
-    // 回退时钟（测试注入）；为空时用 system_now_ms()。
-    std::int64_t (*now_ms)() = nullptr;
 };
 
 class EnvelopeBuilder {
@@ -109,10 +111,12 @@ public:
     explicit EnvelopeBuilder(EnvelopeContext context);
 
     // payload_json 必须是单个 JSON object（SPK-01 payload 语义）。
+    // 缺 ts 或 ts 无法解析时返回 kInvalidTimestamp（不生成事件、不伪造时间）。
     EnvelopeStatus build_zeek(const std::string& stream, std::string_view payload_json,
                               BuiltEvent& out, std::string& error);
 
     // line 是 Suricata EVE 的一行 JSON；非 alert 返回 kNotAlert（不是错误）。
+    // alert 缺 timestamp 或无法解析时返回 kInvalidTimestamp。
     EnvelopeStatus build_suricata_alert(std::string_view line, BuiltEvent& out,
                                         std::string& error);
 
@@ -125,7 +129,6 @@ private:
                                   const std::string& community_id, const nlohmann::json& zeek_uid,
                                   const nlohmann::json& flow_id) const;
     std::string next_event_id();
-    std::int64_t fallback_now_ms() const;
 
     EnvelopeContext context_;
     UlidGenerator fallback_generator_;

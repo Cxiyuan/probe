@@ -246,6 +246,10 @@ void StatusPublisher::publish(const StatusSnapshot& snapshot) {
     const std::string line = status_to_json(snapshot);
     std::string error;
     if (!writer_.write(line + "\n", error)) {
+        // 失败策略：状态文件是持久副本，控制 UDS 是实时通道；writer 的权威 A/C
+        // 信号来自数据面逐帧响应（错误帧优先于状态文件）。写文件失败不阻断广播、
+        // 不回滚内存状态（A/C 只由探活决定）：计数 state_file_errors 并记 error 日志，
+        // 下一次心跳重试写盘，恢复后自动追平，避免磁盘故障让状态静默卡住。
         counter_add(metrics_.state_file_errors);
         logger_.log(LogLevel::kError,
                     "control: state file write failed: " + sanitize_text(error, 200));

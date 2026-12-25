@@ -1,10 +1,20 @@
-// SPK-04 A/C 状态机、有界队列与 ingest 失败语义测试。
+// SPK-04 A/C 状态机、状态发布失败策略、有界队列与 ingest 失败语义测试。
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
+
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <nlohmann/json.hpp>
 
 #include "audit.hpp"
 #include "event_queue.hpp"
@@ -19,13 +29,16 @@ namespace {
 
 using probe::connector::ConnectorMetrics;
 using probe::connector::ControlState;
+using probe::connector::ControlUdsServer;
 using probe::connector::EgressStateMachine;
 using probe::connector::EnvelopeBuilder;
 using probe::connector::EnvelopeContext;
 using probe::connector::IEgressListener;
 using probe::connector::IStatusPublisher;
 using probe::connector::ProbeConfig;
+using probe::connector::StateFileWriter;
 using probe::connector::StaticKafkaProbe;
+using probe::connector::StatusPublisher;
 using probe::connector::StatusSnapshot;
 using probe::connector::UlidGenerator;
 using probe::connector::internal::AuditLog;
@@ -51,7 +64,6 @@ EnvelopeContext make_context(UlidGenerator& generator) {
     context.probe_id = "probe-test";
     context.id_generator = &generator;
     context.mapper = nullptr;
-    context.now_ms = nullptr;
     return context;
 }
 
@@ -263,6 +275,8 @@ void test_ingest_c_state_and_backpressure() {
                     fixture.ingestor.ingest_eve_line(R"({"event_type":"alert"})")),
                 static_cast<int>(IngestResult::kUnavailable));
     CT_CHECK_EQ(fixture.metrics.eve_rejected_c_state.load(), static_cast<std::uint64_t>(1));
+    // Zeek 的 C 拒绝同样要计数（health.drops.zeek_rejected_c_state 依赖它）。
+    CT_CHECK_EQ(fixture.metrics.zeek_rejected_c_state.load(), static_cast<std::uint64_t>(1));
 
     fixture.machine.handle_probe_result(true, "", 1000);  // A
     CT_CHECK_TRUE(fixture.machine.accepting_data());
@@ -275,6 +289,13 @@ void test_ingest_c_state_and_backpressure() {
                 static_cast<int>(IngestResult::kBackpressure));
     CT_CHECK_EQ(fixture.metrics.zeek_backpressure.load(), static_cast<std::uint64_t>(1));
     CT_CHECK_EQ(fixture.metrics.zeek_frames_accepted.load(), static_cast<std::uint64_t>(1));
+
+    // 缺 ts 不得伪造 observed_at：审计丢弃，不占用队列。
+    CT_CHECK_EQ(static_cast<int>(
+                    fixture.ingestor.ingest_zeek("conn", R"({"uid":"C-missing-ts"})")),
+                static_cast<int>(IngestResult::kDropped));
+    CT_CHECK_EQ(fixture.metrics.zeek_invalid_timestamp.load(),
+                static_cast<std::uint64_t>(1));
 
     // 未登记/排除 stream 丢弃但不影响队列。
     CT_CHECK_EQ(static_cast<int>(
@@ -299,6 +320,7 @@ void test_ingest_c_state_and_backpressure() {
     CT_CHECK_EQ(static_cast<int>(
                     fixture.ingestor.ingest_zeek("conn", R"({"ts":3.0,"uid":"C3"})")),
                 static_cast<int>(IngestResult::kUnavailable));
+    CT_CHECK_EQ(fixture.metrics.zeek_rejected_c_state.load(), static_cast<std::uint64_t>(2));
 }
 
 void test_ingest_eve_filtering_and_backpressure() {
@@ -323,6 +345,103 @@ void test_ingest_eve_filtering_and_backpressure() {
     CT_CHECK_EQ(static_cast<int>(fixture.ingestor.ingest_eve_line("not-json")),
                 static_cast<int>(IngestResult::kDropped));
     CT_CHECK_EQ(fixture.metrics.eve_invalid_json.load(), static_cast<std::uint64_t>(1));
+
+    // alert 缺 timestamp：审计丢弃，不伪造 observed_at。
+    CT_CHECK_EQ(static_cast<int>(fixture.ingestor.ingest_eve_line(
+                    R"({"event_type":"alert","community_id":"1:no-ts"})")),
+                static_cast<int>(IngestResult::kDropped));
+    CT_CHECK_EQ(fixture.metrics.eve_invalid_timestamp.load(),
+                static_cast<std::uint64_t>(1));
+}
+
+int connect_control_socket(const std::string& path) {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (path.size() >= sizeof(address.sun_path)) {
+        ::close(fd);
+        return -1;
+    }
+    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    timeval timeout{};
+    timeout.tv_sec = 1;
+    timeout.tv_usec = 0;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    return fd;
+}
+
+std::string read_control_line(int fd) {
+    std::string line;
+    char buffer[256];
+    for (;;) {
+        const ssize_t count = ::read(fd, buffer, sizeof(buffer));
+        if (count > 0) {
+            line.append(buffer, static_cast<std::size_t>(count));
+            if (line.find('\n') != std::string::npos) {
+                break;
+            }
+            continue;
+        }
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    return line;
+}
+
+void test_status_publish_broadcasts_when_state_file_fails() {
+    // 故障注入：状态文件目录不存在 -> 原子写失败。明确策略是“计数 + error 日志、
+    // 仍广播控制 UDS、下一次心跳重试”，不能因为持久副本失败而阻断实时状态。
+    connector_test::TempDir dir;
+    CT_CHECK_TRUE(dir.valid());
+    if (!dir.valid()) {
+        return;
+    }
+
+    connector_test::NullLogger logger;
+    ConnectorMetrics metrics;
+    ControlUdsServer control(dir.child("control.sock"), metrics, logger);
+    std::string error;
+    CT_CHECK_TRUE(control.start(error));
+
+    const std::string missing_state = dir.child("missing-dir/connector-state.json");
+    StateFileWriter writer(missing_state);
+    StatusPublisher publisher(writer, control, metrics, logger);
+
+    const int client = connect_control_socket(dir.child("control.sock"));
+    CT_CHECK_TRUE(client >= 0);
+    if (client < 0) {
+        control.stop();
+        return;
+    }
+
+    StatusSnapshot snapshot;
+    snapshot.state = ControlState::kC;
+    snapshot.epoch = 7;
+    snapshot.pid = 4242;
+    snapshot.boot_id = "boot";
+    snapshot.updated_monotonic_ms = 1;
+    snapshot.reason = "kafka_unavailable";
+    publisher.publish(snapshot);
+
+    const std::string line = read_control_line(client);
+    ::close(client);
+    control.stop();
+
+    CT_CHECK_FALSE(line.empty());
+    const nlohmann::json parsed = nlohmann::json::parse(line, nullptr, false);
+    CT_CHECK_TRUE(parsed.is_object());
+    CT_CHECK_EQ(parsed.value("state", std::string()), std::string("C"));
+    CT_CHECK_EQ(metrics.state_file_errors.load(), static_cast<std::uint64_t>(1));
+    CT_CHECK_FALSE(std::filesystem::exists(missing_state));
 }
 
 }  // namespace
@@ -337,5 +456,6 @@ int main() {
     test_event_queue_bounds();
     test_ingest_c_state_and_backpressure();
     test_ingest_eve_filtering_and_backpressure();
+    test_status_publish_broadcasts_when_state_file_fails();
     return connector_test::finish("connector_state_test");
 }

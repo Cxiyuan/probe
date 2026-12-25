@@ -226,6 +226,19 @@ ConnectorConfig make_config(const std::string& dir) {
     return config;
 }
 
+json fetch_health(const std::string& host, std::uint16_t port) {
+    httplib::Client client(host, port);
+    const auto response = client.Get("/api/v1/health");
+    if (!response) {
+        return json();
+    }
+    json body = json::parse(response->body, nullptr, false);
+    if (body.is_discarded()) {
+        return json();
+    }
+    return body;
+}
+
 void test_health_endpoint(const std::string& host, std::uint16_t port) {
     if (port == 0) {
         CT_CHECK_TRUE(false);
@@ -339,6 +352,15 @@ void run_first_instance(const ConnectorConfig& config) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     CT_CHECK_EQ(count_records(zeek_sink), static_cast<std::size_t>(2));
 
+    // 3b) 缺 ts：契约要求审计丢弃，不得用接收时刻伪造 observed_at；仍要 ACK
+    //     （writer 只有拿到 ACK 才会前移 seq），且不进入 mock Kafka sink。
+    CT_CHECK_TRUE(send_expect_ack(zeek_fd, 4, "conn", R"({"uid":"C-missing-ts"})", response,
+                                  error));
+    CT_CHECK_EQ(response.type, probe::connector::kFrameTypeAck);
+    CT_CHECK_EQ(static_cast<int>(response.code), static_cast<int>(ErrorCode::kOk));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CT_CHECK_EQ(count_records(zeek_sink), static_cast<std::size_t>(2));
+
     // 4) Suricata EVE：仅 alert 落 probe.suricata.alert.v1。
     const int eve_fd = connect_unix(config.suricata.socket_path);
     CT_CHECK_TRUE(eve_fd >= 0);
@@ -369,7 +391,21 @@ void run_first_instance(const ConnectorConfig& config) {
                         std::string("suricata"));
         }
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    // 4b) alert 缺 timestamp：审计丢弃，不进入 sink，也不伪造 observed_at。
+    CT_CHECK_TRUE(send_text(
+        eve_fd, R"({"event_type":"alert","community_id":"1:no-ts"})" + std::string("\n")));
+    CT_CHECK_TRUE(connector_test::wait_until(
+        [&config]() {
+            const json health = fetch_health(config.health.host, config.health.port);
+            if (!health.is_object() || !health.contains("inputs") ||
+                !health["inputs"].contains("suricata")) {
+                return false;
+            }
+            return health["inputs"]["suricata"].value("invalid_timestamp",
+                                                      std::uint64_t(0)) >= 1;
+        },
+        std::chrono::seconds(3)));
     CT_CHECK_EQ(count_records(eve_sink), static_cast<std::size_t>(1));
 
     // 5) Kafka 探活失败 -> C：状态文件先变 C，数据面回 KAFKA_UNAVAILABLE 且不写缓存。
@@ -377,10 +413,10 @@ void run_first_instance(const ConnectorConfig& config) {
     CT_CHECK_TRUE(wait_state(config.control.state_file, "C", std::chrono::seconds(5)));
     (void)drain_responses(zeek_fd);  // C 切换广播（seq=0）
     const std::size_t zeek_before = count_records(zeek_sink);
-    CT_CHECK_TRUE(probe::connector::send_request_frame(zeek_fd, 4, "conn", conn.dump(),
+    CT_CHECK_TRUE(probe::connector::send_request_frame(zeek_fd, 5, "conn", conn.dump(),
                                                        error));
     ResponseFrame c_response;
-    CT_CHECK_TRUE(read_until_seq(zeek_fd, 4, c_response));
+    CT_CHECK_TRUE(read_until_seq(zeek_fd, 5, c_response));
     CT_CHECK_EQ(c_response.type, probe::connector::kFrameTypeError);
     CT_CHECK_EQ(static_cast<int>(c_response.code),
                 static_cast<int>(ErrorCode::kKafkaUnavailable));
@@ -403,7 +439,7 @@ void run_first_instance(const ConnectorConfig& config) {
     std::error_code ec;
     std::filesystem::remove(mock_status, ec);
     CT_CHECK_TRUE(wait_state(config.control.state_file, "A", std::chrono::seconds(5)));
-    CT_CHECK_TRUE(send_expect_ack(zeek_fd, 5, "conn", conn.dump(), response, error));
+    CT_CHECK_TRUE(send_expect_ack(zeek_fd, 6, "conn", conn.dump(), response, error));
     CT_CHECK_EQ(static_cast<int>(response.code), static_cast<int>(ErrorCode::kOk));
     CT_CHECK_TRUE(connector_test::wait_until(
         [&zeek_sink, zeek_before]() { return count_records(zeek_sink) > zeek_before; },

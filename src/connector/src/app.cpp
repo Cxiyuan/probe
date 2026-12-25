@@ -70,7 +70,6 @@ struct ConnectorApp::Impl {
         context.probe_id = config_ref.probe_id;
         context.id_generator = &generator;
         context.mapper = nullptr;  // FEAT-05 注入 OCSF mapper；v1 用 raw fallback
-        context.now_ms = nullptr;
         return context;
     }
 

@@ -33,17 +33,18 @@ IngestResult EventIngestor::ingest_zeek(const std::string& stream, std::string p
     if (!accepting()) {
         // A 切换发布的极短窗口内回 BACKPRESSURE（writer 保留重试），
         // 不能回 KAFKA_UNAVAILABLE，否则会被 writer 当成权威 C 信号。
-        return state_.state() == ControlState::kA ? IngestResult::kBackpressure
-                                                  : IngestResult::kUnavailable;
+        if (state_.state() == ControlState::kA) {
+            return IngestResult::kBackpressure;
+        }
+        counter_add(metrics_.zeek_rejected_c_state);
+        audit_.drop("c_state_zeek_drop", "zeek frame rejected in C state");
+        return IngestResult::kUnavailable;
     }
     BuiltEvent event;
     std::string error;
     const EnvelopeStatus status = builder_.build_zeek(stream, payload, event, error);
     switch (status) {
         case EnvelopeStatus::kOk: {
-            if (event.timestamp_fallback) {
-                counter_add(metrics_.zeek_timestamp_fallback);
-            }
             QueuedEvent queued{event.topic, event.key, event.value, event.event_type};
             if (!queue_.try_push(std::move(queued))) {
                 counter_add(metrics_.zeek_backpressure);
@@ -62,6 +63,11 @@ IngestResult EventIngestor::ingest_zeek(const std::string& stream, std::string p
         case EnvelopeStatus::kExcludedStream:
             counter_add(metrics_.zeek_excluded_stream);
             audit_.drop("excluded_stream", "stream=" + stream);
+            return IngestResult::kDropped;
+        case EnvelopeStatus::kInvalidTimestamp:
+            // FEAT-05 契约：缺/非法 ts 不得伪造 observed_at，审计并丢弃。
+            counter_add(metrics_.zeek_invalid_timestamp);
+            audit_.drop("invalid_timestamp", "zeek stream=" + stream + ": " + error);
             return IngestResult::kDropped;
         case EnvelopeStatus::kInvalidRecord:
             counter_add(metrics_.zeek_invalid_record);
@@ -89,9 +95,6 @@ IngestResult EventIngestor::ingest_eve_line(std::string line) {
     const EnvelopeStatus status = builder_.build_suricata_alert(line, event, error);
     switch (status) {
         case EnvelopeStatus::kOk: {
-            if (event.timestamp_fallback) {
-                counter_add(metrics_.eve_timestamp_fallback);
-            }
             QueuedEvent queued{event.topic, event.key, event.value, event.event_type};
             if (!queue_.try_push(std::move(queued))) {
                 counter_add(metrics_.eve_backpressure);
@@ -106,6 +109,11 @@ IngestResult EventIngestor::ingest_eve_line(std::string line) {
         case EnvelopeStatus::kNotAlert:
             counter_add(metrics_.eve_non_alert);
             audit_.event("non_alert", "suricata non-alert EVE record skipped");
+            return IngestResult::kDropped;
+        case EnvelopeStatus::kInvalidTimestamp:
+            // FEAT-05 契约：alert 缺/非法 timestamp 时审计并丢弃，不得伪造 observed_at。
+            counter_add(metrics_.eve_invalid_timestamp);
+            audit_.drop("invalid_timestamp", "suricata alert: " + error);
             return IngestResult::kDropped;
         case EnvelopeStatus::kInvalidRecord:
             counter_add(metrics_.eve_invalid_json);

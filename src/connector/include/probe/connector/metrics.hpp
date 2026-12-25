@@ -23,7 +23,7 @@ struct ConnectorMetrics {
     std::atomic<std::uint64_t> zeek_unknown_stream{0};
     std::atomic<std::uint64_t> zeek_excluded_stream{0};
     std::atomic<std::uint64_t> zeek_invalid_record{0};
-    std::atomic<std::uint64_t> zeek_timestamp_fallback{0};
+    std::atomic<std::uint64_t> zeek_invalid_timestamp{0};
 
     // Suricata EVE（SPK-02，unix_stream NDJSON，仅 alert）。
     std::atomic<std::uint64_t> eve_active_connections{0};
@@ -35,7 +35,7 @@ struct ConnectorMetrics {
     std::atomic<std::uint64_t> eve_invalid_json{0};
     std::atomic<std::uint64_t> eve_line_too_long{0};
     std::atomic<std::uint64_t> eve_non_alert{0};
-    std::atomic<std::uint64_t> eve_timestamp_fallback{0};
+    std::atomic<std::uint64_t> eve_invalid_timestamp{0};
 
     // 有界输入队列。
     std::atomic<std::uint64_t> queue_depth{0};

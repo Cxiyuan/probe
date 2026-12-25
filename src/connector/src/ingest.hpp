@@ -5,7 +5,8 @@
 // 这里不碰 Kafka，也不写缓存：
 //   - 状态非 A 时返回 kUnavailable，由数据面回 KAFKA_UNAVAILABLE（Zeek）或审计丢弃（EVE）。
 //   - 队列满返回 kBackpressure（Zeek 显式回 BACKPRESSURE；EVE 无响应通道，只能丢弃审计）。
-//   - 未登记 stream / notice / 非 alert / 非法 JSON 返回 kDropped，计数并审计。
+//   - 未登记 stream / notice / 非 alert / 非法 JSON / 缺（或非法）ts|timestamp
+//     返回 kDropped，计数并审计；缺时间不得伪造 observed_at（FEAT-05 契约）。
 
 #include <cstdint>
 #include <string>

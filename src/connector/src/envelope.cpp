@@ -213,10 +213,6 @@ EnvelopeBuilder::EnvelopeBuilder(EnvelopeContext context) : context_(std::move(c
     }
 }
 
-std::int64_t EnvelopeBuilder::fallback_now_ms() const {
-    return context_.now_ms != nullptr ? context_.now_ms() : system_now_ms();
-}
-
 std::string EnvelopeBuilder::next_event_id() {
     return context_.id_generator->next();
 }
@@ -271,10 +267,10 @@ EnvelopeStatus EnvelopeBuilder::build_zeek(const std::string& stream,
     }
 
     std::int64_t observed_ms = 0;
-    bool fallback = false;
     if (!zeek_observed_ms(record, observed_ms)) {
-        observed_ms = fallback_now_ms();
-        fallback = true;
+        // 契约要求 observed_at 必须来自来源记录；缺 ts/非法 ts 时丢弃，不伪造时间。
+        error = "record has no valid ts; cannot derive observed_at";
+        return EnvelopeStatus::kInvalidTimestamp;
     }
 
     const std::string community_id = string_field(record, "community_id");
@@ -300,7 +296,6 @@ EnvelopeStatus EnvelopeBuilder::build_zeek(const std::string& stream,
     out.value = envelope.dump();
     out.event_id = event_id;
     out.event_type = route.event_type;
-    out.timestamp_fallback = fallback;
     return EnvelopeStatus::kOk;
 }
 
@@ -319,10 +314,10 @@ EnvelopeStatus EnvelopeBuilder::build_suricata_alert(std::string_view line, Buil
     }
 
     std::int64_t observed_ms = 0;
-    bool fallback = false;
     if (!suricata_observed_ms(record, observed_ms)) {
-        observed_ms = fallback_now_ms();
-        fallback = true;
+        // EVE timestamp 缺失/非法同样无法生成 observed_at：审计并丢弃，不得回退接收时刻。
+        error = "alert record has no valid timestamp; cannot derive observed_at";
+        return EnvelopeStatus::kInvalidTimestamp;
     }
 
     const std::string community_id = string_field(record, "community_id");
@@ -347,7 +342,6 @@ EnvelopeStatus EnvelopeBuilder::build_suricata_alert(std::string_view line, Buil
     out.value = envelope.dump();
     out.event_id = event_id;
     out.event_type = "suricata.alert";
-    out.timestamp_fallback = fallback;
     return EnvelopeStatus::kOk;
 }
 

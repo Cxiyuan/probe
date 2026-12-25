@@ -31,7 +31,7 @@ nlohmann::json counters_to_json(const ConnectorMetrics& metrics) {
         {"unknown_stream", load(metrics.zeek_unknown_stream)},
         {"excluded_stream", load(metrics.zeek_excluded_stream)},
         {"invalid_record", load(metrics.zeek_invalid_record)},
-        {"timestamp_fallback", load(metrics.zeek_timestamp_fallback)},
+        {"invalid_timestamp", load(metrics.zeek_invalid_timestamp)},
     };
     inputs["suricata"] = {
         {"active_connections", load(metrics.eve_active_connections)},
@@ -43,7 +43,7 @@ nlohmann::json counters_to_json(const ConnectorMetrics& metrics) {
         {"invalid_json", load(metrics.eve_invalid_json)},
         {"line_too_long", load(metrics.eve_line_too_long)},
         {"non_alert", load(metrics.eve_non_alert)},
-        {"timestamp_fallback", load(metrics.eve_timestamp_fallback)},
+        {"invalid_timestamp", load(metrics.eve_invalid_timestamp)},
     };
     return inputs;
 }

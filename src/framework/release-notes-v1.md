@@ -39,12 +39,15 @@
 - envelope 核心：`event_id`（ULID）、`observed_at`（RFC3339 ms）、
   `community_id`/`zeek_uid`/`flow_id`、分区键 `community_id → probe_id:event_id`；
   OCSF payload 映射由 FEAT-05 mapper 注入，当前为契约允许的 `payload=null` raw fallback。
+- 时间契约：`observed_at` 只取来源记录（Zeek `ts` / EVE `timestamp`）；缺失或无法解析时
+  按 FEAT-05 契约计数 `*_invalid_timestamp`、审计并丢弃，**不得用接收时刻伪造时间**。
 - raw 截断按 FEAT-05 CONTRACT §6.2 由 producer 侧实现：`raw` 序列化超过 64 KiB 时保留
   可容纳字段并写入 `_probe_truncated`/`_probe_raw_bytes`/`_probe_truncated_reason`
   审计键；mapper 不截断。空记录 `{}` 判协议错误（raw fallback 必须非空）。
 - A/C 状态机（SPK-04）：状态文件 `/run/probe/egress/connector-state.json` + 控制 UDS
   `connector.ctl`；C 状态数据面逐帧回 `KAFKA_UNAVAILABLE` 且不写缓存；优雅停机在 A 下发
   `CONNECTOR_STOPPING`（writer 按 B 缓存）、在 C 下发 `KAFKA_UNAVAILABLE`。
+  状态文件写失败为非致命：计数 `state_file_errors`、仍广播控制 UDS，下一次心跳重试。
 - 有界输入队列、显式 BACKPRESSURE/丢弃审计、publisher 重试/退避/丢弃分类；回环健康端点
   `/api/v1/health`（无 payload/告警内容）。
 - 交付 `docker/connector/Dockerfile`（多阶段、非 root、healthcheck）；CI 新增
@@ -55,6 +58,8 @@
 
 - **真实 zeek 消费未验证**：CI 的 netns 用例只验证对端建入容器 netns、MTU/up 与
   `rx_packets` 收到转发帧，不证明真实 zeek 进程正确解析流量。
+- **connector 真实 Kafka/SASL_SSL/TLS、真实 SIGKILL 与 UDS 慢读者/队列满端到端压测
+  未验证**：v1 只验收 mock Kafka（issue #70）；BACKPRESSURE 仅由单元/组件测试覆盖。
 - 高 PPS 性能、IPv6 规则未验证；HTTPS 不在 v1 范围。
 - 验收标准第 4、5 条仅由 dispatch 单元测试覆盖，不声称真实链路已验证。
 

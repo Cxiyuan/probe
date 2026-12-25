@@ -6,7 +6,8 @@
 // 输入：
 //   - Zeek：conn.log/http.log/dns.log/ssl.log/files.log 的 ts（epoch 秒，浮点）。
 //   - Suricata EVE：timestamp（RFC3339，允许小数秒与 +0000/Z 等时区写法）。
-// 无法解析时由调用方回退到接收时刻，并审计 timestamp_fallback。
+// 解析失败表示无法生成 observed_at：调用方（envelope builder）按 FEAT-05 契约
+// 返回 kInvalidTimestamp，由 ingest 审计并丢弃，不得回退接收时刻。
 
 #include <cstdint>
 #include <string>
