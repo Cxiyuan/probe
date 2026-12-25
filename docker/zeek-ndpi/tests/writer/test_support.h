@@ -241,7 +241,7 @@ inline Request read_request(int fd) {
 }
 
 inline std::string make_response(std::uint8_t type, std::uint64_t seq, std::uint64_t epoch,
-                                 std::uint16_t code, const std::string& message) {
+                                 std::uint16_t code, const std::string& message = "") {
     require(message.size() <= 512, "test response message too long");
     std::string body;
     body.push_back(static_cast<char>(1));

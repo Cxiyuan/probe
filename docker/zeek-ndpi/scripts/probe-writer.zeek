@@ -109,8 +109,8 @@ event zeek_init() &priority=-10
 
 	for ( id, stream in routes )
 		{
-		if ( id !in Log::all_streams )
-			continue;
+		if ( id !in Log::active_streams )
+			next;
 
 		if ( remove_default_filter && "default" in Log::get_filter_names(id) )
 			Log::remove_filter(id, "default");
