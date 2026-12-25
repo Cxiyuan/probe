@@ -10,6 +10,7 @@
 #include "probe/dispatch.hpp"
 #include "probe/filter.hpp"
 #include "probe/flow.hpp"
+#include "probe/spool.hpp"
 #include "probe/store.hpp"
 #include "probe/types.hpp"
 
@@ -34,6 +35,7 @@ struct AppConfig {
     FlowConfig flow;
     StoreConfig store;
     DispatchConfig dispatch;
+    SpoolConfig spool;
     ApiConfig api;
     PlatformConfig platform;
     LogLevel log_level = LogLevel::kInfo;

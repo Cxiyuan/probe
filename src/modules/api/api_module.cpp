@@ -97,6 +97,48 @@ Json engine_status_to_json(Engine engine, const EngineStatus& status) {
     return item;
 }
 
+// spool 指标（FEAT-02）。淘汰/丢弃按原因分开命名，不与 egress cache 的审计混用。
+Json spool_to_json(const SpoolGauges& spool) {
+    Json out;
+    out["enabled"] = spool.enabled;
+    out["running"] = spool.running;
+    out["state"] = spool_state_name(spool.state);
+    out["degraded"] = spool.enabled && spool_state_degraded(spool.state);
+    out["frames_written"] = spool.frames_written;
+    out["bytes_written"] = spool.bytes_written;
+    out["queue_drops"] = spool.queue_drops;
+    out["queue_drop_bytes"] = spool.queue_drop_bytes;
+    out["degraded_drops"] = spool.degraded_drops;
+    out["degraded_drop_bytes"] = spool.degraded_drop_bytes;
+    out["write_errors"] = spool.write_errors;
+    out["short_writes"] = spool.short_writes;
+    out["fsync_errors"] = spool.fsync_errors;
+    out["segments_completed"] = spool.segments_completed;
+    out["evicted"] = Json{{"budget_segments", spool.segments_evicted_budget},
+                          {"budget_bytes", spool.bytes_evicted_budget},
+                          {"retention_segments", spool.segments_evicted_retention},
+                          {"retention_bytes", spool.bytes_evicted_retention}};
+    out["disk_low_events"] = spool.disk_low_events;
+    out["disk_recovered_events"] = spool.disk_recovered_events;
+    out["budget_warnings"] = spool.budget_warnings;
+    out["startup"] = Json{{"partials_removed", spool.startup_partials_removed},
+                          {"files_skipped", spool.startup_files_skipped}};
+    out["used_bytes"] = spool.used_bytes;
+    out["max_bytes"] = spool.max_bytes;
+    out["watermark_bytes"] = spool.watermark_bytes;
+    out["segment_bytes"] = spool.segment_bytes;
+    out["retention_ms"] = spool.retention_ms;
+    out["segment_count"] = spool.segment_count;
+    out["current_segment_bytes"] = spool.current_segment_bytes;
+    out["current_segment_started_ms"] = spool.current_segment_started_ms;
+    out["oldest_segment_started_ms"] = spool.oldest_segment_started_ms;
+    out["queue_depth"] = spool.queue_depth;
+    out["queue_bytes"] = spool.queue_bytes;
+    out["free_bytes"] = spool.free_bytes;
+    out["min_free_bytes"] = spool.min_free_bytes;
+    return out;
+}
+
 class ApiServer final : public IApiServer {
 public:
     ApiServer(ApiConfig config, ILogger& logger, IRuleAdmin& rule_admin, IDispatch& dispatch,
@@ -506,6 +548,10 @@ private:
         body["version"] = PROBE_VERSION;
         body["contract"] = kContractVersion;
         body["uptime_ms"] = snapshot.uptime_ms;
+        // spool 降级不影响 capture 可用性，单独暴露状态供运维/健康聚合使用。
+        body["spool"] = Json{
+            {"state", spool_state_name(snapshot.spool.state)},
+            {"degraded", snapshot.spool.enabled && spool_state_degraded(snapshot.spool.state)}};
         write_json(response, 200, body);
     }
 
@@ -829,6 +875,7 @@ private:
         flow_body["buffered_fragments"] = flow.buffered_fragments;
         flow_body["buffered_fragment_bytes"] = flow.buffered_fragment_bytes;
         body["flow"] = flow_body;
+        body["spool"] = spool_to_json(snapshot.spool);
         write_json(response, 200, body);
     }
 
