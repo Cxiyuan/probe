@@ -4,6 +4,8 @@
 > `config.apply`、`config.revisions`、`config.rollback` 可用；`system.restart_probe`
 > 仍默认关闭（`HELPER_ALLOW_RESTART=0` → 501）。写路径统一受
 > `HELPER_ALLOW_CONFIG_APPLY`（默认 `1`）控制，协议见 §7。
+> T-38 的验收入口是 `deploy/verify-helper.sh`（root 在部署机执行）与
+> `ACCEPTANCE.md`（清单/排查/结果记录）。
 >
 > 归属：`src/helper/**` 只有本会话维护；BFF（`src/manger`）侧调用在 T-35..T-38 接入。
 
@@ -302,7 +304,9 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
 ```text
 /opt/probe-helper/                 # 只读（ReadOnlyPaths）
 ├─ DESIGN.md
+├─ ACCEPTANCE.md                   # T-38 验收清单/排查/结果记录
 ├─ deploy/probe-helper.service
+├─ deploy/verify-helper.sh         # T-38 真机验收脚本（root 运行，默认只读）
 └─ venv/                           # 只装标准库包，无第三方运行时依赖
 /etc/probe-helper/env              # EnvironmentFile=-，仅 root 可读
 /run/probe-helper.sock             # 0660 root:probe-ui
@@ -319,6 +323,10 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
 
 安装顺序：`probe.service` → `probe-helper.service` → `probe-ui.service`
 （unit 里 `After=probe.service`、`Before=probe-ui.service`）。
+
+真机验收：`sudo /opt/probe-helper/deploy/verify-helper.sh` 只做只读检查；
+完整验收（含 `config.apply` 写路径与 `system.restart_probe`）只在一次性验收机加
+`--apply-test --restart-test` 执行。清单、预期输出与失败排查见 `ACCEPTANCE.md`。
 
 `RuntimeDirectoryMode` 保持 `0755`：该目录里只有 `drafts/`（0700）与 `apply.lock`
 （0600），文件名是 `draft-<pid>-<rand>.json`/`apply.lock`，不含任何敏感内容；
@@ -398,7 +406,9 @@ src/helper/
 │  ├─ actions.py              # 白名单 registry、路径校验、restart、动作分派
 │  └─ server.py               # 单线程 selectors accept 循环、socket 权限
 ├─ tests/                     # 不需要 root：临时 socket、注入 peer、mock subprocess
-└─ deploy/probe-helper.service
+└─ deploy/
+   ├─ probe-helper.service
+   └─ verify-helper.sh        # T-38 真机验收脚本
 ```
 
 比 T-34 骨架多出的 `settings.py`：`--check` 与启动必须共用同一套解析/校验，
@@ -423,10 +433,12 @@ guard 只扫它）；`errors.py` 让 `actions` 与 `configstore` 不互相 impor
 | `test_check.py` | `--check` 合法 → 0 + JSON 摘要（含 `config`/`apply_enabled`/帧推导的 `max_content_bytes`）；非法 probe/uid/gid/组名/socket/开关 → 2；不创建 socket 与 runtime 目录 |
 
 `.github/workflows/helper.yml`：path filter `src/helper/**`，ubuntu-24.04、Python 3.12，
-守卫（tracked 文件后缀、无 `shell=True`/`setuid`、只许 `AF_UNIX`、unit 必须 `User=root`）
-→ `ruff check .` → `mypy` → `compileall` → `--check` 冒烟 → 真实 socket ping 冒烟 →
-`pytest --cov=probe_helper`（覆盖率门槛 85%）。CI 不执行需要 root 的集成测试
-（真实 chown 到 `probe-ui`、真实 `systemctl restart` 由 T-38 在验收机执行）。
+守卫（tracked 文件后缀含 `.sh`、无 `shell=True`/`setuid`、只许 `AF_UNIX`、unit 必须
+`User=root`）→ 脚本语法（`bash -n`，runner 自带 `shellcheck` 时
+`--severity=warning -x`）→ `ruff check .` → `mypy` → `compileall` → `--check` 冒烟
+→ 真实 socket ping 冒烟 → `pytest --cov=probe_helper`（覆盖率门槛 85%）。CI 不执行
+需要 root 的集成测试（真实 chown 到 `probe-ui`、真实 `systemctl restart` 由 T-38
+在验收机执行 `deploy/verify-helper.sh`）。
 本机若是非 Linux，`SO_PEERCRED` 用例自动 skip——helper 只部署 Linux，CI 才是判据。
 
 本期 helper workflow 实跑（PR #90，run 51755186348）：**234 个用例通过，覆盖率
@@ -434,6 +446,11 @@ guard 只扫它）；`errors.py` 让 `actions` 与 `configstore` 不互相 impor
 帧推导的 `max_content_bytes` 与非法 `HELPER_CONFIG_GROUP` 反向断言）、真实 socket
 ping 冒烟均通过；需要 root 的部分（真实 chown 到 `probe` 组、真实
 `systemctl restart probe.service`）留给 T-38 在验收机执行。
+
+T-38 交付（本 PR）：`deploy/verify-helper.sh` + `ACCEPTANCE.md`，CI 追加
+`Verify script syntax`（`bash -n`，runner 自带 `shellcheck` 时
+`--severity=warning -x`）；脚本的 root/systemd 检查不在 CI 执行，验收记录按
+`ACCEPTANCE.md` §7 回填。
 
 ## 13. 交接（T-35..T-38）
 
@@ -450,6 +467,8 @@ ping 冒烟均通过；需要 root 的部分（真实 chown 到 `probe` 组、�
   `501 unsupported` 只在 `HELPER_ALLOW_CONFIG_APPLY=0` 时出现，BFF 要透传成明确提示。
 - **T-38**：`POST /system/restart` 走 `system.restart_probe`；部署时设
   `HELPER_ALLOW_RESTART=1` 并在真机验收 seccomp/capability 限制（含 apply 的
-  `restart=true` 路径）。
+  `restart=true` 路径）。验收脚本 `deploy/verify-helper.sh` 与清单
+  `ACCEPTANCE.md` 已交付；CI 只校验脚本语法（`bash -n`/可选 `shellcheck`），
+  真实 root/systemd 项由 owner/QA 在验收机执行并按 `ACCEPTANCE.md` §7 留档。
 - 任何新增动作都必须先改 §4 表格 + `SPECS`，并补 `test_actions.py` 用例；
   不接受“临时多加一个 action”。
