@@ -64,9 +64,10 @@ test.describe("真实 BFF（无 probe / 无 helper）", () => {
     await expect(offline).toBeVisible()
     await expect(offline.getByText(/probe_unreachable/)).toBeVisible()
     await expect(page.getByText("探针不可达", { exact: true })).toBeVisible()
-    // 离线时结构保留：四张统计卡照常渲染，只是数值降级。
+    // 离线时结构保留：四张统计卡照常渲染，只是数值降级（data-stat 标记区分
+    // 模块卡里同名的“抓包”文案）。
     for (const label of ["抓包", "命中规则", "送入引擎", "引擎发送"]) {
-      await expect(page.getByText(label, { exact: true })).toBeVisible()
+      await expect(page.locator(`[data-stat="${label}"]`)).toBeVisible()
     }
 
     await captureScreen(page, "real-01-overview-offline")
