@@ -391,6 +391,8 @@ function history(): HistoryResponse {
     interval_s: 5,
     source: "sqlite",
     count: samples.length,
+    sampled: false,
+    stride: 1,
     samples,
   }
 }
@@ -712,6 +714,8 @@ export const worker = setupWorker(
         interval_s: 5,
         source: "memory",
         count: 0,
+        sampled: false,
+        stride: 1,
         samples: [],
       })
     }

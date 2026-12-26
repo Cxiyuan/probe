@@ -17,7 +17,11 @@ from manger.app import create_app
 from manger.journal import JournalUnavailable, LogEntry
 from manger.probe_client import ProbeClient
 from manger.routes.deps import state_of
-from manger.routes.logs import acquire_stream_slot, release_stream_slot
+from manger.routes.logs import (
+    StreamWatchdog,
+    acquire_stream_slot,
+    release_stream_slot,
+)
 from manger.settings import Settings
 from tests.conftest import ADMIN_PASSWORD, API, FakeProbe
 
@@ -420,3 +424,139 @@ def test_stream_slot_helpers_guard_double_release(app: FastAPI) -> None:
     release_stream_slot(state)
     assert state.log_streams_active == 0
     assert asyncio.run(take_all()) == [True] * limit + [False]
+
+
+# ---- QA P2：SSE 会话生命周期（流内复查会话 + 最大时长） ----
+
+
+class HookingStream:
+    """回放帧的替身：在第 ``hook_at`` 帧**之前**执行一次回调（用来吊销会话）。"""
+
+    def __init__(self, frames: list[str], hook_at: int, hook: Any) -> None:
+        self.queued = frames
+        self.hook_at = hook_at
+        self.hook = hook
+
+    async def frames(self, *, is_disconnected: Any = None) -> AsyncIterator[str]:
+        for index, frame in enumerate(self.queued):
+            if index == self.hook_at and self.hook is not None:
+                hook, self.hook = self.hook, None
+                hook()
+            yield frame
+
+
+def patch_hooking_stream(
+    monkeypatch: pytest.MonkeyPatch, stream: HookingStream
+) -> None:
+    async def fake_start(unit: str, **kwargs: Any) -> HookingStream:
+        return stream
+
+    monkeypatch.setattr("manger.routes.logs.start_journal_stream", fake_start)
+
+
+SECOND_FRAME = 'data: {"ts":"t1","level":"info","unit":"probe.service","message":"bye"}\n\n'
+
+
+def test_logs_stream_ends_when_session_is_revoked(
+    client: TestClient,
+    app: FastAPI,
+    csrf: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """流建立后会话被吊销（改口令/登出）：按心跳周期复查后发 error 帧并收流。"""
+
+    # 每帧都复查（等价于把心跳周期设成 0），用例不用真的等 60s。
+    monkeypatch.setattr("manger.routes.logs.SESSION_RECHECK_S", 0.0)
+    state = state_of(app)
+    assert state.store.count_sessions() == 1
+
+    # 第一帧正常；它被消费后吊销全部会话，第二帧必须被挡住。
+    stream = HookingStream(
+        [SSE_FRAME, SECOND_FRAME], hook_at=1, hook=state.store.delete_all_sessions
+    )
+    patch_hooking_stream(monkeypatch, stream)
+
+    with client.stream("GET", f"{API}/logs/stream") as response:
+        assert response.status_code == 200
+        body = response.read().decode("utf-8")
+
+    assert SSE_FRAME in body
+    assert SECOND_FRAME not in body
+    assert "event: error" in body
+    assert '"code": "unauthenticated"' in body
+    # 名额归还：流结束后还能再开一条。
+    assert state.log_streams_active == 0
+    assert not state.log_stream_semaphore.locked()
+
+
+def test_logs_stream_ends_at_max_lifetime(
+    client: TestClient,
+    app: FastAPI,
+    csrf: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """最大生命周期：到期先发 ``event: error``（stream_expired）再关闭，不静默断流。"""
+
+    monkeypatch.setattr("manger.routes.logs.MAX_STREAM_LIFETIME_S", 0.0)
+    stream = FakeStream([SSE_FRAME, SECOND_FRAME])
+    patch_stream(monkeypatch, stream)
+
+    with client.stream("GET", f"{API}/logs/stream") as response:
+        body = response.read().decode("utf-8")
+
+    assert "event: error" in body
+    assert '"code": "stream_expired"' in body
+    assert SSE_FRAME not in body
+    assert SECOND_FRAME not in body
+    assert state_of(app).log_streams_active == 0
+
+
+def test_stream_watchdog_rechecks_at_interval() -> None:
+    """复查节流：只有跨过 session_recheck_s 才真的查一次会话。"""
+
+    now = {"value": 100.0}
+    calls = {"count": 0}
+
+    def is_valid() -> bool:
+        calls["count"] += 1
+        return True
+
+    watchdog = StreamWatchdog(
+        session_recheck_s=60.0,
+        max_lifetime_s=3600.0,
+        is_session_valid=is_valid,
+        clock=lambda: now["value"],
+    )
+    assert watchdog.check() is None
+    now["value"] += 59.0
+    assert watchdog.check() is None
+    assert calls["count"] == 0
+    now["value"] += 1.0
+    assert watchdog.check() is None
+    assert calls["count"] == 1
+
+
+def test_stream_watchdog_reports_expiry_codes() -> None:
+    now = {"value": 0.0}
+    watchdog = StreamWatchdog(
+        session_recheck_s=60.0,
+        max_lifetime_s=1800.0,
+        is_session_valid=lambda: False,
+        clock=lambda: now["value"],
+    )
+    # 会话复查：第一次到点就发现失效。
+    now["value"] = 60.0
+    assert watchdog.check() == "unauthenticated"
+
+    # 会话一直有效，但流到寿命：stream_expired。
+    now["value"] = 0.0
+    valid = StreamWatchdog(
+        session_recheck_s=60.0,
+        max_lifetime_s=1800.0,
+        is_session_valid=lambda: True,
+        clock=lambda: now["value"],
+    )
+    now["value"] = 1799.0
+    assert valid.check() is None
+    now["value"] = 1800.0
+    assert valid.check() == "stream_expired"

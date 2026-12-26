@@ -26,7 +26,7 @@ from manger.routes.deps import (
     reset_failure,
     verify_password_guarded,
 )
-from manger.schemas import SettingsResponse
+from manger.schemas import ChangePasswordResponse, SettingsResponse
 
 router = APIRouter(
     prefix="/api/ui/v1",
@@ -168,7 +168,7 @@ async def read_settings(request: Request) -> dict[str, Any]:
     }
 
 
-@router.post("/settings/password")
+@router.post("/settings/password", response_model=ChangePasswordResponse)
 async def change_password(
     request: Request,
     response: Response,
@@ -200,9 +200,13 @@ async def change_password(
             400, "invalid_argument", "new password must differ from the current one"
         )
 
-    # 改口令等于凭据轮换：旧会话全部作废，再给当前浏览器下发新会话。
-    state.store.set_password_hash(await hash_password_guarded(state, body.new_password))
-    revoked = state.store.delete_all_sessions()
+    # 改口令等于凭据轮换：换 hash 与作废旧会话在**同一个事务**里完成（QA P1）。
+    # 以前两步各自提交，第二步失败就会留下「口令已换、旧会话仍可用」的半成品。
+    # 失败时异常向上抛（500 internal_error），库里的旧口令与旧会话原封不动，
+    # 不宣称成功也不下发新会话。
+    revoked = state.store.rotate_password(
+        await hash_password_guarded(state, body.new_password)
+    )
     issued = issue_session(state, client_ip(request))
     set_session_cookie(response, state, issued.token)
     payload = session_payload(state, issued.row)

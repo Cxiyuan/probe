@@ -111,6 +111,16 @@ class RollbackBody(BaseModel):
     restart: bool = Field(strict=True)
 
 
+def _reject_json_constant(name: str) -> Any:
+    """``NaN``/``Infinity``/``-Infinity``：Python 的 json 能读，但**不是合法 JSON**。
+
+    放行的后果：``json.dumps`` 会把它写回成 ``NaN``（非法 JSON），落库后 probe / helper
+    的解析器一律报错，而 BFF 自己却认为「保存/校验成功」。所以在解析期就直接拒绝。
+    """
+
+    raise ValueError(f"{name} is not valid JSON")
+
+
 def _reject_redacted_token(parsed: Any) -> None:
     """正文里 ``api.token == "<redacted>"`` 一律拒绝：占位符不是凭据。
 
@@ -129,12 +139,27 @@ def _reject_redacted_token(parsed: Any) -> None:
 
 
 def reject_redacted_token(content: str) -> None:
-    """解析正文并拒绝脱敏占位符；不是合法 JSON 时不动（内容合法性归 probe 判）。"""
+    """解析正文并拒绝脱敏占位符。
+
+    ``json.JSONDecodeError``（语法错）不动：内容合法性归 probe 判。但 ``ValueError``
+    的另外两条路径不是语法错，而是**根本不可能作为配置传给 probe/helper**：
+
+    * ``NaN``/``Infinity``/``-Infinity``（Python 扩展字面常，不是 JSON）；
+    * 超长整数（``sys.get_int_max_str_digits`` 上限，默认 4300 位）转换失败。
+
+    两者统一回 ``400 invalid_draft``（QA P2），否则会在 validate/apply 路径变成 500。
+    """
 
     try:
-        parsed = json.loads(content)
+        parsed = json.loads(content, parse_constant=_reject_json_constant)
     except json.JSONDecodeError:
         return
+    except ValueError as exc:
+        raise ApiError(
+            400,
+            "invalid_draft",
+            f"config content must be valid JSON: {exc}",
+        ) from exc
     _reject_redacted_token(parsed)
 
 
@@ -185,7 +210,7 @@ def normalize_draft(content: str) -> tuple[str, str, int]:
 
     check_content_size(content)
     try:
-        parsed = json.loads(content)
+        parsed = json.loads(content, parse_constant=_reject_json_constant)
     except json.JSONDecodeError as exc:
         raise ApiError(
             400,
@@ -193,12 +218,28 @@ def normalize_draft(content: str) -> tuple[str, str, int]:
             f"draft content must be valid JSON: {exc.msg} "
             f"(line {exc.lineno} column {exc.colno})",
         ) from exc
+    except ValueError as exc:
+        # 超长整数（int 转换上限）与 NaN/Infinity：不是语法错，但同样不能落库。
+        raise ApiError(
+            400,
+            "invalid_draft",
+            f"draft content must be valid JSON: {exc}",
+        ) from exc
     if not isinstance(parsed, dict):
         raise ApiError(400, "invalid_draft", "draft content must be a JSON object")
     # 脱敏占位符必须在写库前就拒：草稿落库后再 apply 就已经是「假 token」。
     _reject_redacted_token(parsed)
 
-    normalized = json.dumps(parsed, indent=2, ensure_ascii=False)
+    try:
+        # ``allow_nan=False``：``1e400`` 这种溢出成 ``inf`` 的浮点在 json.loads 里
+        # 不报错（它没有走 parse_constant），序列化时必须拒，否则会写出非法 JSON。
+        normalized = json.dumps(parsed, indent=2, ensure_ascii=False, allow_nan=False)
+    except ValueError as exc:
+        raise ApiError(
+            400,
+            "invalid_draft",
+            f"draft content must be valid JSON: {exc}",
+        ) from exc
     # 原文是 ASCII 的 \ud800 转义时，上面的 json.loads 会解出孤立代理项，
     # ensure_ascii=False 再原样写回；编码这一关必须同样给出 400 而不是 500。
     normalized_bytes = _content_bytes(normalized)

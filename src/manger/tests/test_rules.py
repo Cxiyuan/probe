@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from manger.schemas import ExportDocument
@@ -188,8 +189,40 @@ def test_import_dry_run(client: TestClient, csrf: str, fake_probe: FakeProbe) ->
     payload = response.json()
     assert payload["dry_run"] is True
     assert payload["count"] == 1
-    assert payload["results"] == [{"index": 0, "ok": True}]
+    # QA P2：dry_run 只跑 BFF 的形状校验，不得暗示跑过 probe 的语义校验（proto 白名单等）。
+    assert payload["validation"] == "shape_only"
+    assert payload["results"] == [{"index": 0, "ok": True, "shape_ok": True}]
     assert fake_probe.calls("POST", "/api/v1/filters") == []
+
+
+def test_import_dry_run_does_not_promise_semantic_validity(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """形状合法但语义会被 probe 拒的规则，dry_run 仍说 shape_only（不承诺可导入）。"""
+
+    fake_probe.clear()
+    response = client.post(
+        f"{API}/rules/import",
+        json={"rules": [{**GOOD_RULE, "proto": "icmp"}], "dry_run": True},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["validation"] == "shape_only"
+    # 逐条 shape_ok 与 ok 同义；真正的语义校验只有真导入时 probe 才会做。
+    assert payload["results"] == [{"index": 0, "ok": True, "shape_ok": True}]
+    assert fake_probe.calls("POST", "/api/v1/filters") == []
+
+    real = client.post(
+        f"{API}/rules/import",
+        json={"rules": [{**GOOD_RULE, "proto": "icmp"}], "dry_run": False},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert real.status_code == 200
+    assert real.json()["failed"] == 1
+    # 真导入没有 shape_only 标记（validation 为 null 时模型不输出）。
+    assert "validation" not in real.json()
+    assert "shape_ok" not in real.json()["results"][0]
 
 
 def test_import_shape_error(client: TestClient, csrf: str, fake_probe: FakeProbe) -> None:
@@ -232,3 +265,70 @@ def test_import_partial_failure(client: TestClient, csrf: str) -> None:
     assert payload["results"][0]["ok"] is True
     assert payload["results"][1]["ok"] is False
     assert payload["results"][1]["error"]["code"] == "invalid_argument"
+
+
+# ---- QA P1：probe 的 rules 不是数组时不得静默导空 ----
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"rules": {"0": {"id": 0}}, "count": 1},
+        {"rules": "not-a-list", "count": 1},
+        {"rules": None, "count": 0},
+        {"count": 3},
+    ],
+)
+def test_list_rules_rejects_non_list(
+    client: TestClient,
+    csrf: str,
+    fake_probe: FakeProbe,
+    payload: dict[str, Any],
+) -> None:
+    fake_probe.filters_payload = payload
+    response = client.get(f"{API}/rules")
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["code"] == "probe_invalid_response"
+    assert error["detail"] == {"upstream_field": "rules", "expected": "list"}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"rules": {"0": {"id": 0}}, "count": 1},
+        {"rules": "not-a-list", "count": 1},
+    ],
+)
+def test_export_rejects_non_list(
+    client: TestClient,
+    csrf: str,
+    fake_probe: FakeProbe,
+    payload: dict[str, Any],
+) -> None:
+    """导出不得拿 ``count=0`` 兜底：那会让用户以为规则被清空了。"""
+
+    fake_probe.filters_payload = payload
+    response = client.get(f"{API}/rules/export")
+    assert response.status_code == 502
+    error = response.json()["error"]
+    assert error["code"] == "probe_invalid_response"
+    assert "rules" in error["message"]
+
+
+def test_list_rules_still_passes_through_a_list(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """校验只拦形状：正常数组仍然原样透传（含 count）。"""
+
+    fake_probe.rules[3] = {
+        "id": 3,
+        "src_ip": "any",
+        "dst_ip": "any",
+        "dst_port": "any",
+        "proto": "tcp",
+    }
+    response = client.get(f"{API}/rules")
+    assert response.status_code == 200
+    assert response.json()["count"] == 1
+    assert response.json()["rules"][0]["id"] == 3

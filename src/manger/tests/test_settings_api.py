@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import sqlite3
+
+import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from manger.routes.deps import state_of
+from manger.security import verify_password
 from tests.conftest import ADMIN_PASSWORD, API, CSRF_HEADER
 
 NEW_PASSWORD = "brand-new-passphrase"
@@ -171,3 +177,55 @@ def test_change_password_rotates_sessions(client: TestClient, csrf: str) -> None
 
     assert client.post(f"{API}/auth/login", json={"password": NEW_PASSWORD}).status_code == 200
     assert client.post(f"{API}/auth/login", json={"password": ADMIN_PASSWORD}).status_code == 401
+
+
+# ---- QA P1：改口令与清会话必须原子 ----
+
+
+def test_change_password_failure_keeps_old_credentials(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """失败注入：单事务写入炸了 → 500，且**不得**宣称成功、不换口令、不吊销会话。"""
+
+    state = state_of(app)
+
+    def boom(encoded: str) -> int:
+        raise sqlite3.OperationalError("disk is busy")
+
+    monkeypatch.setattr(state.store, "rotate_password", boom)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        login = client.post(f"{API}/auth/login", json={"password": ADMIN_PASSWORD})
+        assert login.status_code == 200, login.text
+        csrf = login.json()["csrf_token"]
+        sessions_before = state.store.count_sessions()
+
+        response = client.post(
+            f"{API}/settings/password",
+            json={"current_password": ADMIN_PASSWORD, "new_password": NEW_PASSWORD},
+            headers={CSRF_HEADER: csrf},
+        )
+        assert response.status_code == 500
+        assert response.json()["error"]["code"] == "internal_error"
+        # 没有下发新会话 Cookie，也没有 sessions_revoked 字段。
+        assert "sessions_revoked" not in response.json()
+        assert state.store.count_sessions() == sessions_before
+
+    # 口令没变：旧口令仍能登录，新口令不能。
+    assert state.store.password_hash() is not None
+    assert verify_password(ADMIN_PASSWORD, state.store.password_hash() or "") is True
+    assert verify_password(NEW_PASSWORD, state.store.password_hash() or "") is False
+
+
+def test_change_password_response_is_a_named_model(client: TestClient, app: FastAPI) -> None:
+    """QA P2：端点已挂 response_model，OpenAPI 不再是对号入座的自由 dict。"""
+
+    schema = app.openapi()["paths"][f"{API}/settings/password"]["post"]["responses"]["200"]
+    content = schema["content"]["application/json"]["schema"]
+    assert content["$ref"].endswith("/ChangePasswordResponse")
+    model = app.openapi()["components"]["schemas"]["ChangePasswordResponse"]
+    assert {"authenticated", "username", "csrf_token", "expires_at", "phase"} <= set(
+        model["properties"]
+    )
+    assert model["properties"]["sessions_revoked"]["type"] == "integer"

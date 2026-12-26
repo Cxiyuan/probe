@@ -76,6 +76,20 @@ OWN_ENDPOINTS: dict[tuple[str, str], tuple[str, frozenset[str]]] = {
             }
         ),
     ),
+    # QA P2：改口令以前没挂 response_model（OpenAPI 是自由 dict），现在与登录同构。
+    ("post", f"{API}/settings/password"): (
+        "ChangePasswordResponse",
+        frozenset(
+            {
+                "authenticated",
+                "username",
+                "csrf_token",
+                "expires_at",
+                "phase",
+                "sessions_revoked",
+            }
+        ),
+    ),
     ("post", f"{API}/system/restart"): (
         "RestartResponse",
         frozenset({"unit", "exit_code", "stderr_tail"}),

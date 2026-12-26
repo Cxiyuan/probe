@@ -56,19 +56,9 @@ export type BootstrapResponse = OpOk<"bootstrap_api_ui_v1_auth_bootstrap_post">
 /** `POST /auth/logout`：登出后返回匿名会话。 */
 export type LogoutResponse = OpOk<"logout_api_ui_v1_auth_logout_post">
 
-/** UI 侧投影：`POST /settings/password`（改口令后重发会话，多一个撤销计数）。 */
-export interface PasswordChangeProjection {
-  authenticated: boolean
-  username: string | null
-  csrf_token: string | null
-  expires_at: number | null
-  sessions_revoked: number
-}
-
-export type PasswordChangeResponse = SchemaOr<
-  "change_password_api_ui_v1_settings_password_post",
-  PasswordChangeProjection
->
+/** `POST /settings/password`：BFF 已建模为 `SessionResponse + sessions_revoked`。 */
+export type PasswordChangeResponse =
+  OpOk<"change_password_api_ui_v1_settings_password_post">
 
 /** `GET /healthz`（公开）：契约里的 `HealthzResponse`，只回存活与版本。 */
 export type HealthzResponse = OpOk<"healthz_api_ui_v1_healthz_get">

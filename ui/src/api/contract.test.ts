@@ -34,7 +34,6 @@ import type {
   LogoutResponse,
   LogsResponse,
   OverviewResponse,
-  PasswordChangeProjection,
   PasswordChangeResponse,
   RestartResponse,
   Rule,
@@ -357,10 +356,10 @@ describe("契约派生（T-50）", () => {
     expectTypeOf<EnginesResponse>().toEqualTypeOf<EnginesPayload>()
     expectTypeOf<EffectiveConfigResponse>().toEqualTypeOf<EffectiveConfigProjection>()
 
-    // 改口令仍是 `SessionResponse` + `sessions_revoked`，契约里没有独立模型。
+    // 改口令已建模：`SessionResponse + sessions_revoked`，不是自由 dict。
     expectTypeOf<
       IsFreeForm<OpOk<"change_password_api_ui_v1_settings_password_post">>
-    >().toEqualTypeOf<true>()
-    expectTypeOf<PasswordChangeResponse>().toEqualTypeOf<PasswordChangeProjection>()
+    >().toEqualTypeOf<false>()
+    expectTypeOf<PasswordChangeResponse["sessions_revoked"]>().toEqualTypeOf<number>()
   })
 })

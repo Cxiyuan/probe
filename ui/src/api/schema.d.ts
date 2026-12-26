@@ -647,6 +647,28 @@ export interface components {
             /** Requires */
             requires?: string | null;
         };
+        /**
+         * ChangePasswordResponse
+         * @description ``POST /settings/password``：新会话（同 ``SessionResponse``）+ 吊销数。
+         *
+         *     改口令是凭据轮换：``sessions_revoked`` 是被作废的旧会话数，新会话已通过
+         *     ``Set-Cookie`` 下发。继承 ``SessionResponse`` 是为了让 UI 继续用同一套会话投影，
+         *     只多一个字段（QA P2：这个端点以前没挂 ``response_model``，OpenAPI 里是自由 dict）。
+         */
+        ChangePasswordResponse: {
+            /** Authenticated */
+            authenticated: boolean;
+            /** Username */
+            username?: string | null;
+            /** Csrf Token */
+            csrf_token?: string | null;
+            /** Expires At */
+            expires_at?: number | null;
+            /** Phase */
+            phase?: string | null;
+            /** Sessions Revoked */
+            sessions_revoked: number;
+        };
         /** DeleteBody */
         DeleteBody: {
             /** Ids */
@@ -722,7 +744,11 @@ export interface components {
         };
         /**
          * HistoryResponse
-         * @description ``GET /stats/history``：窗口参数回显 + 采样序列。
+         * @description ``GET /stats/history``：窗口参数回显 + 采样序列 + 降采样标识。
+         *
+         *     ``count`` 是**本次返回**的样本条数；``sampled=true`` 时 ``stride = ceil(n / 5000)``，
+         *     序列是窗口内 ``n`` 条样本的等距子集（含首尾）。客户端必须把 ``sampled`` 画成
+         *     「抽样」标记，不能把 ``count`` 当成窗口里的真实条数（QA P1）。
          */
         HistoryResponse: {
             /** Window S */
@@ -737,6 +763,16 @@ export interface components {
             source: string;
             /** Count */
             count: number;
+            /**
+             * Sampled
+             * @default false
+             */
+            sampled: boolean;
+            /**
+             * Stride
+             * @default 1
+             */
+            stride: number;
             /** Samples */
             samples: components["schemas"]["StatsSample"][];
         };
@@ -763,12 +799,17 @@ export interface components {
         /**
          * ImportItemResult
          * @description 逐条导入结果：成功带 ``rule``，失败带 ``error``，不成功的一侧是 null。
+         *
+         *     ``shape_ok`` 只在 ``dry_run``（``validation=shape_only``）里出现：它只表示 BFF 的
+         *     形状校验过了，**不代表** probe 的语义校验会放行。
          */
         ImportItemResult: {
             /** Index */
             index: number;
             /** Ok */
             ok: boolean;
+            /** Shape Ok */
+            shape_ok?: boolean | null;
             rule?: components["schemas"]["Rule"] | null;
             error?: components["schemas"]["ImportItemError"] | null;
         };
@@ -778,6 +819,8 @@ export interface components {
          *
          *     两种形态共用这个模型；路由用 ``response_model_exclude_none=True`` 输出，所以没值的
          *     顶层/逐条字段不会以 null 出现，响应体与建模前逐字段一致。
+         *     ``validation`` 在试运行时是 ``"shape_only"``（BFF 只验形状、没跑 probe 语义校验），
+         *     真导入时为 null（不输出）。
          */
         ImportResult: {
             /** Dry Run */
@@ -788,6 +831,8 @@ export interface components {
             created?: number | null;
             /** Failed */
             failed?: number | null;
+            /** Validation */
+            validation?: string | null;
             /** Results */
             results: components["schemas"]["ImportItemResult"][];
         };
@@ -2112,7 +2157,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description SSE 流：每条日志一个 `data: {ts,level,unit,message}` 帧；无数据 15s 发 `: ping`；运行中失败发 `event: error` 后关闭。 */
+            /** @description SSE 流：每条日志一个 `data: {ts,level,unit,message}` 帧；无数据 15s 发 `: ping`；运行中失败发 `event: error` 后关闭。流内每 60s 复查会话（失效发 `event: error` + `unauthenticated`），且单条流最长 30min（到期发 `event: error` + `stream_expired` 后关闭，客户端重连即可）。 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2171,9 +2216,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["ChangePasswordResponse"];
                 };
             };
             /** @description Validation Error */

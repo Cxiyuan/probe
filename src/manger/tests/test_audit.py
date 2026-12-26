@@ -229,6 +229,30 @@ def test_unregistered_write_subpaths_are_not_audited(
     wrong_restart = client.put(f"{API}/system/restart", headers={CSRF_HEADER: csrf})
     assert wrong_restart.status_code == 405
 
+    # QA P2：参数形状不对的动态族也不落库（rule id 必须数字、revision 必须 64 位小写 hex）。
+    # 非数字 rule id 会先撞上路径参数校验（400 invalid_argument），一样不是可审计对象。
+    bad_rule_id = client.put(
+        f"{API}/rules/foo", json=RULE_BODY, headers={CSRF_HEADER: csrf}
+    )
+    assert bad_rule_id.status_code == 400
+    assert bad_rule_id.json()["error"]["code"] == "invalid_argument"
+    bad_rule_delete = client.delete(f"{API}/rules/foo", headers={CSRF_HEADER: csrf})
+    assert bad_rule_delete.status_code == 400
+    assert bad_rule_delete.json()["error"]["code"] == "invalid_argument"
+    bad_revision = client.post(
+        f"{API}/config/revisions/foo/rollback",
+        json={"restart": False},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert bad_revision.status_code == 400
+    assert bad_revision.json()["error"]["code"] == "invalid_argument"
+    short_revision = client.post(
+        f"{API}/config/revisions/{'a' * 63}/rollback",
+        json={"restart": False},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert short_revision.status_code == 400
+
     assert state_of(app).store.count_audit() == before
     # 只有夹具的登录一条：404/405 的写路径一条都没插进去。
     assert {row.action for row in state_of(app).store.list_audit(limit=50)} == {
@@ -649,7 +673,6 @@ def test_purge_audit_store_method(tmp_path: Path) -> None:
         ("PUT", "/api/ui/v1/config/draft", "config.draft"),
         ("POST", "/api/ui/v1/config/validate", "config.validate"),
         ("POST", "/api/ui/v1/config/apply", "config.apply"),
-        ("POST", "/api/ui/v1/config/revisions/abc/rollback", "config.rollback"),
         (
             "POST",
             f"/api/ui/v1/config/revisions/{'a' * 64}/rollback",
@@ -670,6 +693,19 @@ def test_purge_audit_store_method(tmp_path: Path) -> None:
         ("PUT", "/api/ui/v1/rules", None),
         ("DELETE", "/api/ui/v1/rules", None),
         ("POST", "/api/ui/v1/rules/7", None),
+        # QA P2：参数形状与真实路由不一致的路径不落库：rule id 必须数字、
+        # revision 必须 64 位**小写** hex（路由会回 400/404，没有可审计的对象）。
+        ("PUT", "/api/ui/v1/rules/foo", None),
+        ("DELETE", "/api/ui/v1/rules/foo", None),
+        ("PUT", "/api/ui/v1/rules/7abc", None),
+        ("PUT", "/api/ui/v1/rules/-1", None),
+        ("PUT", "/api/ui/v1/rules/1.5", None),
+        ("POST", "/api/ui/v1/config/revisions/foo/rollback", None),
+        ("POST", "/api/ui/v1/config/revisions/abc/rollback", None),
+        ("POST", f"/api/ui/v1/config/revisions/{'a' * 63}/rollback", None),
+        ("POST", f"/api/ui/v1/config/revisions/{'a' * 65}/rollback", None),
+        ("POST", f"/api/ui/v1/config/revisions/{'A' * 64}/rollback", None),
+        ("POST", f"/api/ui/v1/config/revisions/{'g' * 64}/rollback", None),
         ("POST", "/api/ui/v1/config/revisions/x", None),
         ("POST", "/api/ui/v1/config/revisions/x/rollback/extra", None),
         ("PUT", "/api/ui/v1/config/revisions/x/rollback", None),

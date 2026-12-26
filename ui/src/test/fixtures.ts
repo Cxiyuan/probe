@@ -424,6 +424,8 @@ export function historyFixture() {
     interval_s: 5,
     source: "sqlite",
     count: 1,
+    sampled: false,
+    stride: 1,
     samples: [
       {
         ts_ms: 1_766_000_000_000,

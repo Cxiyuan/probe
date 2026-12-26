@@ -36,6 +36,17 @@ class SessionResponse(BaseModel):
     phase: str | None = None
 
 
+class ChangePasswordResponse(SessionResponse):
+    """``POST /settings/password``：新会话（同 ``SessionResponse``）+ 吊销数。
+
+    改口令是凭据轮换：``sessions_revoked`` 是被作废的旧会话数，新会话已通过
+    ``Set-Cookie`` 下发。继承 ``SessionResponse`` 是为了让 UI 继续用同一套会话投影，
+    只多一个字段（QA P2：这个端点以前没挂 ``response_model``，OpenAPI 里是自由 dict）。
+    """
+
+    sessions_revoked: int
+
+
 # ---- 概览 -------------------------------------------------------------
 
 
@@ -167,10 +178,15 @@ class ImportItemError(BaseModel):
 
 
 class ImportItemResult(BaseModel):
-    """逐条导入结果：成功带 ``rule``，失败带 ``error``，不成功的一侧是 null。"""
+    """逐条导入结果：成功带 ``rule``，失败带 ``error``，不成功的一侧是 null。
+
+    ``shape_ok`` 只在 ``dry_run``（``validation=shape_only``）里出现：它只表示 BFF 的
+    形状校验过了，**不代表** probe 的语义校验会放行。
+    """
 
     index: int
     ok: bool
+    shape_ok: bool | None = None
     rule: Rule | None = None
     error: ImportItemError | None = None
 
@@ -180,12 +196,15 @@ class ImportResult(BaseModel):
 
     两种形态共用这个模型；路由用 ``response_model_exclude_none=True`` 输出，所以没值的
     顶层/逐条字段不会以 null 出现，响应体与建模前逐字段一致。
+    ``validation`` 在试运行时是 ``"shape_only"``（BFF 只验形状、没跑 probe 语义校验），
+    真导入时为 null（不输出）。
     """
 
     dry_run: bool
     count: int | None = None
     created: int | None = None
     failed: int | None = None
+    validation: str | None = None
     results: list[ImportItemResult]
 
 
@@ -235,7 +254,12 @@ class StatsSample(BaseModel):
 
 
 class HistoryResponse(BaseModel):
-    """``GET /stats/history``：窗口参数回显 + 采样序列。"""
+    """``GET /stats/history``：窗口参数回显 + 采样序列 + 降采样标识。
+
+    ``count`` 是**本次返回**的样本条数；``sampled=true`` 时 ``stride = ceil(n / 5000)``，
+    序列是窗口内 ``n`` 条样本的等距子集（含首尾）。客户端必须把 ``sampled`` 画成
+    「抽样」标记，不能把 ``count`` 当成窗口里的真实条数（QA P1）。
+    """
 
     window_s: int
     requested: str
@@ -243,6 +267,8 @@ class HistoryResponse(BaseModel):
     interval_s: float
     source: str
     count: int
+    sampled: bool = False
+    stride: int = 1
     samples: list[StatsSample]
 
 
@@ -497,6 +523,7 @@ __all__ = [
     "ApplyResponse",
     "BffInfo",
     "Capability",
+    "ChangePasswordResponse",
     "DeleteResult",
     "DraftResponse",
     "ExportDocument",

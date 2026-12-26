@@ -4,12 +4,23 @@
 
 - ``GET /logs``：一次性读取，返回 JSON 列表；
 - ``GET /logs/stream``：``journalctl --follow`` 的 SSE 长连接，供日志页“实时尾随”。
+
+SSE 是长连接，鉴权只在建流时做一次是不够的：会话被吊销（改口令会清空全部会话）之后，
+旧流会继续把日志推给已经“登出”的浏览器。所以流内还有两道闸门（QA P2）：
+
+- ``SESSION_RECHECK_S``：按心跳周期复查会话仍有效，失效就发 ``event: error``
+  （``unauthenticated``）并结束流；
+- ``MAX_STREAM_LIFETIME_S``：单条流的最大生命周期，到期发 ``event: error``
+  （``stream_expired``）后关闭，让客户端重连重新走鉴权。
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+import sqlite3
+import time
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
@@ -17,8 +28,8 @@ from fastapi.responses import StreamingResponse
 
 from manger.errors import ApiError
 from manger.journal import JournalUnavailable, level_rank, read_journal, validate_since
-from manger.journal_stream import start_journal_stream
-from manger.routes.deps import AppState, get_state, require_csrf
+from manger.journal_stream import error_frame, start_journal_stream
+from manger.routes.deps import AppState, get_state, lookup_session, require_csrf
 from manger.schemas import LogsResponse
 
 router = APIRouter(
@@ -29,6 +40,73 @@ router = APIRouter(
 
 MAX_QUERY_LEN = 128
 DEFAULT_STREAM_LINES = 50
+
+# 流内复查会话的周期（跟心跳同量级）：改口令后最迟这么久旧流就会被切断。
+# ``<= 0`` 表示每帧都查（短 TTL 用例与防御性配置都用得到）。
+SESSION_RECHECK_S = 60.0
+# 单条流的最大生命周期：到期先发 ``event: error`` 再关闭，客户端重连即续看。
+# 刻意不提供「永不收流」的开关：SSE 必须能重新走一次鉴权。
+MAX_STREAM_LIFETIME_S = 30 * 60.0
+
+
+class StreamWatchdog:
+    """SSE 流的生命周期闸门：周期性复查会话 + 最大时长兜底。
+
+    时间与“会话是否还有效”都由外部注入（``clock`` / ``is_session_valid``），所以短
+    TTL 用例不需要真的等：把 ``session_recheck_s`` 设成 0（每帧都查）或把
+    ``max_lifetime_s`` 设成 0（第一帧就到期）就能把两条分支都跑到。
+    """
+
+    def __init__(
+        self,
+        *,
+        session_recheck_s: float,
+        max_lifetime_s: float,
+        is_session_valid: Callable[[], bool],
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.session_recheck_s = session_recheck_s
+        self.max_lifetime_s = max_lifetime_s
+        self.is_session_valid = is_session_valid
+        self.clock = clock
+        self.started_at = clock()
+        self.checked_at = self.started_at
+
+    def check(self) -> str | None:
+        """``None`` = 继续推流；否则返回要发给客户端的错误码（调用方发帧后关流）。"""
+
+        now = self.clock()
+        # ``<= 0`` 表示每帧都查（也方便短 TTL 用例），不做成隐式“关闭”。
+        if self.session_recheck_s <= 0 or now - self.checked_at >= self.session_recheck_s:
+            self.checked_at = now
+            if not self.is_session_valid():
+                return "unauthenticated"
+        # ``max_lifetime_s <= 0`` 表示立刻到期：没有「永不收流」的档位。
+        if now - self.started_at >= self.max_lifetime_s:
+            return "stream_expired"
+        return None
+
+
+def session_is_valid(request: Request, state: AppState) -> bool:
+    """流内会话复查：库故障按“失效”处理（fail-closed，宁断流不可越权推日志）。"""
+
+    try:
+        return lookup_session(request, state) is not None
+    except sqlite3.Error:
+        return False
+
+
+def end_of_stream_frame(code: str) -> str:
+    """流被服务端主动收掉时的错误帧（与 journalctl 失败的帧同格式）。"""
+
+    if code == "stream_expired":
+        message = (
+            "log stream reached its maximum lifetime "
+            f"({int(MAX_STREAM_LIFETIME_S)}s); reconnect to continue tailing"
+        )
+    else:
+        message = "session is no longer valid; sign in again and reconnect"
+    return error_frame(message, code)
 
 
 async def acquire_stream_slot(state: AppState) -> bool:
@@ -157,6 +235,9 @@ async def logs(
             "description": (
                 "SSE 流：每条日志一个 `data: {ts,level,unit,message}` 帧；"
                 "无数据 15s 发 `: ping`；运行中失败发 `event: error` 后关闭。"
+                "流内每 60s 复查会话（失效发 `event: error` + `unauthenticated`），"
+                "且单条流最长 30min（到期发 `event: error` + `stream_expired` 后关闭，"
+                "客户端重连即可）。"
             ),
         }
     },
@@ -214,11 +295,30 @@ async def logs_stream(
         raise
 
     async def frames() -> AsyncGenerator[str, None]:
-        """包一层只为落名额：正常结束、运行中异常、客户端断开都由 finally 归还。"""
+        """包一层只为落名额：正常结束、运行中异常、客户端断开都由 finally 归还。
 
+        除 journalctl 自己的帧外，这里还按 ``StreamWatchdog`` 复查会话与总时长：
+        会话失效（如改口令吊销全部会话）或到达最大生命周期，就发一帧 ``event: error``
+        并结束流，而不是继续把日志推给已经失效的会话。
+        """
+
+        watchdog = StreamWatchdog(
+            session_recheck_s=SESSION_RECHECK_S,
+            max_lifetime_s=MAX_STREAM_LIFETIME_S,
+            is_session_valid=lambda: session_is_valid(request, state),
+        )
         try:
-            async for frame in stream.frames(is_disconnected=request.is_disconnected):
-                yield frame
+            # ``aclosing``：提前结束（会话失效/到期/客户端断开）时立即关掉内层生成器，
+            # 它的 finally 才会 terminate journalctl；不靠 GC 回收异步生成器的时机。
+            async with aclosing(
+                stream.frames(is_disconnected=request.is_disconnected)
+            ) as lines:
+                async for frame in lines:
+                    expired = watchdog.check()
+                    if expired is not None:
+                        yield end_of_stream_frame(expired)
+                        return
+                    yield frame
         finally:
             release_stream_slot(state)
 

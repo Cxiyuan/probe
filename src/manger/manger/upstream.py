@@ -1,9 +1,13 @@
 """上游调用封装：把 probe 的两种结果（可用/不可用）统一成两种形态。
 
-- ``safe_get``：给聚合端点用。探针不可达时返回 ``{"available": False, ...}``，
-  让 UI 渲染离线态，而不是收到 5xx。
+- ``safe_get``：给聚合端点用。探针不可达/响应不可信（被截断、坏 JSON）时返回
+  ``{"available": False, ...}``，让 UI 渲染离线态，而不是收到 5xx。
 - ``forward``：给代理端点用。上游 4xx 的 code/message 原样透传（校验错误必须
-  让前端看到 probe 的真实原因），传输失败才映射成 502/504。
+  让前端看到 probe 的真实原因），传输失败或响应不可解析才映射成 502/504。
+
+``ProbeError`` 的 code 直接透传成 BFF 错误码，所以 ``probe_invalid_response``（QA P1）
+在所有透传端点上与 ``probe_unreachable``/``probe_timeout`` 同地位：客户端能分辨
+「probe 不在」和「probe 回了不可信的东西」。
 """
 
 from __future__ import annotations

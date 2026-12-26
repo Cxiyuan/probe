@@ -121,13 +121,17 @@ async def stats_history(request: Request, window: str = "15m") -> dict[str, Any]
         window_s = parse_window(window, retention_s=retention)
     except ValueError as exc:
         raise ApiError(400, "invalid_window", str(exc)) from exc
-    samples, source = await asyncio.to_thread(state.sampler.history, window_s)
+    samples = await asyncio.to_thread(state.sampler.history, window_s)
+    # ``sampled``/``stride`` 必须跟着样本一起返回：否则调用方会把降采样后的子集
+    # 当成窗口里的全部样本（QA P1 的「不得无标识丢数据」）。
     return {
         "window_s": window_s,
         "requested": window,
         "retention_s": retention,
         "interval_s": state.sampler.interval_s,
-        "source": source,
-        "count": len(samples),
-        "samples": [sample.to_dict() for sample in samples],
+        "source": samples.source,
+        "count": len(samples.samples),
+        "sampled": samples.sampled,
+        "stride": samples.stride,
+        "samples": [sample.to_dict() for sample in samples.samples],
     }

@@ -115,7 +115,9 @@ MANGER_UI_DIR=/opt/probe-ui/ui
 ```
 
 - 正文上限 **48 KiB（UTF-8 字节）**：helper 的帧上限是 64 KiB，正文作为 JSON 字符串
-  还要算转义开销；超限/非 JSON/非对象 → `400 invalid_draft`，message 写清字节数。
+  还要算转义开销；超限/非 JSON/非对象/`NaN`/`Infinity`/超长整数 → `400 invalid_draft`，
+  message 写清字节数或具体原因（`NaN` 与 `1e400` 这种不是合法 JSON 的值不得落库，
+  也不得送给 helper 让它报错）。
   helper 自己的 `max_content_bytes` 由它的帧上限推导、可小于 1 MiB，默认配置下仍大于
   48 KiB；运维把 helper 帧上限压到 48 KiB 以下时，helper 回 `invalid_content`，BFF 映射成
   同一个 `400 invalid_draft`（不截断、不落盘）。
@@ -157,12 +159,19 @@ MANGER_UI_DIR=/opt/probe-ui/ui
   `SystemRestartProjection`）可在**下一个 UI PR** 随 `npm run sync:openapi` 收窄成生成
   类型；本 PR 不动 `ui/`。`GET /stats`、`/engines`、`/config` 是 probe 透传，继续保持
   自由 dict（BFF 不复制探针契约）。
+- **W28 QA 又补了两处模型**：`POST /settings/password` 的 2xx 现在是
+  `ChangePasswordResponse`（`SessionResponse` + `sessions_revoked`），`GET /stats/history`
+  的 `HistoryResponse` 新增 `sampled`/`stride`（超 5000 条时等距降采样，`count` 是返回条数）。
+  `schema.d.ts` 因此有漂移，由下一个 UI PR 随 `npm run sync:openapi` 同步；本 PR 不动 `ui/`。
 - 会话：HttpOnly Cookie + `X-CSRF-Token`；CSRF token 只存内存，不落 localStorage。
 - 轮询：概览 5s；后续接入 `?since_ms=` 与 `cached` 语义复用上次数据。
 - 日志实时尾随（可选，BFF 已就绪）：`GET /api/ui/v1/logs/stream` 是 SSE，参数与
   `GET /logs` 同口径（`level`/`since`/`q`/`lines`，默认回放 50 行）。每条命中日志是
   `data: {"ts","level","unit","message"}`；无数据 15s 一条 `: ping`；运行中失败是
   `event: error` + 与错误封套同构的 `data`，客户端应在收到后重连或退回轮询。
+  **流有寿命**：会话每 60s 复查一次，被吊销（改口令/登出）后流内会收到
+  `event: error`（`code="unauthenticated"`）并断开；单条流最长 30min，到期是
+  `code="stream_expired"`，重连即续看。不要把断流当成“日志服务死了”。
   日志页接“实时尾随”开关时用 `EventSource` + Cookie 即可（GET 不需要 CSRF），
   未登录会得到普通 JSON `401`，先渲染登录态再连流。
   并发是全局的：同时最多 `log_stream_max` 条流（`MANGER_LOG_STREAM_MAX`，默认 4，1..32），

@@ -65,11 +65,22 @@ AUDIT_ACTIONS: dict[tuple[str, str], str] = {
     ("POST", "/api/ui/v1/engines/zeek/check"): "engines.check",
 }
 
-# 动态族：`[^/]+` 只吃一段，且 ``fullmatch`` 锁死整段路径。
+# 动态族：整段 ``fullmatch`` + 只接受**真实存在**的路径参数形状。
+#
+# QA P2：以前用 ``[^/]+``，``/rules/foo``（非数字 id）与
+# ``/config/revisions/foo/rollback``（非 64 位小写 hex）都会命中并落库——
+# 这些请求其实连路由参数校验都过不了（400/404），没有任何真实对象被操作，
+# 落库只会把 90 天审计表涨成噪声。所以：
+#
+# * rule id 只吃 ``[0-9]+``（与路由的 ``rule_id: int`` 对齐）；
+# * revision 只吃 ``[0-9a-f]{64}``（与 ``routes/config.py::_REVISION_RE`` 对齐）。
+#
 # `/rules/7/extra`、`/config/revisions/x`（缺 /rollback）、
-# `/config/revisions/x/rollback/extra` 都不会命中 → 不审计。
-AUDIT_RULES_ITEM = re.compile(r"/api/ui/v1/rules/[^/]+")
-AUDIT_CONFIG_ROLLBACK = re.compile(r"/api/ui/v1/config/revisions/[^/]+/rollback")
+# `/config/revisions/x/rollback/extra` 依旧不命中 → 不审计。
+AUDIT_RULES_ITEM = re.compile(r"/api/ui/v1/rules/[0-9]+")
+AUDIT_CONFIG_ROLLBACK = re.compile(
+    r"/api/ui/v1/config/revisions/[0-9a-f]{64}/rollback"
+)
 
 logger = logging.getLogger("manger")
 
@@ -148,11 +159,14 @@ def audit_action(method: str, path: str) -> str | None:
     把真正的操作记录淹掉。登记口径：
 
     - 固定路径：``AUDIT_ACTIONS`` 里 method + path 全等；
-    - 动态族：``PUT|DELETE /rules/<一段>``、``POST /config/revisions/<一段>/rollback``，
-      用受限正则 ``fullmatch`` 整段匹配（不做 ``startswith`` 前缀猜测）。
+    - 动态族：``PUT|DELETE /rules/<数字 id>``、
+      ``POST /config/revisions/<64 位小写 hex>/rollback``，用受限正则 ``fullmatch``
+      整段匹配（不做 ``startswith`` 前缀猜测）。
 
-    其它一律 ``None``：`PUT /rules/7/extra`、`POST /config/revisions/x`（缺
-    ``/rollback``）、``/config/revisions/x/rollback/extra`` 都不算已登记。
+    其它一律 ``None``：`PUT /rules/7/extra`、`PUT /rules/foo`、
+    `POST /config/revisions/x`（缺 ``/rollback``）、`POST /config/revisions/foo/rollback`、
+    ``/config/revisions/x/rollback/extra`` 都不算已登记（参数形状与真实路由不一致，
+    这些请求根本没有可审计的对象）。
     """
 
     known = AUDIT_ACTIONS.get((method, path))
