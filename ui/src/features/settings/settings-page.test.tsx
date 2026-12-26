@@ -1,6 +1,6 @@
 import { screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import { SettingsPage } from "@/features/settings/settings-page"
 import { mockFetch } from "@/test/fetch-mock"
@@ -92,7 +92,8 @@ describe("SettingsPage", () => {
     expect(
       await screen.findByText("组件版本", { exact: true })
     ).toBeInTheDocument()
-    expect(screen.getByText("0.0.0-test · P0")).toBeInTheDocument()
+    // 版本查询落定前卡里是 skeleton：等 BFF 行出现再断言其余字段。
+    expect(await screen.findByText("0.0.0-test · P0")).toBeInTheDocument()
     // probe 版本在「probe」与「helper 看到的 probe 版本」两行各出现一次。
     expect(screen.getAllByText("v1.1.2-test")).toHaveLength(2)
     expect(screen.getByText("1.2.0-test")).toBeInTheDocument()
@@ -159,8 +160,7 @@ describe("SettingsPage", () => {
     const { queryClient } = renderWithProviders(<SettingsPage />, {
       route: "/settings",
     })
-    // 预置一份概览缓存：invalidateQueries 会把非活动 query 标成 invalidated。
-    queryClient.setQueryData(["overview"], { seeded: true })
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries")
     await screen.findByText("组件版本", { exact: true })
 
     const user = userEvent.setup()
@@ -173,9 +173,10 @@ describe("SettingsPage", () => {
       String(input).includes("/engines/zeek/check")
     )
     expect(call?.[1]?.method).toBe("POST")
-    // 成功后失效概览（引擎卡/统计卡都在 /overview 里）。
+    // 成功后失效概览（引擎卡/统计卡都在 /overview 里）；不断言 query 状态，
+    // 因为测试的 gcTime=0 会把无观察者的 query 立刻回收。
     await waitFor(() =>
-      expect(queryClient.getQueryState(["overview"])?.isInvalidated).toBe(true)
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["overview"] })
     )
   })
 
