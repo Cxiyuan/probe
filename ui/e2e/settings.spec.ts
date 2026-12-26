@@ -16,8 +16,10 @@ test.describe("设置闭环", () => {
     // helper 的升级动作未开启（T-41 未落地），connector 版本未暴露。
     await expect(page.getByText("upgrade_enabled=false")).toBeVisible()
     await expect(page.getByText("未暴露", { exact: true })).toBeVisible()
-    // 版本卡在首屏下方：先滚到可视区域再截图（页面滚动的是 AppShell 内层容器）。
-    await page.getByText("组件版本", { exact: true }).scrollIntoViewIfNeeded()
+    // 版本卡在首屏下方：滚到中间再截图（页面滚动的是 AppShell 内层容器）。
+    await page
+      .getByText("组件版本", { exact: true })
+      .evaluate((element) => element.scrollIntoView({ block: "center" }))
     await captureScreen(page, "05b-settings-version")
 
     await page
