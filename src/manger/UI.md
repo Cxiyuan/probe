@@ -188,8 +188,10 @@ MANGER_UI_DIR=/opt/probe-ui/ui
 
 ## CI
 
-`.github/workflows/ui.yml`（path filter `ui/**`）：repo hygiene → `npm ci` →
-lint → typecheck → vitest（jsdom 组件）→ Playwright e2e（六闭环，MSW）→ build →
-上传 `ui-dist` 与 `playwright-report`。另有 `openapi-contract` job：临时启动 BFF，
-`npm run sync:openapi` 重新生成 `src/api/schema.d.ts` 后 `git diff --exit-code`。
+`.github/workflows/ui.yml`（path filter `ui/**` 与 `src/manger/**`）：repo hygiene →
+`npm ci` → lint → typecheck → vitest（jsdom 组件）→ Playwright e2e（六闭环，MSW）→
+build → 上传 `ui-dist` 与 `playwright-report`。另有 `openapi-contract` job：临时启动
+BFF，`npm run sync:openapi` 重新生成 `src/api/schema.d.ts` 后 `git diff --exit-code`。
+BFF 端点/模型变更会让它红，schema 必须在同批 UI PR 里同步（W25 新增 `GET /version`
+即属此类：BFF PR 不改 `ui/`，`openapi-contract` 已知红，由下一个 UI PR 收敛）。
 与 `ci.yml`、`manger.yml`、`helper.yml` 相互独立。
