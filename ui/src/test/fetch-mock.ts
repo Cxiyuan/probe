@@ -48,10 +48,16 @@ export function mockFetch(routes: Record<string, MockRouteValue>) {
         headers.set("Content-Type", contentType)
       }
 
-      return new Response(
+      const response = new Response(
         result.rawBody === undefined ? JSON.stringify(result.body) : result.rawBody,
         { status: result.status ?? 200, headers }
       )
+      if (contentType === null) {
+        // Response 构造器会给字符串正文补默认 Content-Type（text/plain;charset=UTF-8），
+        // `null` 要真正删掉这个头，才能模拟网关丢了 Content-Type。
+        response.headers.delete("Content-Type")
+      }
+      return response
     }
   )
 
