@@ -1,0 +1,76 @@
+name: suricata-eve-outputs
+
+# SPK-02 (issue #63): E5-E8 EVE output experiments against the real pinned
+# Suricata 8.0.8 image.  The job is blocking on purpose: the conclusions in
+# src/suricata-eve/DESIGN.md must be reproducible from a green run, and there
+# is no continue-on-error anywhere in this workflow.
+#
+# Triggers are path-scoped (unlike ci.yml) so FEAT-06b/FEAT-07 work on ci.yml
+# does not collide with this file.
+
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - 'docker/suricata/**'
+      - '.github/workflows/suricata-eve-outputs.yml'
+  pull_request:
+    paths:
+      - 'docker/suricata/**'
+      - '.github/workflows/suricata-eve-outputs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: suricata-eve-outputs-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  eve-outputs:
+    name: eve-outputs (E5-E8, real 8.0.8 container)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Arch guard (linux/amd64)
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+      - name: Build probe-suricata image
+        run: |
+          set -euo pipefail
+          docker build -f docker/suricata/Dockerfile -t probe-suricata:ci .
+      - name: Run E5-E8 experiments
+        run: |
+          set -euo pipefail
+          work="${GITHUB_WORKSPACE}/.ci-suricata-eve-outputs"
+          sudo -E python3 docker/suricata/tests/eve_outputs.py "${work}" probe-suricata:ci
+      - name: Show measurements
+        if: always()
+        run: |
+          work="${GITHUB_WORKSPACE}/.ci-suricata-eve-outputs"
+          if [ -f "${work}/measurements.json" ]; then
+            cat "${work}/measurements.json"
+          fi
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: suricata-eve-outputs-artifacts
+          path: |
+            .ci-suricata-eve-outputs/measurements.json
+            .ci-suricata-eve-outputs/out/
+          if-no-files-found: warn
+      - name: Cleanup
+        if: always()
+        run: |
+          set +e
+          docker ps -aq --filter name=probe-suricata-eve- | xargs -r docker rm -f
+          for tiny in "${GITHUB_WORKSPACE}"/.ci-suricata-eve-outputs/*/log/tiny; do
+            [ -d "${tiny}" ] && sudo umount "${tiny}"
+          done
+          sudo rm -rf "${GITHUB_WORKSPACE}/.ci-suricata-eve-outputs"
