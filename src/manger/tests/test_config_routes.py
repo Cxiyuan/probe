@@ -1136,3 +1136,79 @@ def test_validate_leaves_non_object_json_to_probe(
     )
     assert response.status_code == 200, response.text
     assert fake_helper.params_of("config.validate_content") == [{"content": content}]
+
+
+# ---- QA P2：NaN/Infinity/超长整数不是合法 JSON，统一 400 invalid_draft ----
+
+_HUGE_INT = "9" * 5000
+
+
+@pytest.mark.parametrize(
+    ("content", "needle"),
+    [
+        ('{"capture": {"threshold": NaN}}', "NaN"),
+        ('{"capture": {"threshold": Infinity}}', "Infinity"),
+        ('{"capture": {"threshold": -Infinity}}', "Infinity"),
+        # 1e400 在 json.loads 里静默溢出成 inf：allow_nan=False 兜住。
+        ('{"capture": {"threshold": 1e400}}', "Out of range"),
+        # 超过 int 转换上限（默认 4300 位）：json.loads 抛 ValueError 而不是 JSONDecodeError。
+        # 不同 Python 版本的报错文本不同（"Exceeds the limit ..." / JSONDecodeError），
+        # 所以只锁「统一 400 invalid_draft + message 说清 JSON 不合法」。
+        (f'{{"capture": {{"limit": {_HUGE_INT}}}}}', "valid JSON"),
+    ],
+)
+def test_save_draft_rejects_non_json_numbers(
+    config_client: TestClient,
+    config_csrf: str,
+    config_app: FastAPI,
+    fake_helper: FakeHelper,
+    content: str,
+    needle: str,
+) -> None:
+    response = put_draft(config_client, config_csrf, content)
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["code"] == "invalid_draft"
+    assert needle in error["message"]
+    # 不落盘、不送 helper：非法 JSON 不能进草稿，也不能让 probe 去判。
+    assert state_of(config_app).store.count_drafts() == 0
+    assert fake_helper.calls("config.validate_content") == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"capture": {"threshold": NaN}}',
+        f'{{"capture": {{"limit": {_HUGE_INT}}}}}',
+    ],
+)
+def test_validate_rejects_non_json_numbers_by_content(
+    config_client: TestClient,
+    config_csrf: str,
+    fake_helper: FakeHelper,
+    content: str,
+) -> None:
+    """validate 的 inline content 同样走严格解析：不得 500，也不得把 NaN 送给 helper。"""
+
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"content": content},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "invalid_draft"
+    assert fake_helper.calls("config.validate_content") == []
+
+
+def test_validate_leaves_plain_syntax_errors_to_probe(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
+) -> None:
+    """语法错误仍归 probe 判（照常送 helper），本次只收紧「不可能合法」的数值。"""
+
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"content": "{not json"},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 200
+    assert len(fake_helper.calls("config.validate_content")) == 1

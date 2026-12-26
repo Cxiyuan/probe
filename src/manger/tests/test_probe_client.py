@@ -95,7 +95,9 @@ def test_non_json_body_is_summarized() -> None:
     assert result.body == {"raw": "plain text"}
 
 
-def test_broken_json_falls_back_to_raw() -> None:
+def test_broken_json_raises_probe_invalid_response() -> None:
+    """声明 JSON 却解析不出：502 probe_invalid_response，不再降级成 ``raw`` 当成功。"""
+
     client = _client(
         _sync_handler(
             httpx.Response(
@@ -105,11 +107,33 @@ def test_broken_json_falls_back_to_raw() -> None:
             )
         )
     )
+    with pytest.raises(ProbeError) as caught:
+        asyncio.run(client.call("GET", "/api/v1/health"))
+    assert caught.value.status_code == 502
+    assert caught.value.code == "probe_invalid_response"
+    # message 里不带上游正文（可能含敏感字段），只说清是哪个环节坏了。
+    assert "not valid JSON" in caught.value.message
+
+
+def test_json_content_type_with_charset_is_parsed() -> None:
+    """``application/json; charset=utf-8`` 也得当 JSON 解析（子串判定，不是全等）。"""
+
+    client = _client(
+        _sync_handler(
+            httpx.Response(
+                200,
+                content=b'{"status": "ok"}',
+                headers={"content-type": "application/json; charset=utf-8"},
+            )
+        )
+    )
     result = asyncio.run(client.call("GET", "/api/v1/health"))
-    assert result.body == {"raw": "{not json"}
+    assert result.body == {"status": "ok"}
 
 
-def test_response_body_is_bounded() -> None:
+def test_truncated_body_raises_probe_invalid_response() -> None:
+    """被 BFF 上限截断的正文是半截数据：不得伪装成 ``truncated`` 的成功响应。"""
+
     client = _client(
         _sync_handler(
             httpx.Response(
@@ -120,11 +144,29 @@ def test_response_body_is_bounded() -> None:
         ),
         max_body=1024,
     )
-    result = asyncio.run(client.call("GET", "/api/v1/health"))
-    body = result.body
-    assert isinstance(body, dict)
-    assert body["truncated"] is True
-    assert len(body["raw"]) == 1024
+    with pytest.raises(ProbeError) as caught:
+        asyncio.run(client.call("GET", "/api/v1/health"))
+    assert caught.value.status_code == 502
+    assert caught.value.code == "probe_invalid_response"
+    assert "truncated" in caught.value.message
+
+
+def test_truncated_text_body_also_raises() -> None:
+    """非 JSON content-type 被截断同样不可信：截断优先于 ``raw`` 降级。"""
+
+    client = _client(
+        _sync_handler(
+            httpx.Response(
+                200,
+                content=b"y" * 5000,
+                headers={"content-type": "text/plain"},
+            )
+        ),
+        max_body=1024,
+    )
+    with pytest.raises(ProbeError) as caught:
+        asyncio.run(client.call("GET", "/api/v1/health"))
+    assert caught.value.code == "probe_invalid_response"
 
 
 def test_concurrency_limit() -> None:

@@ -9,6 +9,7 @@ import stat
 import time
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -196,3 +197,70 @@ def test_run_maintenance_purges_expired_rows(
     # csrf 夹具建立的会话未过期，过期会话被清掉。
     assert state.store.count_sessions() == 1
     assert [key for key, _ in state.store.login_failures(0.0)] == ["login:new"]
+
+
+# ---- QA P1：口令轮换的原子性（换 hash + 清会话同一事务） ----
+
+
+def _session(index: int) -> SessionRow:
+    return SessionRow(
+        token_hash=f"hash-{index}",
+        csrf_token=f"csrf-{index}",
+        created_at=1,
+        expires_at=int(time.time()) + 600,
+        client_ip="127.0.0.1",
+    )
+
+
+def test_rotate_password_updates_hash_and_revokes_sessions(tmp_path: Path) -> None:
+    store = StateStore(str(tmp_path / "rotate.db"))
+    store.initialize()
+    store.set_password_hash("old-hash")
+    for index in range(3):
+        store.create_session(_session(index))
+
+    revoked = store.rotate_password("new-hash")
+
+    assert revoked == 3
+    assert store.password_hash() == "new-hash"
+    assert store.count_sessions() == 0
+
+
+def test_rotate_password_rolls_back_when_session_delete_fails(tmp_path: Path) -> None:
+    """失败注入：删会话那一步炸了 → 口令与旧会话都必须原样保留，不留半成品。"""
+
+    store = StateStore(str(tmp_path / "rotate-fail.db"))
+    store.initialize()
+    store.set_password_hash("old-hash")
+    store.create_session(_session(0))
+
+    conn = sqlite3.connect(store.path)
+    try:
+        conn.execute(
+            "CREATE TRIGGER no_session_delete BEFORE DELETE ON sessions "
+            "BEGIN SELECT RAISE(ABORT, 'injected session delete failure'); END"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(sqlite3.Error):
+        store.rotate_password("new-hash")
+
+    # 事务回滚：不会出现「口令已换、旧会话还活着」或「口令换了但没吊销」。
+    assert store.password_hash() == "old-hash"
+    assert store.count_sessions() == 1
+
+
+def test_count_and_stride_listing(tmp_path: Path) -> None:
+    store = StateStore(str(tmp_path / "stride.db"))
+    store.initialize()
+    for index in range(10):
+        store.insert_sample(index * 1000, f'{{"ts_ms": {index * 1000}}}')
+
+    assert store.count_samples_since(0) == 10
+    assert store.count_samples_since(5000) == 5
+    # stride=1 就是原来的顺序读取。
+    assert [ts for ts, _ in store.list_samples(0)] == [index * 1000 for index in range(10)]
+    # stride=4：第 0/4/8 条 + 末条（不静默丢尾部）。
+    assert [ts for ts, _ in store.list_samples(0, stride=4)] == [0, 4000, 8000, 9000]

@@ -274,6 +274,10 @@ class FakeProbe:
         self.next_id = 1
         # 默认回 contract-v1.5.0 的 health；用例可换成 LEGACY_HEALTH_PAYLOAD 验证兼容性。
         self.health_payload: dict[str, Any] = HEALTH_PAYLOAD
+        # 返回 200 + ``application/json`` 但正文不是 JSON（QA P1：截断/坏 JSON 不能当成功）。
+        self.invalid_json = False
+        # 覆盖 ``GET /api/v1/filters`` 的整个响应（QA P1：``rules`` 不是 list 时不得兜底空）。
+        self.filters_payload: dict[str, Any] | None = None
 
     def clear(self) -> None:
         self.requests.clear()
@@ -289,6 +293,12 @@ class FakeProbe:
         if self.down:
             raise httpx.ConnectError("probe is down", request=request)
         self.requests.append(request)
+        if self.invalid_json:
+            return httpx.Response(
+                200,
+                content=b'{"rules": [',
+                headers={"content-type": "application/json"},
+            )
         path = request.url.path
         if path == "/api/v1/health":
             return httpx.Response(200, json=self.health_payload)
@@ -313,6 +323,8 @@ class FakeProbe:
 
     def _filters(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
+            if self.filters_payload is not None:
+                return httpx.Response(200, json=self.filters_payload)
             return httpx.Response(
                 200,
                 json={"rules": list(self.rules.values()), "count": len(self.rules)},

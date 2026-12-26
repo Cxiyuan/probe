@@ -169,3 +169,72 @@ def test_overview_bad_since_ms(
     response = client.get(f"{API}/overview", params={"since_ms": value})
     assert response.status_code == 400
     assert response.json()["error"]["code"] == code
+
+
+# ---- QA P1：上游不可信响应 + 历史窗口降采样标识 ----
+
+
+def test_overview_marks_invalid_probe_response_unavailable(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """probe 回 200 但正文不是 JSON：概览仍是 200，但必须明确 available=false。"""
+
+    fake_probe.invalid_json = True
+    response = client.get(f"{API}/overview")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["probe"]["available"] is False
+    assert payload["probe"]["health"] is None
+    assert payload["probe"]["error"]["code"] == "probe_invalid_response"
+
+
+def test_stats_invalid_probe_response_is_502(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """透传端点同理：不可信响应是 502 probe_invalid_response，不是 200 + raw。"""
+
+    fake_probe.invalid_json = True
+    response = client.get(f"{API}/stats")
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "probe_invalid_response"
+
+
+def test_history_reports_sampling(
+    client: TestClient,
+    app: FastAPI,
+    csrf: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """超过上限时响应必须带 sampled/stride，count 只是返回条数（不是窗口真值）。"""
+
+    monkeypatch.setattr("manger.sampler.MAX_HISTORY_SAMPLES", 3)
+    sampler = state_of(app).sampler
+    now_ms = int(time.time() * 1000)
+    for index in range(10):
+        sampler.record(
+            build_sample(STATS_PAYLOAD, ENGINES_PAYLOAD, now_ms - (9 - index) * 1000)
+        )
+
+    response = client.get(f"{API}/stats/history", params={"window": "15m"})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["sampled"] is True
+    assert payload["stride"] == 4
+    assert payload["count"] == len(payload["samples"]) == 4
+    assert payload["retention_s"] == 86400
+    stamps = [sample["ts_ms"] for sample in payload["samples"]]
+    assert stamps == sorted(stamps)
+    assert stamps[0] == now_ms - 9000
+    assert stamps[-1] == now_ms
+
+
+def test_history_marks_not_sampled_when_small(
+    client: TestClient, app: FastAPI, csrf: str
+) -> None:
+    sampler = state_of(app).sampler
+    now_ms = int(time.time() * 1000)
+    sampler.record(build_sample(STATS_PAYLOAD, ENGINES_PAYLOAD, now_ms))
+
+    payload = client.get(f"{API}/stats/history", params={"window": "15m"}).json()
+    assert payload["sampled"] is False
+    assert payload["stride"] == 1
