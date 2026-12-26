@@ -106,9 +106,11 @@ M1_METADATA = {
         tls_not_before=None,
         tls_not_after=None,
         # app=Google on the TEST-NET server IP: nDPI's IP-list check flags
-        # NDPI_MISMATCHING_PROTOCOL_WITH_IP (bit 21). Only bit membership is
-        # asserted here; the exact mask/score/names are covered by the m2a
-        # self-signed certificate flow.
+        # NDPI_MISMATCHING_PROTOCOL_WITH_IP (bit 21). The frozen m1 fixture also
+        # uses option-less SYNs, which nDPI treats as a scanner fingerprint
+        # (NDPI_MALICIOUS_FINGERPRINT, bit 28). Only bit membership is asserted
+        # here; the exact mask/score/names are covered by the m2a self-signed
+        # certificate flow, whose SYN carries normal TCP options.
         risk_bits=[21],
     ),
     40002: {
@@ -161,8 +163,9 @@ M2A_METADATA = {
         "tls_not_after": 1704067200,
         "quic_version": None,
         # NDPI_TLS_SELFSIGNED_CERTIFICATE is bit 6. HIGH severity scores 100.
-        # The SAN matches the SNI and Cloudflare is not covered by nDPI's
-        # known-service/unknown-IP check, so no other risk bit applies.
+        # The SAN matches the SNI, Cloudflare is not covered by nDPI's
+        # known-service/unknown-IP check, and the SYN carries TCP options (so
+        # the scanner-fingerprint risk does not fire): no other risk bit applies.
         "risk": 64,
         "risk_score": 100,
         "risk_names": "Self-signed Cert",

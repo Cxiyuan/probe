@@ -134,19 +134,23 @@ def network_frame(writer, src_ip, dst_ip, protocol, payload, vlan=None,
     return ethernet_frame(src_ip, ip, ethertype, vlan=vlan, trailer=trailer)
 
 
-def tcp_segment(src_ip, dst_ip, sport, dport, seq, ack, flags, payload=b""):
+def tcp_segment(src_ip, dst_ip, sport, dport, seq, ack, flags, payload=b"",
+                options=b""):
+    if len(options) % 4:
+        raise ValueError("TCP options must be a multiple of 4 bytes")
+    data_offset = ((5 + len(options) // 4) << 4)
     tcp = struct.pack(
         "!HHIIBBHHH",
         sport,
         dport,
         seq & 0xFFFFFFFF,
         ack & 0xFFFFFFFF,
-        5 << 4,
+        data_offset,
         flags,
         65535,
         0,
         0,
-    ) + payload
+    ) + options + payload
     tcp_checksum = checksum(
         l4_pseudo_header(src_ip, dst_ip, 6, len(tcp)) + tcp
     )
@@ -155,8 +159,11 @@ def tcp_segment(src_ip, dst_ip, sport, dport, seq, ack, flags, payload=b""):
 
 
 def tcp_frame(writer, src_ip, dst_ip, sport, dport, seq, ack, flags,
-              payload=b"", vlan=None, ipv4_total_len=None, trailer=b""):
-    tcp = tcp_segment(src_ip, dst_ip, sport, dport, seq, ack, flags, payload)
+              payload=b"", vlan=None, ipv4_total_len=None, trailer=b"",
+              options=b""):
+    tcp = tcp_segment(
+        src_ip, dst_ip, sport, dport, seq, ack, flags, payload, options
+    )
     return network_frame(
         writer,
         src_ip,
@@ -216,7 +223,7 @@ def write_ipv4_fragments(writer, src_ip, dst_ip, protocol, payload,
 class TcpFlow:
     def __init__(self, writer, client_port, server_port, client_ip=CLIENT_IP,
                  server_ip=SERVER_IP, vlan=None, ipv4_total_len=None,
-                 trailer=b""):
+                 trailer=b"", syn_options=b""):
         self._writer = writer
         self._client_port = client_port
         self._server_port = server_port
@@ -225,11 +232,12 @@ class TcpFlow:
         self._vlan = vlan
         self._ipv4_total_len = ipv4_total_len
         self._trailer = trailer
+        self._syn_options = syn_options
         self._client_seq = 1000 + client_port
         self._server_seq = 5000 + server_port
 
     def _emit(self, from_client, flags, payload=b"", ack=None, seq=None,
-              advance=True):
+              advance=True, options=b""):
         if from_client:
             src_ip, dst_ip = self._client_ip, self._server_ip
             sport, dport = self._client_port, self._server_port
@@ -254,6 +262,7 @@ class TcpFlow:
             vlan=self._vlan,
             ipv4_total_len=self._ipv4_total_len,
             trailer=self._trailer,
+            options=options,
         )
         self._writer.write(frame)
 
@@ -266,9 +275,12 @@ class TcpFlow:
 
     def handshake(self, retransmit_syn=False):
         syn_seq = self._client_seq
-        self._emit(True, 0x02, ack=0)
+        self._emit(True, 0x02, ack=0, options=self._syn_options)
         if retransmit_syn:
-            self._emit(True, 0x02, ack=0, seq=syn_seq, advance=False)
+            self._emit(
+                True, 0x02, ack=0, seq=syn_seq, advance=False,
+                options=self._syn_options,
+            )
         self._emit(False, 0x12)
         self._emit(True, 0x10)
 
@@ -404,6 +416,18 @@ def tls_server_hello(tls13):
 # self-signed certificate, which keeps the assertion focused and deterministic.
 M2A_CERT_COMMON_NAME = "www.cloudflare.com"
 M2A_CERT_VALIDITY = (b"230101000000Z", b"240101000000Z")
+
+# A real client's SYN carries TCP options. Beyond realism, nDPI 6.0 flags a SYN
+# without options as a mass scanner (NDPI_MALICIOUS_FINGERPRINT, "Massive
+# scanner detected (probably zmap)"), which would add risk bit 28 to this flow
+# and drown out the self-signed-certificate assertion.
+M2A_SYN_OPTIONS = (
+    b"\x02\x04\x05\xb4"  # MSS 1460
+    b"\x04\x02"  # SACK permitted
+    b"\x08\x0a\x00\x00\x00\x00\x00\x00\x00\x00"  # timestamps (tsval/tsecr 0)
+    b"\x01"  # NOP
+    b"\x03\x03\x07"  # window scale 7
+)
 
 
 def der_length(length):
@@ -729,7 +753,7 @@ def write_m2a_metadata(writer):
     Kept in its own capture so the long-standing m1.pcap stays byte-for-byte
     identical: the writer e2e asserts exactly 31 envelopes from m1.pcap.
     """
-    cert_flow = TcpFlow(writer, 42001, 443)
+    cert_flow = TcpFlow(writer, 42001, 443, syn_options=M2A_SYN_OPTIONS)
     cert_flow.handshake()
     cert_flow.client_data(tls_client_hello(M2A_CERT_COMMON_NAME, tls13=False))
     cert_flow.server_data(tls_server_hello(tls13=False))

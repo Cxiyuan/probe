@@ -101,17 +101,21 @@ M2a 在 M1 五列之外增加可选列，回答三类问题：
 
 - `m1.pcap`：与改动前**逐字节相同**（本地用原脚本与现脚本生成后
   `cmp`/SHA-256 对比确认）。因此 writer e2e 的 “31 envelopes”（17 conn +
-  3 http + 2 dns + 7 ssl + 2 files）与五列断言保持不变。
+  3 http + 2 dns + 7 ssl + 2 files）与五列断言保持不变。注意：m1 的 TCP
+  SYN 不带选项，nDPI 6.0 会把它识别为扫描器指纹并加
+  `NDPI_MALICIOUS_FINGERPRINT`（bit 28）；m1 已冻结，故 M2a 对 m1 的 risk
+  断言只用“包含指定 bit”的语义，不锁定完整 mask。
 - `m2a.pcap`：单独一条 TLS 1.2 连接（客户端端口 42001，服务端 443），
   ClientHello（SNI `www.cloudflare.com`）→ ServerHello（cipher `0xC02F`）→
-  Certificate。证书是脚本用纯 Python 生成的 DER（结构可被 `openssl x509`
-  解析）：`C=US, O=ndpi-zeek, CN=www.cloudflare.com`，subject == issuer，
-  SAN `DNS:www.cloudflare.com`，有效期 2023-01-01–2024-01-01（pcap 时间为
-  1700000000，落在窗口内且不触发“过期/即将过期/有效期过长”）。选择
-  Cloudflare 而非 Google 作为 SNI：nDPI 6.0 对 Google/Apple/Microsoft/Meta
-  应用出现在非该厂商 IP 段时会加 `NDPI_MISMATCHING_PROTOCOL_WITH_IP`，而
-  Cloudflare 不在该检查内，这样 42001 的 risk 只来自自签证书，断言聚焦且
-  确定。
+  Certificate。SYN 带常规 TCP 选项（MSS/SACK/timestamp/window scale），
+  避免上述扫描器指纹风险，使 risk 只反映证书。证书是脚本用纯 Python
+  生成的 DER（结构可被 `openssl x509` 解析）：`C=US, O=ndpi-zeek,
+  CN=www.cloudflare.com`，subject == issuer，SAN `DNS:www.cloudflare.com`，
+  有效期 2023-01-01–2024-01-01（pcap 时间为 1700000000，落在窗口内且不
+  触发“过期/即将过期/有效期过长”）。选择 Cloudflare 而非 Google 作为
+  SNI：nDPI 6.0 对 Google/Apple/Microsoft/Meta 应用出现在非该厂商 IP 段时
+  会加 `NDPI_MISMATCHING_PROTOCOL_WITH_IP`，而 Cloudflare 不在该检查内，
+  这样 42001 的 risk 只来自自签证书，断言聚焦且确定。
 - `empty.pcap`：保持“插件可加载、空输入不崩溃”的冒烟路径。
 
 断言（`check_m1_pcap.py`）：
@@ -123,8 +127,8 @@ M2a 在 M1 五列之外增加可选列，回答三类问题：
 | m1 41003（无 SNI） | TLS 列存在且 `ndpi_sni=-`；risk 至少包含 bit 24（`TLS_MISSING_SNI`） |
 | m1 41005（DTLS） | `DTLSv1.2`，无 cipher/SNI |
 | m1 41006（QUIC v1 skeleton） | `ndpi_quic_version=V-1`，无 SNI/TLS 版本 |
-| m1 40001 | risk 至少包含 bit 21（`MISMATCHING_PROTOCOL_WITH_IP`：Google 应用 + TEST-NET 服务端 IP，nDPI 的 IP 段检查所致）；不断言完整 mask |
-| m2a 42001 | 五列 `TLS/Cloudflare/Web/DPI/F`；`TLSv1.2`、cipher、SNI；subject/issuer 均为 `C=US, O=ndpi-zeek, CN=www.cloudflare.com`；notBefore=`1672531200`、notAfter=`1704067200`；`ndpi_risk=64`（self-signed）、score=100、名称 `Self-signed Cert`、细节等于 subject |
+| m1 40001 | risk 至少包含 bit 21（`MISMATCHING_PROTOCOL_WITH_IP`：Google 应用 + TEST-NET 服务端 IP，nDPI 的 IP 段检查所致）；m1 的 SYN 无选项还会触发 bit 28（扫描器指纹），不断言完整 mask |
+| m2a 42001 | 五列 `TLS/Cloudflare/Web/DPI/F`；`TLSv1.2`、cipher、SNI；subject/issuer 均为 `C=US, O=ndpi-zeek, CN=www.cloudflare.com`；notBefore=`1672531200`、notAfter=`1704067200`；`ndpi_risk=64`（仅 self-signed；SYN 带 TCP 选项，无扫描器指纹）、score=100、名称 `Self-signed Cert`、细节等于 subject |
 
 所有行还会检查：新增列存在于 `#fields`；字符串 ≤512 字节且不含控制字符；
 risk/score/时间可解析为数字。M2a 套件的成功标记为
