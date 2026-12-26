@@ -17,11 +17,7 @@ from fastapi.testclient import TestClient
 from manger.app import create_app
 from manger.helper_client import MAX_REQUEST_FRAME_BYTES
 from manger.probe_client import ProbeClient
-from manger.routes.config import (
-    MAX_DRAFT_BYTES as MAX_DRAFT_LIMIT,
-    REDACTED_TOKEN,
-    REDACTED_TOKEN_MESSAGE,
-)
+from manger.routes import config as config_routes
 from manger.routes.deps import state_of
 from manger.settings import Settings
 from tests.conftest import ADMIN_PASSWORD, API, CONFIG_PAYLOAD, CSRF_HEADER, FakeProbe
@@ -409,7 +405,7 @@ def test_boundary_draft_passes_helper_frame_and_content_gates(
     把 MAX_DRAFT_BYTES 调大后正文在 helper 侧才被拒。
     """
 
-    assert MAX_DRAFT_BYTES == MAX_DRAFT_LIMIT
+    assert MAX_DRAFT_BYTES == config_routes.MAX_DRAFT_BYTES
     assert MAX_REQUEST_FRAME_BYTES - MAX_DRAFT_BYTES == 16 * 1024
     skeleton = json.dumps({"blob": ""}, indent=2, ensure_ascii=False)
     padding = MAX_DRAFT_BYTES - len(skeleton.encode("utf-8"))
@@ -1003,7 +999,7 @@ def test_helper_dropped_connection_maps_to_502(
 # 落库与调 helper 之前 400 invalid_draft。
 
 REDACTED_CONTENT = json.dumps(
-    {"capture": {"interface": "eth1"}, "api": {"token": REDACTED_TOKEN}}
+    {"capture": {"interface": "eth1"}, "api": {"token": config_routes.REDACTED_TOKEN}}
 )
 REAL_TOKEN_CONTENT = json.dumps(
     {"capture": {"interface": "eth1"}, "api": {"token": "real-token-value"}}
@@ -1029,7 +1025,7 @@ def assert_redacted_rejected(response: httpx.Response) -> None:
     assert response.status_code == 400
     error = response.json()["error"]
     assert error["code"] == "invalid_draft"
-    assert error["message"] == REDACTED_TOKEN_MESSAGE
+    assert error["message"] == config_routes.REDACTED_TOKEN_MESSAGE
     assert "<redacted>" in error["message"]
     # 消息必须给出下一步：重新输入真 token，或删掉这个字段。
     assert "re-enter the real token" in error["message"]
