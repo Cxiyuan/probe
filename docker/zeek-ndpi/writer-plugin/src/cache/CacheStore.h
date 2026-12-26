@@ -211,7 +211,7 @@ private:
                       std::uint64_t sequence, std::string& error);
     bool rotate_locked(std::string& error);
     bool make_room(std::size_t projected_bytes, std::string& error);
-    bool delete_segment(const SegmentMeta& meta, bool delivered, bool count_evicted,
+    bool delete_segment(SegmentMeta meta, bool delivered, bool count_evicted,
                         std::string& error);
     bool needs_space(std::size_t projected_bytes) const;
     std::uint64_t filesystem_free_bytes() const;

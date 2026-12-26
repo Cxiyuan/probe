@@ -1073,8 +1073,10 @@ std::uint64_t CacheStore::filesystem_free_bytes() const {
            static_cast<std::uint64_t>(info.f_frsize);
 }
 
-bool CacheStore::delete_segment(const SegmentMeta& meta, bool delivered, bool count_evicted,
+bool CacheStore::delete_segment(SegmentMeta meta, bool delivered, bool count_evicted,
                                 std::string& error) {
+    // meta is intentionally by value: callers may pass a reference into
+    // segments_, and this function erases that entry, which would dangle.
     const std::string path = segment_path(meta.id, false);
     if (!unlink_if_exists(path)) {
         error = "cannot delete segment " + path + ": " + std::strerror(errno);
