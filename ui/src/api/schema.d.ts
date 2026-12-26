@@ -506,6 +506,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ui/v1/version": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Version Info
+         * @description BFF/probe/helper 三方版本清单（会话必需，GET 免 CSRF）。
+         *
+         *     probe（``/api/v1/health``）与 helper（``version`` 动作）并行取；**任何一方失败都
+         *     仍是 200**：probe 不可达 → ``probe.reachable=false``，helper 不可用 →
+         *     ``helper.available=false``，各自带 ``error.code/message``。版本页不能因为对端掉线
+         *     而整页 5xx。connector 的版本 probe/helper 都还没暴露，固定 null + reason。
+         */
+        get: operations["version_info_api_ui_v1_version_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1245,6 +1270,80 @@ export interface components {
             msg: string;
             /** Error Type */
             type: string;
+        };
+        /**
+         * VersionBff
+         * @description ``GET /version`` 的 ``bff`` 段：BFF 自身版本/阶段/契约（无运行时长）。
+         */
+        VersionBff: {
+            /** Version */
+            version: string;
+            /** Phase */
+            phase: string;
+            /** Contract */
+            contract: string;
+        };
+        /**
+         * VersionConnector
+         * @description ``GET /version`` 的 ``connector`` 段：connector 版本尚未暴露，固定 null + 原因。
+         */
+        VersionConnector: {
+            /** Version */
+            version?: string | null;
+            /** Reason */
+            reason: string;
+        };
+        /**
+         * VersionHelper
+         * @description ``GET /version`` 的 ``helper`` 段：helper 的版本清单（helper ``version`` 动作）。
+         *
+         *     ``available=false``（socket 不在、超时、非法帧、helper 报错）时 ``version``/
+         *     ``probe_version``/``upgrade_enabled`` 为 null，``error`` 带 code/message。
+         *     ``probe_version`` 是 helper 跑 ``probe --version`` 的结果，查不到时也是 null，
+         *     但那时 helper 本身可用（``available=true``）。
+         */
+        VersionHelper: {
+            /** Available */
+            available: boolean;
+            /** Version */
+            version?: string | null;
+            /** Probe Version */
+            probe_version?: string | null;
+            /** Upgrade Enabled */
+            upgrade_enabled?: boolean | null;
+            /** Error */
+            error?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /**
+         * VersionProbe
+         * @description ``GET /version`` 的 ``probe`` 段：探针可达性与 health 里的版本/契约。
+         *
+         *     ``reachable=false`` 时 ``version``/``contract`` 为 null，``error`` 带 code/message；
+         *     探针不可达不算 5xx。
+         */
+        VersionProbe: {
+            /** Reachable */
+            reachable: boolean;
+            /** Version */
+            version?: string | null;
+            /** Contract */
+            contract?: string | null;
+            /** Error */
+            error?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /**
+         * VersionResponse
+         * @description ``GET /version``：BFF/probe/helper 三方版本；任何一方不可用仍是 200。
+         */
+        VersionResponse: {
+            bff: components["schemas"]["VersionBff"];
+            probe: components["schemas"]["VersionProbe"];
+            helper: components["schemas"]["VersionHelper"];
+            connector: components["schemas"]["VersionConnector"];
         };
     };
     responses: never;
@@ -2140,6 +2239,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SystemState"];
+                };
+            };
+        };
+    };
+    version_info_api_ui_v1_version_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionResponse"];
                 };
             };
         };
