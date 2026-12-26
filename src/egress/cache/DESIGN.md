@@ -1,8 +1,11 @@
 # SPK-04：Kafka 故障状态机 / connector 缓存 / 磁盘水位（WP0 草案）
 
-> 状态：WP0 设计草案，**实现细节未冻结**；行为决策以 ADR-0001 当前修订为准。
+> 状态：WP0 设计草案（§1–§10 行为决策已冻结）；**slice 1 实现已回填见 §11**。
 > 关联：issue #65 / ADR-0001 第 4.8、4.10.1b、4.10.2 节。
 > 约束：所有构建/测试走 GitHub Actions，本地不编译。
+> 本切片范围：Zeek writer 在 B 状态写加密磁盘缓存、connector 恢复后按序排空、
+> C 状态绝不写缓存、密钥不可用时降级。Suricata EVE reader、健康/指标接口、
+> combined watermark 具体数值、KEK 轮换、Kafka TLS/SASL 未实现（§11.8）。
 
 ## 1. 两个必须分开的状态
 
@@ -159,3 +162,168 @@ WP0 需给出：
 3. 缓存写入者：v1 由共享 egress cache writer 库写入；Zeek writer 与 Suricata EVE reader 复用同一实现，不引入独立 relay 进程。
 4. `event_id` 生成：见 OCSF 契约 §9（ULID/UUIDv7 待定），cache 只消费不生成。
 5. combined watermark 的具体数值/公式：WP0 按盘容量、写入速率、15 分钟 spool 估算实测，不改变“保 capture、spool 优先、cache 可丢”的顺序。
+
+## 11. slice 1 实现回填（Zeek writer B 缓存 + 排空）
+
+### 11.1 代码位置与构建约束
+
+- 实现在 `docker/zeek-ndpi/writer-plugin/src/cache/`：`CacheStore.{h,cc}`（分段/manifest/恢复/淘汰）
+  与 `Crypto.{h,cc}`（AES-256-GCM / SHA-256，OpenSSL EVP）。
+- **为什么不放在本目录**：Zeek 镜像构建上下文是 `docker/zeek-ndpi/`（`Dockerfile` 只 COPY
+  该目录），无法引用 `src/egress/cache/`。因此库先随 writer 插件构建，接口不依赖 Zeek，
+  仅有 C++17 + OpenSSL 依赖，可原样提取。
+- **提取为后续**：把上述四个文件迁到 `src/egress/cache/`（或独立 target：`probe_egress_cache`），
+  writer 插件通过构建参数/子模块引用；Suricata EVE reader 复用同一 target。属于构建结构调整，
+  不改变本文件的磁盘格式与行为，单列 PR。
+- writer 接入：`writer/UdsClient.{h,cc}`（发送线程内）、`writer/Config.{h,cc}`（可选配置项）。
+  `ProbeUdsWriter.cc` 未改：`DoFinish()` 已调用 `finish()`，`DoHeartbeat()` 调用
+  `emit_periodic_audit()`。
+- 测试：`docker/zeek-ndpi/tests/writer/{crypto_test.cc,cache_store_test.cc,uds_client_test.cc,
+  protocol_test.cc}`（ASan/UBSan 的 `writer-core`）与 `docker/zeek-ndpi/tests/writer_e2e.py`
+  （`writer-e2e` 真链路）。
+
+### 11.2 磁盘格式（已实现）
+
+每 stream 一个目录（默认 `/xbits/data/cache/kafka-logs-push/zeek/<stream>/`）：
+
+```
+<dir>/manifest                         原子文本 manifest
+<dir>/seg-<16位十进制 id>.open         正在追加（永不投递）
+<dir>/seg-<16位十进制 id>.seg          已提交（可投递）
+```
+
+- 段头 80 字节：`PROBCSEG`(8) + version u8=1 + flags u8=0 + `key_id`(8) + DEK 包装 nonce(12)
+  + u16 包装长度(=48) + 包装后的 DEK(48)。
+- 记录：u32 长度（=12 nonce + 密文 + 16 tag）+ nonce(12) + AES-256-GCM 封印的
+  `(u64 sequence, u64 observed_ms, u32 payload_len, payload)`；AAD = u64 段号。
+  `observed_ms` 取自 Zeek JSON 的 `ts`（缺失时为 0，不影响写入）。
+- `sequence` 由 cache 在 append 时按 stream 单调分配并持久化（不是 UDS 的 per-connection
+  `seq`）；manifest 记录 `first_sequence`/`last_sequence`、事件数、字节数、`oldest/newest_observed_ms`、
+  `key_id` 与整段 SHA-256。无 `event_id`（writer/缓存都不生成，connector 逐帧生成）。
+- 提交：`fsync(open)` → `close` → 计算 SHA-256 → `rename(.open → .seg)` → fsync 目录 →
+  写 manifest（tmp 0600 + fsync + rename + fsync 目录）。崩溃只可能留下：
+  `.open`（丢弃）、已 rename 但未入 manifest 的 `.seg`（按孤儿丢弃）、旧 manifest（tmp 被清理）。
+- 恢复：只信任 manifest 中“文件存在且大小精确匹配”的段；`.open` 删除并审计
+  `CACHE_DISCARD_OPEN`；无 manifest 条目的 `.seg` 删除并审计 `CACHE_DISCARD_ORPHAN`；
+  manifest 损坏则清空该 stream 目录重置并审计 `CACHE_MANIFEST_CORRUPT`（manifest 是唯一权威，
+  不投递不可信数据）。manifest 中 `state=delivered` 但文件尚在（崩溃在 unlink 前）的段
+  **不会重放**，`close()` 正常清理时删除。
+- `open` 段崩溃语义：直接丢弃，不投递、不计入已投递；进程正常 `DoFinish()`/析构时
+  `close()` 会先提交 open 段，因此优雅停机不丢已写入 open 段的事件。
+
+### 11.3 加密与密钥（已实现）
+
+- 每段随机 32 字节 DEK；KEK（32 字节）以 AES-256-GCM 包装 DEK，AAD 为 `key_id`；
+  `key_id = SHA-256(KEK) 前 8 字节`；段头与 manifest 都记录 `key_id`。
+- 每条记录随机 12 字节 nonce，AAD 为段号；密文与 tag 一并落盘。manifest 只存元数据，
+  不含 payload。段文件内不存在明文（e2e/单测用 marker 校验）。
+- KEK 来源：`CacheConfig.key_file`（默认 `/xbits/etc/probe/cache-key`），要求普通文件、
+  恰好 32 字节、无 world 权限位（`mode & 0007 == 0`，即 0600/0640 均可）、打开用 `O_NOFOLLOW`；
+  或仅测试用的 `injected_key`（不从 Zeek filter config 解析，避免密钥进脚本表/日志）。
+- 密钥缺失/长度错误/world 可读：`open()` 失败、`available=false`，审计
+  `CACHE_UNAVAILABLE reason=key`，**不写任何明文/段**；writer 降级为有界内存队列。
+- `key_id` 与已有 manifest 不一致（换错钥匙）：`available=false`，审计
+  `CACHE_UNAVAILABLE reason=key_mismatch`，**保留旧段不删除、不尝试用错钥匙解密**；
+  恢复正确 KEK 后可直接继续排空。
+- 目录 `0700`、manifest/段文件 `0600`（显式 fchmod，不受 umask 影响）。
+- **未实现**：active/previous 双 KEK 轮换、KMS 包装、按段重加密；`root:probe 0640` 的属主/属组
+  由部署负责（插件只做权限位检查，不 chown）。
+
+### 11.4 B/C 判定与写入（已实现）
+
+- **B（写缓存）触发**：数据 UDS 连接失败/断开且未收到 `KAFKA_UNAVAILABLE`，含
+  `CONNECTOR_STOPPING`、`INTERNAL`、`PROTOCOL` 错误帧后的断链。每 episode 审计一次
+  `CLASSIFIED_B trigger=<connection_lost|connect_failed|connector_stopping|...>
+  control=<A|C|unknown> <cache 字段>`。B 期间内存队列按批（≤64）在锁外加密落盘；队列排空即
+  `commit_open()`，使事件在进程崩溃前可投递。
+- **C（绝不写缓存）**：收到数据面 `KAFKA_UNAVAILABLE` 即 C（权威，优先级最高）；清空内存队列、
+  丢弃新事件、审计 `kafka_unavailable` / `c_state_drop_new`，不触碰缓存。C 中即使还有
+  已提交段也不排空、不标记投递；等状态文件恢复 A 后重新连接再排空。
+- **B 期间的新鲜控制 C**：数据连接已断、未收到错误帧时，读取状态文件（`state_max_age_ms`
+  内为新鲜）；新鲜 C 则完全不写缓存，保留有界内存队列并审计
+  `CACHE_SUPPRESSED_CONTROL_C`；状态回到 A/unknown 后审计 `CACHE_CONTROL_C_CLEARED` 并恢复缓存。
+  过期/缺失状态视为 unknown，按 B 缓存（用户 2026-12-25 已接受该不可判定窗口）。
+- **排空顺序**：重连后先把最旧的 committed 段加载到内存并逐条发送（段内按持久化 sequence
+  递增），全部 ACK 后用累计 ACK 映射删除该段，再加载下一段；**同一连接上缓存段全部排空后才发送
+  新事件**（不并行直写），以保证首次投递顺序。允许重复：断链重发未 ACK 的记录（段保持
+  undelivered，重连后从首个未 ACK 记录继续）。排空失败（load/mark_delivered 失败）保留段并
+  重试，审计 `CACHE_DRAIN_FAILED`（1s 限频）；不会为了重试而删除段。
+- **关闭**：`finish()` 只有在“最后分类为 B + 缓存可用 + 非控制 C”时把内存残留追加到缓存并
+  审计 `CACHE_FINISH_FLUSH`；A 或 C 一律丢弃（计入 `dropped_finish`）。已提交段留在磁盘，
+  下次启动 `CACHE_RECOVERED` + 排空。
+- **缓存不可用**（KEK/磁盘/权限）：`CACHE_DEGRADED`（60s 限频）+ `CACHE_UNAVAILABLE`（一次），
+  每 30s 重开一次；B 降级为有界内存队列 + drop-new，绝不阻塞 capture、绝不崩溃。
+- **与冻结设计 §1.1 的差异（记录在案）**：
+  1. 未实现“数据 UDS 仍可写 + 新鲜控制 C → 停写 + CONNECTOR_CONTRACT_VIOLATION”。连接正常时
+     writer 不轮询状态文件，仍以数据面 `KAFKA_UNAVAILABLE` 作为唯一 C 入口（与 #114 一致）；
+     控制面新鲜 C 只在已经处于 B（断链）时用于抑制缓存。connector 先发错误帧的契约由 F10/e2e 覆盖。
+  2. 未单独发 `STATE_UNKNOWN` / `CONTROL_PLANE_DEGRADED`：未知态直接按 B，`CLASSIFIED_B` 的
+     `control=unknown` 字段承载同一信息（F11 用重命名后的事件验收）。
+  3. 控制 UDS（`connector.ctl`）未实现；只用状态文件 + 数据面错误帧。
+
+### 11.5 淘汰与磁盘预算（已实现）
+
+- 正常清理：`mark_delivered()` 先持久化 `delivered` 再 unlink 文件与 manifest 条目；unlink 失败
+  保留 `delivered` 状态，`close()`/恢复时再清理（`CACHE_REAP_DELIVERED_FAILED` 审计）。
+- 空间不足（`total + open + projected > cache_max_bytes` 或低于 `min_free_bytes` 的 statvfs 余量）：
+  1. 先删最旧的 `delivered` 段（只有崩溃残留才会存在）；
+  2. 再按段号淘汰最旧的 `committed + undelivered` 段，逐段审计 `CACHE_EVICT_UNDELIVERED`
+     （segment/events/bytes/oldest_observed_ms/累计淘汰数）；
+  3. 只剩 `open` 段仍不够：停止写入、丢弃新事件，store 审计 `CACHE_DROP_NEW reason=no_space`
+     （1/1024 限频），writer 追加 `CACHE_DROP_NEW dropped=<n>`（1/64 限频）；
+  4. **永不删除 `open` 段，永不反压 capture**；`open` 段本身超过预算时也只能丢弃后续新事件，
+     直到 `commit_open()` 把它变成可淘汰的 committed 段。
+- 预算默认值（provisional）：每 stream `max_bytes=64 MiB`（可配 1 MiB–4 GiB）、
+  `segment_bytes=1 MiB`（4 KiB–16 MiB）、`segment_events=4096`、`min_free_bytes=64 MiB`。
+- **未实现**：整盘 20% combined watermark、与 pcap spool 的同盘协调/优先级、按盘而非按 stream
+  的预算。数值仍是 WP0 工作；本切片只保证单 stream 有界与淘汰顺序（F6）。
+
+### 11.6 审计事件（已实现）
+
+- B/C：`CLASSIFIED_B`（每 episode 一次，含 trigger/control/cache 字段）、
+  `CACHE_SUPPRESSED_CONTROL_C`、`CACHE_CONTROL_C_CLEARED`，以及既有
+  `kafka_unavailable`、`kafka_recovered`、`connector_stopping`、`disconnect`、`connect_failed`。
+- 缓存生命周期：store 级 `CACHE_OPEN`，writer 级 `CACHE_OPENED`、`CACHE_RECOVERED`、`CACHE_DEGRADED`（60s 限频）、
+  `CACHE_UNAVAILABLE`（每 store 实例一次）、`CACHE_STORED`（1s 限频）、
+  `CACHE_FINISH_FLUSH`、`CACHE_COMMIT_FAILED`、`CACHE_MANIFEST_WRITE_FAILED`。
+- 排空：`CACHE_DRAIN_START`、`CACHE_DRAIN_PROGRESS`（每段）、`CACHE_DRAIN_COMPLETE`（每 episode）、
+  `CACHE_DRAIN_FAILED`（1s 限频）、`CACHE_DRAIN_ABORT`。
+- 完整性/淘汰：`CACHE_SEGMENT_DELIVERED`（每段）、`CACHE_EVICT_UNDELIVERED`（每段）、
+  `CACHE_DROP_NEW`（store 1/1024，writer 1/64）、`CACHE_DISCARD_OPEN`、`CACHE_DISCARD_ORPHAN`、
+  `CACHE_MANIFEST_CORRUPT`、`CACHE_SEGMENT_MISSING`、`CACHE_CORRUPT_SEGMENT`。
+- `stats`/`final`/`CLASSIFIED_B` 行内含 cache 字节/事件/最旧 `observed_at`/淘汰/丢弃/排空计数。
+- **未实现**：健康接口/指标端点（BFF 可用的 `cache_unavailable` 字段）。当前只能从审计日志解释，
+  健康/统计暴露单列后续。
+
+### 11.7 测试与 F1–F15 覆盖
+
+CI：`zeek-writer`（writer-core ASan/UBSan + writer-e2e）、`zeek-ndpi`、`ci`；运行链接见 PR 描述。
+
+| 编号 | 本切片覆盖 | 证据（单测/ e2e） |
+| --- | --- | --- |
+| F1 | 是 | `client_healthy_connection_does_not_write_the_cache`；正常连接 ACK 后无 append/段 |
+| F2 | 是 | `client_b_connect_failure_caches_and_drains_in_order`、`client_disconnect_caches_unacked_and_restart_drains`；e2e connector stop → `CLASSIFIED_B`/`CACHE_STORED` + `.seg` 文件 |
+| F3 | 是 | 同上 + `CACHE_DRAIN_START/COMPLETE`、段删除、seq 连续；e2e 重启后 `check_contiguous` + 首投递有序 |
+| F4 | 是 | `client_c_state_never_writes_the_cache`；e2e C 窗口 sink 不变、无新段、无 `CACHE_STORED`/`CACHE_DRAIN_*` |
+| F5 | 否（connector 侧 3 次/30s 自动拉起） | 不在本切片；e2e 只验证状态文件恢复 A 后 writer 继续 |
+| F6 | 是 | `cache_evicts_oldest_undelivered_under_pressure`、`cache_eviction_deletes_delivered_segments_before_undelivered`、`cache_never_deletes_the_open_segment_and_drops_new` |
+| F7 | 部分 | 密钥/相对路径/淘汰失败 → unavailable 有测试；只读目录/ENOSPC 注入未做 |
+| F8 | 是 | `cache_discards_open_segment_on_crash`、`cache_manifest_corruption_resets_the_directory`、`cache_append_commit_recover_and_deliver`、`cache_reaps_delivered_segments_left_by_a_crash` |
+| F9 | 否（同盘 spool 挤占） | 依赖 spool/watermark，未实现 |
+| F10 | 部分 | e2e C：connector 先置 C 再回 `KAFKA_UNAVAILABLE`，writer 不写缓存；单测 C 未同时构造新鲜控制 C |
+| F11 | 是（审计名调整） | `client_stale_control_c_does_not_suppress_cache`：过期 C → B，`CLASSIFIED_B control=unknown` |
+| F12 | 否 | 连接正常时不轮询控制面；`CONTROL_PLANE_DEGRADED` 未实现（§11.4 差异 1/2） |
+| F13 | 是 | `client_c_state_never_writes_the_cache`：无状态文件时错误帧仍判 C；e2e C 同理 |
+| F14 | 是 | `client_connector_stopping_caches_the_unacked_frame`；e2e connector stop |
+| F15 | 是 | `cache_key_missing_wrong_size_or_public_fails_closed`、`cache_wrong_key_detected_without_deleting_segments`、`cache_segments_are_encrypted_and_tamper_is_detected`、`client_cache_unavailable_degrades_to_the_memory_queue`、`client_cache_unavailable_bounded_queue_drops_new` |
+
+### 11.8 后续（本切片明确不做）
+
+1. 缓存库提取到 `src/egress/cache/`，writer 与 Suricata reader 共用（§11.1）。
+2. Suricata EVE alert 缓存与排空（同一库；本 PR 不含）。
+3. 健康/指标接口：`cache_unavailable`、缓存字节/事件/最旧时间/排空进度（§7）；当前仅审计。
+4. combined watermark 具体数值、与 pcap spool 的同盘预算/降级顺序（F9）。
+5. KEK 轮换（active/previous、按段重加密）、KMS；属主/属组 `probe:probe`、`root:probe 0640` 部署化。
+6. Kafka TLS/SASL/ACL/retention（connector 侧；e2e 目前仍是 mock Kafka 明文）。
+7. F5 自动恢复阈值（3 次/30s）与 F12 控制面降级直写判定。
+8. 只读目录/ENOSPC 故障注入（F7 完整化）与缓存 reopen 丢弃旧 open 尾部的显式测试。

@@ -1,10 +1,13 @@
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "test_support.h"
@@ -19,6 +22,52 @@ using probe::writer::UdsClientConfig;
 std::string payload(int value) {
     return "{\"n\":" + std::to_string(value) + "}";
 }
+
+// Lists the segment files (seg-*.open / seg-*.seg) of a cache stream dir.
+std::vector<std::string> cache_segments(const std::string& directory,
+                                        bool open_only = false) {
+    std::vector<std::string> names;
+    std::error_code error;
+    std::filesystem::directory_iterator it(directory, error);
+    if (error) {
+        return names;
+    }
+    const std::filesystem::directory_iterator end;
+    while (it != end) {
+        const std::string name = it->path().filename().string();
+        if (name.rfind("seg-", 0) == 0) {
+            const bool is_open =
+                name.size() >= 5 &&
+                name.compare(name.size() - 5, 5, ".open") == 0;
+            if (!open_only || is_open) {
+                names.push_back(name);
+            }
+        }
+        it.increment(error);
+        if (error) {
+            break;
+        }
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+class DeliveryLog {
+public:
+    void add(const std::string& payload) {
+        std::lock_guard<std::mutex> lock(mu_);
+        payloads_.push_back(payload);
+    }
+
+    std::vector<std::string> snapshot() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return payloads_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::vector<std::string> payloads_;
+};
 
 void write_state_file(const std::string& path, const std::string& state) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -44,6 +93,9 @@ public:
         config_.state_poll_ms = 20;
         config_.flush_timeout_ms = 300;
         config_.audit_interval_ms = 0;
+        // SPK-04: keep the memory-only behavior (the pre-cache contract) for
+        // the existing tests; cache scenarios call enable_cache() explicitly.
+        config_.cache_enabled = false;
     }
 
     ~Harness() {
@@ -54,6 +106,28 @@ public:
 
     Harness(const Harness&) = delete;
     Harness& operator=(const Harness&) = delete;
+
+    // Enables the SPK-04 disk cache under a per-test directory with an
+    // injected 32-byte KEK. Must be called before start().
+    static constexpr const char* kTestKek =
+        "0123456789abcdef0123456789abcdef";
+
+    void enable_cache(const std::string& root, const std::string& kek = kTestKek) {
+        config_.cache_enabled = true;
+        config_.cache_root = root;
+        config_.cache_key_file = root + "/does-not-exist.key";
+        config_.cache_kek = kek;
+        config_.cache_max_bytes = 4U * 1024U * 1024U;
+        config_.cache_segment_bytes = 64U * 1024U;
+        config_.cache_segment_events = 1000;
+        config_.cache_min_free_bytes = 0;
+        config_.cache_state_check_ms = 20;
+        config_.state_max_age_ms = 3000;
+    }
+
+    std::string cache_stream_dir() const {
+        return config_.cache_root + "/zeek/" + config_.stream;
+    }
 
     void start() {
         std::string error;
@@ -760,6 +834,464 @@ TEST_CASE(client_enqueue_not_blocked_by_state_stat) {
     test::require(!server.has_error(), server.error_text());
     test::require(harness.audit_contains("kafka_unavailable"),
                   "KAFKA_UNAVAILABLE audit missing");
+}
+
+TEST_CASE(client_healthy_connection_does_not_write_the_cache) {
+    const std::string p1 = payload(1);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string cache_root = dir.path() + "/cache";
+
+    test::FakeServer server(path, [p1](int fd, std::size_t index) {
+        test::require_eq(index, std::size_t{0}, "unexpected connection");
+        const test::Request request = test::read_request(fd);
+        test::require_eq(request.payload, p1, "healthy payload");
+        test::send_ack(fd, request.seq, 1);
+        test::drain_connection(fd);
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.enable_cache(cache_root);
+    harness.start();
+    test::require(harness.stats().cache_available, "cache must be available");
+    test::wait_for([&] { return harness.audit_contains("event=CACHE_OPENED"); }, 3000,
+                   "cache open audit in A");
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 3000,
+                   "healthy ack");
+    test::sleep_ms(100);
+    test::require_eq(harness.stats().cache_appended_events, std::uint64_t{0},
+                     "A must never append to the cache");
+    test::require_eq(harness.stats().classified_b_events, std::uint64_t{0},
+                     "A must not be classified as B");
+    test::require(cache_segments(harness.cache_stream_dir()).empty(),
+                  "A must not create cache segments");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(harness.stats().cache_appended_events == 0,
+                  "shutdown in A must not flush to the cache");
+}
+
+TEST_CASE(client_b_connect_failure_caches_and_drains_in_order) {
+    const std::string p1 = payload(1);
+    const std::string p2 = payload(2);
+    const std::string p3 = payload(3);
+    const std::string p4 = payload(4);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string cache_root = dir.path() + "/cache";
+
+    Harness harness(path);
+    harness.enable_cache(cache_root);
+    harness.config_.reconnect_initial_ms = 20;
+    harness.config_.reconnect_max_ms = 40;
+    harness.start();
+
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::require(harness.enqueue(p2), "enqueue p2");
+    test::require(harness.enqueue(p3), "enqueue p3");
+    // No listener yet: every connect fails, so B must move the frames to disk.
+    test::wait_for(
+        [&] {
+            const ClientStats stats = harness.stats();
+            return stats.cache_undelivered_events >= 3 && !stats.connected;
+        },
+        8000, "B frames committed to the cache");
+    test::require(harness.stats().classified_b_events >= 1,
+                  "CLASSIFIED_B was not counted");
+    test::require(!cache_segments(harness.cache_stream_dir()).empty(),
+                  "no cache segment file was created");
+    // Audits are flushed when the sender loop regains control (after the
+    // reconnect backoff), so wait instead of asserting immediately.
+    test::wait_for([&] { return harness.audit_contains("event=CLASSIFIED_B"); },
+                   3000, "CLASSIFIED_B audit missing");
+    test::wait_for([&] { return harness.audit_contains("event=CACHE_STORED"); }, 3000,
+                   "CACHE_STORED audit missing");
+    const std::uint64_t appended_before_connect =
+        harness.stats().cache_appended_events;
+
+    DeliveryLog deliveries;
+    test::FakeServer server(path, [&](int fd, std::size_t index) {
+        test::require_eq(index, std::size_t{0}, "unexpected connection");
+        for (int i = 0; i < 3; ++i) {
+            const test::Request request = test::read_request(fd);
+            deliveries.add(request.payload);
+            test::send_ack(fd, request.seq, 7);
+        }
+        const test::Request last = test::read_request(fd);
+        deliveries.add(last.payload);
+        test::send_ack(fd, last.seq, 7);
+        test::drain_connection(fd);
+    });
+    server.start();
+
+    test::wait_for(
+        [&] { return harness.audit_contains("event=CACHE_DRAIN_COMPLETE"); }, 8000,
+        "cache drain completion");
+    test::require(harness.stats().cache_drain_records >= 3,
+                  "drained record counter");
+    test::require(harness.stats().cache_appended_events == appended_before_connect,
+                  "drained records must not be appended to the cache again");
+    test::require(harness.audit_contains("event=CACHE_DRAIN_START"),
+                  "CACHE_DRAIN_START audit missing");
+
+    // New frames enqueued after the drain must still reach the connector.
+    test::require(harness.enqueue(p4), "enqueue p4 after the drain");
+    test::wait_for([&] { return harness.stats().acked_frames >= 4; }, 5000,
+                   "ack after drain");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+
+    const std::vector<std::string> seen = deliveries.snapshot();
+    test::require_eq(seen.size(), std::size_t{4}, "delivered payload count");
+    test::require_eq(seen[0], p1, "delivery order p1");
+    test::require_eq(seen[1], p2, "delivery order p2");
+    test::require_eq(seen[2], p3, "delivery order p3");
+    test::require_eq(seen[3], p4, "delivery order p4");
+    test::wait_for([&] { return cache_segments(harness.cache_stream_dir()).empty(); },
+                   3000, "delivered segments removed");
+}
+
+TEST_CASE(client_disconnect_caches_unacked_and_restart_drains) {
+    const std::string p1 = payload(1);
+    const std::string p2 = payload(2);
+    const std::string p3 = payload(3);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string cache_root = dir.path() + "/cache";
+
+    DeliveryLog deliveries;
+    test::FakeServer server(path, [&](int fd, std::size_t index) {
+        if (index != 0) {
+            // A reconnect from the first writer (slow CI) must neither error
+            // nor consume the restart's drain: close it without reading.
+            return;
+        }
+        const test::Request first = test::read_request(fd);
+        test::require_eq(first.payload, p1, "first payload");
+        test::send_ack(fd, first.seq, 1);
+        const test::Request second = test::read_request(fd);
+        test::require_eq(second.payload, p2, "second payload");
+        // Close without ACK: the connector crashed, the writer is in B.
+    });
+    server.start();
+
+    {
+        Harness harness(path);
+        harness.enable_cache(cache_root);
+        // Keep the first writer in B for the whole test: the restart below
+        // owns the drain.
+        harness.config_.reconnect_initial_ms = 5000;
+        harness.config_.reconnect_max_ms = 5000;
+        harness.start();
+        test::require(harness.enqueue(p1), "enqueue p1");
+        test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 3000,
+                       "first ack");
+        test::require(harness.enqueue(p2), "enqueue p2");
+        test::require(harness.enqueue(p3), "enqueue p3");
+        test::wait_for(
+            [&] { return harness.stats().cache_undelivered_events >= 2; }, 8000,
+            "unacked frames committed to the cache");
+        test::wait_for(
+            [&] { return harness.stats().classified_b_events >= 1; }, 3000,
+            "B classification");
+        test::require(harness.stats().cache_appended_events >= 2,
+                      "the unacked frames were not cached");
+        // The reconnect backoff is 5s, so buffered audits only reach the sink
+        // at shutdown; finish() flushes them.
+        harness.finish();
+        test::require(harness.audit_contains("event=CLASSIFIED_B"),
+                      "CLASSIFIED_B audit missing");
+        test::require(harness.audit_contains("event=CACHE_STORED"),
+                      "CACHE_STORED audit missing");
+    }
+    test::require(!server.has_error(), server.error_text());
+    // Stop the first listener before the restart so a late reconnect attempt
+    // from the first writer cannot race with the drain connection.
+    server.stop();
+    test::require(!cache_segments(cache_root + "/zeek/conn").empty(),
+                  "committed cache must survive the writer restart");
+
+    test::FakeServer restart_server(path, [&](int fd, std::size_t index) {
+        test::require_eq(index, std::size_t{0}, "unexpected connection");
+        for (int i = 0; i < 2; ++i) {
+            const test::Request request = test::read_request(fd);
+            deliveries.add(request.payload);
+            test::send_ack(fd, request.seq, 2);
+        }
+        test::drain_connection(fd);
+    });
+    restart_server.start();
+
+    Harness harness(path);
+    harness.enable_cache(cache_root);
+    harness.config_.reconnect_initial_ms = 10;
+    harness.config_.reconnect_max_ms = 20;
+    harness.start();
+    test::wait_for([&] { return harness.audit_contains("event=CACHE_RECOVERED"); }, 3000,
+                   "CACHE_RECOVERED audit");
+    test::wait_for(
+        [&] { return harness.audit_contains("event=CACHE_DRAIN_COMPLETE"); }, 8000,
+        "restart drain completion");
+    test::require(harness.stats().cache_drain_records >= 2,
+                  "drained records after restart");
+    harness.finish();
+    test::require(!restart_server.has_error(), restart_server.error_text());
+
+    const std::vector<std::string> seen = deliveries.snapshot();
+    test::require_eq(seen.size(), std::size_t{2}, "recovered payload count");
+    test::require_eq(seen[0], p2, "recovered payload order p2");
+    test::require_eq(seen[1], p3, "recovered payload order p3");
+    test::wait_for([&] { return cache_segments(cache_root + "/zeek/conn").empty(); },
+                   3000, "recovered segments removed after delivery");
+}
+
+TEST_CASE(client_c_state_never_writes_the_cache) {
+    const std::string p1 = payload(1);
+    const std::string p2 = payload(2);
+    const std::string p3 = payload(3);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string cache_root = dir.path() + "/cache";
+
+    test::FakeServer server(path, [p1, p2](int fd, std::size_t index) {
+        test::require_eq(index, std::size_t{0}, "unexpected connection");
+        const test::Request first = test::read_request(fd);
+        test::require_eq(first.payload, p1, "first payload");
+        test::send_ack(fd, first.seq, 1);
+        const test::Request second = test::read_request(fd);
+        test::require_eq(second.payload, p2, "second payload");
+        test::send_error(fd, second.seq, 1, test::kKafkaUnavailable, "kafka down");
+        test::drain_connection(fd);
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.enable_cache(cache_root);
+    harness.start();
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 3000,
+                   "first ack");
+    test::require(harness.enqueue(p2), "enqueue p2");
+    test::wait_for([&] { return harness.stats().kafka_unavailable; }, 3000,
+                   "C state");
+    test::require(!harness.enqueue(p3), "C must drop new records");
+    test::wait_for([&] { return harness.stats().dropped_c_state >= 2; }, 2000,
+                   "C drop counter");
+    test::sleep_ms(100);
+
+    test::require_eq(harness.stats().cache_appended_events, std::uint64_t{0},
+                     "C must never append to the cache");
+    test::require(cache_segments(harness.cache_stream_dir()).empty(),
+                  "C must not create cache segments");
+    test::require(!harness.audit_contains("event=CACHE_STORED"),
+                  "C must not audit CACHE_STORED");
+    test::require(!harness.audit_contains("event=CACHE_DRAIN_START"),
+                  "C must not drain the cache");
+
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    test::require(cache_segments(harness.cache_stream_dir()).empty(),
+                  "flushing at shutdown must not write the cache in C");
+    test::require_eq(harness.stats().cache_appended_events, std::uint64_t{0},
+                     "no cache append during shutdown in C");
+}
+
+TEST_CASE(client_connector_stopping_caches_the_unacked_frame) {
+    const std::string p1 = payload(1);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string cache_root = dir.path() + "/cache";
+
+    test::FakeServer server(path, [p1](int fd, std::size_t index) {
+        test::require_eq(index, std::size_t{0}, "unexpected connection");
+        const test::Request request = test::read_request(fd);
+        test::require_eq(request.payload, p1, "stopping payload");
+        test::send_error(fd, request.seq, 1, test::kConnectorStopping, "stopping");
+        test::drain_connection(fd);
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.enable_cache(cache_root);
+    harness.config_.reconnect_initial_ms = 5000;
+    harness.config_.reconnect_max_ms = 5000;
+    harness.start();
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for(
+        [&] { return harness.stats().cache_undelivered_events >= 1; }, 8000,
+        "CONNECTOR_STOPPING frame committed to the cache");
+    const ClientStats stats = harness.stats();
+    test::require_eq(stats.kafka_unavailable, false,
+                     "CONNECTOR_STOPPING is B, not C");
+    test::require(stats.connector_stopping_events >= 1, "stopping event not counted");
+    test::require(stats.classified_b_events >= 1, "B classification not counted");
+    // Reconnect backoff is 5s; finish() flushes the buffered audits.
+    harness.finish();
+    test::require(harness.audit_contains("event=CLASSIFIED_B"),
+                  "CLASSIFIED_B audit missing");
+    test::require(!server.has_error(), server.error_text());
+    test::require_eq(cache_segments(harness.cache_stream_dir()).size(), std::size_t{1},
+                     "the unacked frame must stay in the cache for the next start");
+    test::require(harness.stats().cache_delivered_events == 0,
+                  "nothing was delivered, so nothing may be marked delivered");
+}
+
+TEST_CASE(client_cache_unavailable_degrades_to_the_memory_queue) {
+    const std::string p1 = payload(1);
+    const std::string p2 = payload(2);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string cache_root = dir.path() + "/cache";
+
+    DeliveryLog deliveries;
+    test::FakeServer server(path, [&](int fd, std::size_t index) {
+        if (index == 0) {
+            const test::Request first = test::read_request(fd);
+            test::require_eq(first.payload, p1, "first payload");
+            test::send_ack(fd, first.seq, 1);
+            const test::Request second = test::read_request(fd);
+            test::require_eq(second.payload, p2, "second payload");
+            return;  // close without ACK: B, but the cache is unavailable
+        }
+        if (index == 1) {
+            const test::Request request = test::read_request(fd);
+            deliveries.add(request.payload);
+            test::send_ack(fd, request.seq, 2);
+            test::drain_connection(fd);
+            return;
+        }
+        test::require(false, "unexpected connection");
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.enable_cache(cache_root);
+    harness.config_.cache_kek.clear();
+    harness.config_.cache_key_file = dir.path() + "/missing.key";
+    harness.config_.reconnect_initial_ms = 10;
+    harness.config_.reconnect_max_ms = 20;
+    harness.start();
+    test::require(!harness.stats().cache_available,
+                  "missing KEK must disable the cache");
+    test::wait_for([&] { return harness.audit_contains("event=CACHE_DEGRADED"); }, 3000,
+                   "CACHE_DEGRADED audit");
+
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 3000,
+                   "first ack");
+    test::require(harness.enqueue(p2), "enqueue p2");
+    test::wait_for([&] { return harness.stats().acked_frames >= 2; }, 5000,
+                   "B fallback delivery from memory");
+    test::require(!harness.stats().cache_available,
+                  "cache must stay unavailable");
+    test::require_eq(harness.stats().cache_appended_events, std::uint64_t{0},
+                     "degraded cache must not append");
+    test::require(cache_segments(harness.cache_stream_dir()).empty(),
+                  "degraded cache must not create segments");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+    const std::vector<std::string> seen = deliveries.snapshot();
+    test::require_eq(seen.size(), std::size_t{1}, "fallback resend count");
+    test::require_eq(seen[0], p2, "fallback resend payload");
+}
+
+TEST_CASE(client_cache_unavailable_bounded_queue_drops_new) {
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string cache_root = dir.path() + "/cache";
+
+    Harness harness(path);
+    harness.enable_cache(cache_root);
+    harness.config_.cache_kek.clear();
+    harness.config_.cache_key_file = dir.path() + "/missing.key";
+    harness.config_.queue_capacity = 4;
+    harness.config_.reconnect_initial_ms = 5000;
+    harness.config_.reconnect_max_ms = 5000;
+    harness.start();
+
+    int accepted = 0;
+    for (int index = 0; index < 10; ++index) {
+        if (harness.enqueue(payload(index))) {
+            ++accepted;
+        }
+    }
+    test::require_eq(accepted, 4, "the memory queue must stay bounded");
+    test::wait_for([&] { return harness.stats().dropped_queue_full >= 6; }, 2000,
+                   "drop-new counter");
+    test::require(!harness.stats().cache_available, "cache must be unavailable");
+    harness.finish();
+    test::require(cache_segments(harness.cache_stream_dir()).empty(),
+                  "a degraded cache must never write plaintext or segments");
+}
+
+TEST_CASE(client_fresh_control_c_suppresses_cache_until_it_clears) {
+    const std::string p1 = payload(1);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string cache_root = dir.path() + "/cache";
+    const std::string state_path = dir.path() + "/connector-state.json";
+
+    write_state_file(state_path, "C");
+    Harness harness(path);
+    harness.enable_cache(cache_root);
+    harness.config_.state_file = state_path;
+    harness.config_.state_max_age_ms = 60000;
+    harness.config_.reconnect_initial_ms = 10;
+    harness.config_.reconnect_max_ms = 20;
+    harness.start();
+
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().classified_b_events >= 1; }, 3000,
+                   "B classification");
+    test::wait_for(
+        [&] { return harness.audit_contains("event=CACHE_SUPPRESSED_CONTROL_C"); },
+        3000, "control-C suppression");
+    test::sleep_ms(100);
+    test::require_eq(harness.stats().cache_appended_events, std::uint64_t{0},
+                     "fresh control C must suppress cache writes");
+    test::require(cache_segments(harness.cache_stream_dir()).empty(),
+                  "fresh control C must not create segments");
+    test::require(!harness.audit_contains("event=CACHE_STORED"),
+                  "fresh control C must not audit CACHE_STORED");
+
+    write_state_file(state_path, "A");
+    test::wait_for(
+        [&] { return harness.audit_contains("event=CACHE_CONTROL_C_CLEARED"); }, 5000,
+        "control-C suppression cleared");
+    test::wait_for([&] { return harness.stats().cache_appended_events >= 1; }, 5000,
+                   "cache allowed after control A");
+    test::require(!cache_segments(harness.cache_stream_dir()).empty(),
+                  "cache segment missing after suppression cleared");
+    harness.finish();
+}
+
+TEST_CASE(client_stale_control_c_does_not_suppress_cache) {
+    const std::string p1 = payload(1);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string cache_root = dir.path() + "/cache";
+    const std::string state_path = dir.path() + "/connector-state.json";
+
+    write_state_file(state_path, "C");
+    test::sleep_ms(50);
+    Harness harness(path);
+    harness.enable_cache(cache_root);
+    harness.config_.state_file = state_path;
+    harness.config_.state_max_age_ms = 10;
+    harness.config_.reconnect_initial_ms = 10;
+    harness.config_.reconnect_max_ms = 20;
+    harness.start();
+
+    test::require(harness.enqueue(p1), "enqueue p1");
+    test::wait_for([&] { return harness.stats().cache_appended_events >= 1; }, 5000,
+                   "stale control C must fall back to B and cache");
+    test::wait_for([&] { return harness.audit_contains("control=unknown"); }, 3000,
+                   "stale control C must be reported as unknown");
+    test::require(!harness.audit_contains("event=CACHE_SUPPRESSED_CONTROL_C"),
+                  "a stale control C must not suppress the cache");
+    harness.finish();
 }
 
 }  // namespace

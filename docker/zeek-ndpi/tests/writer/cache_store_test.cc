@@ -1,0 +1,703 @@
+// Unit tests for the SPK-04 egress disk cache (format, recovery, eviction,
+// key handling, at-rest encryption). Runs on Linux CI only.
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include <sys/stat.h>
+
+#include "cache/CacheStore.h"
+#include "test_support.h"
+
+namespace {
+
+namespace cache = probe::egress::cache;
+
+constexpr const char* kTestKek = "0123456789abcdef0123456789abcdef";
+constexpr const char* kOtherKek = "fedcba9876543210fedcba9876543210";
+
+cache::CacheConfig make_config(const std::string& root) {
+    cache::CacheConfig config;
+    config.directory = root + "/cache/zeek/conn";
+    config.injected_key = kTestKek;
+    config.key_file = root + "/does-not-exist.key";
+    config.max_bytes = 8U * 1024U * 1024U;
+    config.segment_bytes = 1024U * 1024U;
+    config.segment_events = 4096;
+    config.min_free_bytes = 0;
+    return config;
+}
+
+std::function<void(const std::string&, const std::string&)> audit_to(
+    test::AuditCapture& capture) {
+    return [sink = capture.sink()](const std::string& event, const std::string& detail) {
+        sink(event + " " + detail);
+    };
+}
+
+std::vector<std::string> segment_files(const std::string& directory) {
+    std::vector<std::string> names;
+    std::error_code error;
+    std::filesystem::directory_iterator it(directory, error);
+    if (error) {
+        return names;
+    }
+    const std::filesystem::directory_iterator end;
+    while (it != end) {
+        const std::string name = it->path().filename().string();
+        if (name.rfind("seg-", 0) == 0) {
+            names.push_back(name);
+        }
+        it.increment(error);
+        if (error) {
+            break;
+        }
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+std::string read_file(const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    test::require(input.good(), "cannot read " + path);
+    return std::string(std::istreambuf_iterator<char>(input),
+                       std::istreambuf_iterator<char>());
+}
+
+void write_file(const std::string& path, std::string_view bytes, mode_t mode = 0600) {
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        test::require(out.good(), "cannot create " + path);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        test::require(out.good(), "cannot write " + path);
+    }
+    test::require(::chmod(path.c_str(), mode) == 0, "cannot chmod " + path);
+}
+
+mode_t file_mode(const std::string& path) {
+    struct stat info {};
+    test::require(::stat(path.c_str(), &info) == 0, "cannot stat " + path);
+    return info.st_mode & 0777;
+}
+
+// Exactly 100 bytes, unique prefix, so segment sizes are deterministic:
+// header 80 + record 52 + 100 = 232 bytes per one-event segment.
+std::string make_payload(int index) {
+    const std::string tag = "evt-" + std::to_string(index) + "-";
+    if (tag.size() >= 100) {
+        return tag;
+    }
+    return tag + std::string(100 - tag.size(), 'x');
+}
+
+std::uint64_t append_ok(cache::CacheStore& store, const std::string& payload,
+                        std::uint64_t expected_sequence) {
+    std::uint64_t sequence = 0;
+    std::string error;
+    test::require_eq(store.append(payload, sequence, error), cache::AppendStatus::kOk,
+                     "append failed: " + error);
+    test::require_eq(sequence, expected_sequence, "assigned sequence");
+    return sequence;
+}
+
+TEST_CASE(cache_append_commit_recover_and_deliver) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    const cache::CacheConfig config = make_config(dir.path());
+    const std::string p1 = make_payload(1);
+    const std::string p2 = make_payload(2);
+
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "open failed: " + error);
+        test::require(store.available(), "store must be available");
+        test::require_eq(store.stats().appended_events, std::uint64_t{0}, "initial events");
+
+        append_ok(store, p1, 1);
+        append_ok(store, p2, 2);
+        const auto open_files = segment_files(config.directory);
+        test::require_eq(open_files.size(), std::size_t{1}, "open segment count");
+        test::require(open_files[0].find(".open") != std::string::npos,
+                      "segment must stay open until commit");
+        test::require(store.stats().open_bytes > 0, "open bytes not published");
+        test::require(!store.has_undelivered(), "open data is not deliverable yet");
+
+        test::require(store.commit_open(error), "commit failed: " + error);
+        const auto committed = segment_files(config.directory);
+        test::require_eq(committed.size(), std::size_t{1}, "committed segment count");
+        test::require(committed[0].find(".seg") != std::string::npos,
+                      "committed segment suffix");
+        const std::string manifest =
+            read_file(cache::CacheStore::manifest_path(config.directory));
+        test::require(manifest.find("state=committed") != std::string::npos,
+                      "manifest must record the committed state");
+        test::require(manifest.find("events=2") != std::string::npos,
+                      "manifest must record the event count");
+        test::require(manifest.find("first_sequence=1") != std::string::npos,
+                      "manifest first sequence");
+        test::require(manifest.find("last_sequence=2") != std::string::npos,
+                      "manifest last sequence");
+        test::require(manifest.find("key_id=") != std::string::npos,
+                      "manifest must record the key id");
+
+        const cache::CacheStats stats = store.stats();
+        test::require_eq(stats.undelivered_segments, std::uint64_t{1},
+                         "undelivered segment count");
+        test::require_eq(stats.undelivered_events, std::uint64_t{2},
+                         "undelivered event count");
+        test::require(store.has_undelivered(), "committed segment must be deliverable");
+        // No close(): the next scope simulates a process crash after commit.
+    }
+    test::require(audit.contains("CACHE_OPEN"), "CACHE_OPEN audit missing");
+
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "reopen failed: " + error);
+        test::require_eq(store.stats().undelivered_segments, std::uint64_t{1},
+                         "committed segment must survive a crash");
+        test::require(segment_files(config.directory).size() == 1,
+                      "committed file must be present after recovery");
+
+        std::uint64_t segment_id = 0;
+        std::vector<std::string> payloads;
+        std::vector<std::uint64_t> sequences;
+        test::require_eq(
+            store.load_next_undelivered(segment_id, payloads, sequences, error),
+            cache::LoadStatus::kLoaded, "load failed: " + error);
+        test::require_eq(segment_id, std::uint64_t{1}, "segment id");
+        test::require_eq(payloads.size(), std::size_t{2}, "loaded payload count");
+        test::require_eq(payloads[0], p1, "first payload");
+        test::require_eq(payloads[1], p2, "second payload");
+        test::require_eq(sequences[0], std::uint64_t{1}, "first sequence");
+        test::require_eq(sequences[1], std::uint64_t{2}, "second sequence");
+
+        test::require(store.mark_delivered(segment_id, error),
+                      "mark_delivered failed: " + error);
+        test::require(!store.has_undelivered(), "delivered segment must leave the queue");
+        test::require(segment_files(config.directory).empty(),
+                      "delivered segment file must be removed");
+        test::require_eq(store.stats().delivered_segments, std::uint64_t{1},
+                         "delivered segment counter");
+        test::require_eq(store.stats().delivered_events, std::uint64_t{2},
+                         "delivered event counter");
+        test::require_eq(
+            store.load_next_undelivered(segment_id, payloads, sequences, error),
+            cache::LoadStatus::kNone, "no segment must remain");
+
+        store.close();
+        test::require(store.closed(), "close must mark the store closed");
+    }
+    test::require(audit.contains("CACHE_SEGMENT_DELIVERED"),
+                  "CACHE_SEGMENT_DELIVERED audit missing");
+}
+
+TEST_CASE(cache_discards_open_segment_on_crash) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+    config.segment_events = 2;  // append 1+2 commit; append 3 stays open
+
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "open failed: " + error);
+        append_ok(store, make_payload(1), 1);
+        append_ok(store, make_payload(2), 2);
+        append_ok(store, make_payload(3), 3);  // rotates into a fresh open segment
+        const auto files = segment_files(config.directory);
+        test::require_eq(files.size(), std::size_t{2}, "segment files before crash");
+        test::require(std::any_of(files.begin(), files.end(), [](const std::string& name) {
+                          return name.find(".open") != std::string::npos;
+                      }),
+                      "an open segment must exist before the crash");
+        // No close()/commit: the open tail must never be delivered.
+    }
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "reopen failed: " + error);
+    // Recovery removes the open tail and audits it.
+    test::require(audit.contains("CACHE_DISCARD_OPEN"), "open discard audit missing");
+    test::require_eq(store.stats().undelivered_segments, std::uint64_t{1},
+                     "only the committed segment may be recovered");
+    test::require_eq(store.stats().undelivered_events, std::uint64_t{2},
+                     "the open tail must not be recovered");
+    const auto files = segment_files(config.directory);
+    test::require_eq(files.size(), std::size_t{1}, "open file must be removed");
+    test::require(files[0].find(".seg") != std::string::npos, "remaining segment suffix");
+
+    std::uint64_t segment_id = 0;
+    std::vector<std::string> payloads;
+    std::vector<std::uint64_t> sequences;
+    test::require_eq(
+        store.load_next_undelivered(segment_id, payloads, sequences, error),
+        cache::LoadStatus::kLoaded, "load failed: " + error);
+    test::require_eq(payloads.size(), std::size_t{2},
+                     "open-segment records must never be delivered");
+    test::require_eq(payloads[0], make_payload(1), "first recovered payload");
+    test::require_eq(payloads[1], make_payload(2), "second recovered payload");
+    store.close();
+}
+
+TEST_CASE(cache_manifest_corruption_resets_the_directory) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    const cache::CacheConfig config = make_config(dir.path());
+    const std::string manifest_path = cache::CacheStore::manifest_path(config.directory);
+
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "open failed: " + error);
+        append_ok(store, make_payload(1), 1);
+        test::require(store.commit_open(error), "commit failed: " + error);
+        store.close();
+    }
+    test::require_eq(segment_files(config.directory).size(), std::size_t{1},
+                     "committed segment before corruption");
+
+    write_file(manifest_path, "not-a-probe-manifest\n");
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "corrupt manifest must not brick the cache: " +
+                                             error);
+        test::require(store.available(), "store must recover by resetting");
+        test::require_eq(store.stats().undelivered_segments, std::uint64_t{0},
+                         "untrusted segments must not be recovered");
+        test::require(segment_files(config.directory).empty(),
+                      "segments without a trusted manifest must be removed");
+        store.close();
+    }
+    test::require(audit.contains("CACHE_MANIFEST_CORRUPT"),
+                  "CACHE_MANIFEST_CORRUPT audit missing");
+
+    // Orphan committed file (crash between rename and manifest update) and a
+    // leftover manifest temp file must both be discarded on open.
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "open failed: " + error);
+        append_ok(store, make_payload(2), 1);
+        test::require(store.commit_open(error), "commit failed: " + error);
+        store.close();
+    }
+    const std::string orphan = config.directory + "/seg-0000000000000099.seg";
+    write_file(orphan, "orphan-data");
+    write_file(manifest_path + ".tmp", "stale-tmp");
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "reopen failed: " + error);
+        test::require_eq(store.stats().undelivered_segments, std::uint64_t{1},
+                         "trusted segment must survive");
+        test::require(!std::filesystem::exists(orphan), "orphan segment must be removed");
+        test::require(!std::filesystem::exists(manifest_path + ".tmp"),
+                      "stale manifest temp file must be removed");
+        store.close();
+    }
+    test::require(audit.contains("CACHE_DISCARD_ORPHAN"), "orphan discard audit missing");
+}
+
+TEST_CASE(cache_reaps_delivered_segments_left_by_a_crash) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    const cache::CacheConfig config = make_config(dir.path());
+    const std::string manifest_path = cache::CacheStore::manifest_path(config.directory);
+
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "open failed: " + error);
+        append_ok(store, make_payload(1), 1);
+        test::require(store.commit_open(error), "commit failed: " + error);
+        store.close();
+    }
+    // Simulate a crash between the durable "delivered" state and the unlink.
+    std::string manifest = read_file(manifest_path);
+    const std::size_t position = manifest.find("state=committed");
+    test::require(position != std::string::npos, "manifest must contain the segment state");
+    manifest.replace(position, std::string("state=committed").size(), "state=delivered");
+    write_file(manifest_path, manifest);
+
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "reopen failed: " + error);
+        test::require_eq(store.stats().undelivered_segments, std::uint64_t{0},
+                         "delivered data must never be replayed");
+        test::require_eq(store.stats().delivered_segments, std::uint64_t{0},
+                         "delivered segments are not counted until reaped");
+        store.close();
+        test::require(segment_files(config.directory).empty(),
+                      "close must reap the delivered leftover");
+    }
+}
+
+TEST_CASE(cache_evicts_oldest_undelivered_under_pressure) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+    config.max_bytes = 500;  // two 232-byte one-event segments fit, three do not
+    config.segment_events = 1;
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "open failed: " + error);
+    for (int index = 1; index <= 4; ++index) {
+        append_ok(store, make_payload(index), static_cast<std::uint64_t>(index));
+    }
+
+    const cache::CacheStats stats = store.stats();
+    test::require_eq(stats.evicted_undelivered_segments, std::uint64_t{2},
+                     "the two oldest undelivered segments must be evicted");
+    test::require_eq(stats.evicted_undelivered_events, std::uint64_t{2},
+                     "evicted event counter");
+    test::require_eq(stats.undelivered_segments, std::uint64_t{2},
+                     "two newest segments must remain");
+    test::require_eq(segment_files(config.directory).size(), std::size_t{2},
+                     "evicted files must be removed");
+    test::require(audit.contains("CACHE_EVICT_UNDELIVERED"),
+                  "CACHE_EVICT_UNDELIVERED audit missing");
+
+    std::uint64_t segment_id = 0;
+    std::vector<std::string> payloads;
+    std::vector<std::uint64_t> sequences;
+    test::require_eq(
+        store.load_next_undelivered(segment_id, payloads, sequences, error),
+        cache::LoadStatus::kLoaded, "load failed: " + error);
+    test::require_eq(segment_id, std::uint64_t{3}, "oldest surviving segment id");
+    test::require_eq(payloads.size(), std::size_t{1}, "segment record count");
+    test::require_eq(payloads[0], make_payload(3), "oldest surviving payload");
+    test::require(store.mark_delivered(segment_id, error), "deliver failed: " + error);
+    test::require_eq(
+        store.load_next_undelivered(segment_id, payloads, sequences, error),
+        cache::LoadStatus::kLoaded, "second load failed: " + error);
+    test::require_eq(segment_id, std::uint64_t{4}, "next segment id");
+    test::require_eq(payloads[0], make_payload(4), "newest surviving payload");
+    store.close();
+}
+
+TEST_CASE(cache_eviction_deletes_delivered_segments_before_undelivered) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+    config.max_bytes = 300;  // one 232-byte segment fits, two do not
+    config.segment_events = 1;
+    const std::string manifest_path = cache::CacheStore::manifest_path(config.directory);
+
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "open failed: " + error);
+        append_ok(store, make_payload(1), 1);
+        store.close();
+    }
+    std::string manifest = read_file(manifest_path);
+    const std::size_t position = manifest.find("state=committed");
+    test::require(position != std::string::npos, "manifest must contain the segment state");
+    manifest.replace(position, std::string("state=committed").size(), "state=delivered");
+    write_file(manifest_path, manifest);
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "reopen failed: " + error);
+    append_ok(store, make_payload(2), 2);
+
+    const cache::CacheStats stats = store.stats();
+    test::require_eq(stats.evicted_delivered_segments, std::uint64_t{1},
+                     "the delivered segment must be evicted first");
+    test::require_eq(stats.evicted_undelivered_segments, std::uint64_t{0},
+                     "no undelivered segment may be evicted while delivered data exists");
+    test::require(!audit.contains("CACHE_EVICT_UNDELIVERED"),
+                  "delivered eviction must not audit CACHE_EVICT_UNDELIVERED");
+    test::require_eq(stats.undelivered_segments, std::uint64_t{1},
+                     "the new segment must remain undelivered");
+    store.close();
+}
+
+TEST_CASE(cache_never_deletes_the_open_segment_and_drops_new) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+    config.max_bytes = 300;  // one open segment (232 bytes) fits, a second record does not
+    config.segment_bytes = 1024U * 1024U;
+    config.segment_events = 1000;
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "open failed: " + error);
+    append_ok(store, make_payload(1), 1);
+
+    std::uint64_t sequence = 0;
+    test::require_eq(store.append(make_payload(2), sequence, error),
+                     cache::AppendStatus::kNoSpace, "second record must be dropped");
+    test::require_eq(store.append(make_payload(3), sequence, error),
+                     cache::AppendStatus::kNoSpace, "third record must be dropped");
+    test::require(store.available(),
+                  "space pressure drops new events but must not disable the cache");
+
+    const auto files = segment_files(config.directory);
+    test::require_eq(files.size(), std::size_t{1}, "the open segment must be kept");
+    test::require(files[0].find(".open") != std::string::npos, "segment must stay open");
+    const cache::CacheStats stats = store.stats();
+    test::require_eq(stats.dropped_new_events, std::uint64_t{2},
+                     "dropped new event counter");
+    test::require_eq(stats.open_bytes, std::uint64_t{232}, "open segment size");
+    test::require(audit.contains("CACHE_DROP_NEW"), "CACHE_DROP_NEW audit missing");
+
+    // Committing the open segment makes it a normal eviction candidate.
+    test::require(store.commit_open(error), "commit failed: " + error);
+    append_ok(store, make_payload(4), 2);
+    test::require_eq(store.stats().evicted_undelivered_segments, std::uint64_t{1},
+                     "the committed segment may be evicted once it is no longer open");
+    test::require_eq(store.stats().undelivered_segments, std::uint64_t{0},
+                     "the evicted segment must not stay undelivered");
+    test::require_eq(store.stats().open_bytes, std::uint64_t{232},
+                     "the new record must live in a fresh open segment");
+    store.close();
+}
+
+TEST_CASE(cache_key_missing_wrong_size_or_public_fails_closed) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+    config.injected_key.clear();
+    config.key_file = dir.path() + "/keys/cache.key";
+
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(!store.open(error), "missing key file must fail");
+        test::require(!store.available(), "store must not be available without a key");
+        test::require(store.unavailable_reason().find("key") != std::string::npos,
+                      "unavailable reason must name the key: " +
+                          store.unavailable_reason());
+        std::uint64_t sequence = 0;
+        test::require_eq(store.append(make_payload(1), sequence, error),
+                         cache::AppendStatus::kUnavailable,
+                         "append without a key must be refused");
+        test::require(segment_files(config.directory).empty(),
+                      "no plaintext segment may be created without a key");
+    }
+    test::require(audit.contains("CACHE_UNAVAILABLE"), "CACHE_UNAVAILABLE audit missing");
+
+    test::require(::mkdir((dir.path() + "/keys").c_str(), 0700) == 0, "mkdir keys");
+    write_file(config.key_file, std::string(31, 'k'));
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(!store.open(error), "31-byte key must be rejected");
+    }
+    write_file(config.key_file, kTestKek, 0644);
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(!store.open(error), "world-accessible key must be rejected");
+        test::require(store.unavailable_reason().find("world") != std::string::npos,
+                      "reason must mention world access: " + store.unavailable_reason());
+    }
+    write_file(config.key_file, kTestKek, 0600);
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "0600 32-byte key file must work: " + error);
+        append_ok(store, make_payload(1), 1);
+        store.close();
+    }
+}
+
+TEST_CASE(cache_wrong_key_detected_without_deleting_segments) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "open failed: " + error);
+        append_ok(store, make_payload(1), 1);
+        test::require(store.commit_open(error), "commit failed: " + error);
+        store.close();
+    }
+    const std::vector<std::string> before = segment_files(config.directory);
+    test::require_eq(before.size(), std::size_t{1}, "committed segment before key change");
+
+    config.injected_key = kOtherKek;
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(!store.open(error), "open with the wrong KEK must fail");
+        test::require(!store.available(), "store must stay unavailable");
+        test::require(store.unavailable_reason().find("key_mismatch") != std::string::npos,
+                      "reason must be key_mismatch: " + store.unavailable_reason());
+        std::uint64_t sequence = 0;
+        test::require_eq(store.append(make_payload(2), sequence, error),
+                         cache::AppendStatus::kUnavailable, "no write with the wrong key");
+    }
+    test::require(segment_files(config.directory) == before,
+                  "a wrong key must never delete undelivered segments");
+
+    config.injected_key = kTestKek;
+    cache::CacheStore restored(config, audit_to(audit));
+    std::string error;
+    test::require(restored.open(error), "restored key must reopen the cache: " + error);
+    std::uint64_t segment_id = 0;
+    std::vector<std::string> payloads;
+    std::vector<std::uint64_t> sequences;
+    test::require_eq(
+        restored.load_next_undelivered(segment_id, payloads, sequences, error),
+        cache::LoadStatus::kLoaded, "load after key restore failed: " + error);
+    test::require_eq(payloads[0], make_payload(1), "payload after key restore");
+    restored.close();
+}
+
+TEST_CASE(cache_segments_are_encrypted_and_tamper_is_detected) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    const cache::CacheConfig config = make_config(dir.path());
+    const std::string marker = "TOP-SECRET-CONN-PAYLOAD-MARKER";
+    const std::string payload = "{\"ts\":1700000000.5,\"note\":\"" + marker + "\"}";
+
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "open failed: " + error);
+        append_ok(store, payload, 1);
+        test::require(store.commit_open(error), "commit failed: " + error);
+        store.close();
+    }
+
+    const std::vector<std::string> files = segment_files(config.directory);
+    test::require_eq(files.size(), std::size_t{1}, "segment count");
+    const std::string path = config.directory + "/" + files[0];
+    std::string data = read_file(path);
+    test::require(data.find(marker) == std::string::npos,
+                  "payload plaintext must not appear in the segment file");
+    test::require(data.compare(0, 8, "PROBCSEG") == 0, "segment magic missing");
+
+    data.back() = static_cast<char>(data.back() ^ 0x01);
+    write_file(path, data);
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "reopen failed: " + error);
+    test::require(store.available(), "tampered segment must not disable the store");
+    std::uint64_t segment_id = 0;
+    std::vector<std::string> payloads;
+    std::vector<std::uint64_t> sequences;
+    test::require_eq(
+        store.load_next_undelivered(segment_id, payloads, sequences, error),
+        cache::LoadStatus::kCorrupt, "tampered segment must be rejected");
+    test::require(payloads.empty(), "no payload may be returned for a tampered segment");
+    test::require_eq(store.stats().corrupt_segments, std::uint64_t{1},
+                     "corrupt segment counter");
+    test::require(segment_files(config.directory).empty(),
+                  "corrupt segment must be removed");
+    test::require_eq(
+        store.load_next_undelivered(segment_id, payloads, sequences, error),
+        cache::LoadStatus::kNone, "no segment remains after the corrupt one");
+    store.close();
+    test::require(audit.contains("CACHE_CORRUPT_SEGMENT"), "corrupt audit missing");
+}
+
+TEST_CASE(cache_creates_private_directories_and_files) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    const cache::CacheConfig config = make_config(dir.path());
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "open failed: " + error);
+    test::require_eq(file_mode(config.directory), mode_t{0700}, "cache directory mode");
+
+    append_ok(store, make_payload(1), 1);
+    auto files = segment_files(config.directory);
+    test::require_eq(files.size(), std::size_t{1}, "open segment count");
+    test::require_eq(file_mode(config.directory + "/" + files[0]), mode_t{0600},
+                     "open segment mode");
+
+    test::require(store.commit_open(error), "commit failed: " + error);
+    files = segment_files(config.directory);
+    test::require_eq(files.size(), std::size_t{1}, "committed segment count");
+    test::require_eq(file_mode(config.directory + "/" + files[0]), mode_t{0600},
+                     "committed segment mode");
+    test::require_eq(
+        file_mode(cache::CacheStore::manifest_path(config.directory)), mode_t{0600},
+        "manifest mode");
+    store.close();
+}
+
+TEST_CASE(cache_open_close_and_append_rejections) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "open failed: " + error);
+    test::require(store.open(error), "second open must be idempotent");
+    test::require(store.commit_open(error), "empty commit must be a no-op");
+
+    std::uint64_t sequence = 0;
+    test::require_eq(store.append("", sequence, error), cache::AppendStatus::kInvalid,
+                     "empty payload must be rejected");
+    test::require_eq(store.append(std::string(cache::kMaxPayloadBytes + 1, 'x'), sequence,
+                                  error),
+                     cache::AppendStatus::kInvalid,
+                     "oversize payload must be rejected");
+    test::require(store.available(), "invalid payloads must not disable the cache");
+    test::require(segment_files(config.directory).empty(),
+                  "invalid payloads must not create a segment");
+
+    store.close();
+    test::require(store.closed(), "store must be closed");
+    test::require_eq(store.append(make_payload(1), sequence, error),
+                     cache::AppendStatus::kUnavailable, "append after close must fail");
+    test::require(!store.commit_open(error), "commit after close must fail");
+    store.close();  // idempotent
+}
+
+TEST_CASE(cache_rejects_a_relative_directory) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+    config.directory = "relative/cache";
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(!store.open(error), "relative directory must be rejected");
+    test::require(!store.available(), "store must be unavailable");
+    test::require(store.unavailable_reason().find("config") != std::string::npos,
+                  "reason must be config: " + store.unavailable_reason());
+}
+
+TEST_CASE(cache_parse_observed_ms_from_zeek_json) {
+    using probe::egress::cache::parse_observed_ms;
+    test::require_eq(parse_observed_ms("{\"ts\":1700000000.5,\"id\":1}"),
+                     std::uint64_t{1700000000500}, "fractional ts");
+    test::require_eq(parse_observed_ms("{\"ts\": 1700000000 }"),
+                     std::uint64_t{1700000000000}, "integer ts with spaces");
+    test::require_eq(parse_observed_ms("{\"ts\":1.25}"), std::uint64_t{1250},
+                     "quarter second");
+    test::require_eq(parse_observed_ms("{\"id\":1}"), std::uint64_t{0}, "missing ts");
+    test::require_eq(parse_observed_ms("{\"ts\":\"1700000000.5\"}"), std::uint64_t{0},
+                     "quoted ts");
+    test::require_eq(parse_observed_ms("{\"ts\":-1}"), std::uint64_t{0}, "negative ts");
+    test::require_eq(parse_observed_ms("{\"ts\":}"), std::uint64_t{0}, "empty ts");
+    test::require_eq(parse_observed_ms("{\"ts\":true}"), std::uint64_t{0}, "boolean ts");
+}
+
+}  // namespace
