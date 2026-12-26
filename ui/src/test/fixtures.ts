@@ -1,10 +1,12 @@
 import type {
+  AuditEvent,
   ConfigDraft,
   ConfigRevision,
   EffectiveConfigResponse,
   OverviewResponse,
   SessionResponse,
   SettingsResponse,
+  VersionResponse,
 } from "@/api/types"
 
 export const anonymousSession: SessionResponse = {
@@ -108,12 +110,37 @@ const configDocument = {
   schema: "probe.config/v1",
   capture: { interface: "eth1", snaplen: 131072, promisc: true },
   engines: [{ name: "zeek", enabled: true, veth: "zeek-out" }],
+  // contract-v1.5.0 新段：默认 connector 控制开启、Suricata 关闭。
+  connector_state: {
+    enabled: true,
+    state_file: "/run/probe/egress/connector-state.json",
+    stale_ms: 5000,
+    control_business: true,
+  },
+  spool: { enabled: true, handoff_enabled: true },
+  suricata: { enabled: false },
 }
 
 export const configTemplateFixture: EffectiveConfigResponse = {
   config: {
     ...configDocument,
     capture: { ...configDocument.capture, snaplen: 262144 },
+  },
+  redacted: true,
+  auth_enabled: true,
+}
+
+/** `GET /config` 的脱敏形态：`api.token` 是占位符，UI 必须拦住回存。 */
+export const redactedConfigTemplateFixture: EffectiveConfigResponse = {
+  config: {
+    ...configDocument,
+    capture: { ...configDocument.capture, snaplen: 262144 },
+    api: {
+      bind: "127.0.0.1",
+      port: 8787,
+      auth: "bearer",
+      token: "<redacted>",
+    },
   },
   redacted: true,
   auth_enabled: true,
@@ -132,6 +159,139 @@ export const activeRevisionFixture: ConfigRevision = {
   revision: "9f2c4e7a1b3d5c6e8f0a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d9e",
   size: 512,
   created_at: "2026-12-20T08:00:00Z",
+}
+
+// ——— 审计（GET /audit） ———
+
+/** 三条倒序审计事件：ok / denied / failed，默认每页 2 条用来测游标分页。 */
+export function auditEventsFixture(): AuditEvent[] {
+  return [
+    {
+      id: 3,
+      ts_ms: 1_766_000_300_000,
+      actor: "admin",
+      method: "POST",
+      path: "/api/ui/v1/config/apply",
+      status: 200,
+      result: "ok",
+      action: "config.apply",
+      client_ip: "127.0.0.1",
+    },
+    {
+      id: 2,
+      ts_ms: 1_766_000_240_000,
+      actor: "admin",
+      method: "POST",
+      path: "/api/ui/v1/rules/delete",
+      status: 403,
+      result: "denied",
+      action: "rules.delete",
+      client_ip: "127.0.0.1",
+    },
+    {
+      id: 1,
+      ts_ms: 1_766_000_180_000,
+      actor: "127.0.0.1",
+      method: "POST",
+      path: "/api/ui/v1/auth/login",
+      status: 401,
+      result: "failed",
+      action: "auth.login",
+      client_ip: "127.0.0.1",
+    },
+  ]
+}
+
+// ——— 版本（GET /version） ———
+
+/** BFF/probe/helper 全部可用，helper 升级动作未开启（T-41）。 */
+export const versionFixture: VersionResponse = {
+  bff: { version: "0.0.0-test", phase: "P0", contract: "ui/v1" },
+  probe: {
+    reachable: true,
+    version: "v1.1.2-test",
+    contract: "contract-v1.5.0",
+    error: null,
+  },
+  helper: {
+    available: true,
+    version: "1.2.0-test",
+    probe_version: "v1.1.2-test",
+    upgrade_enabled: false,
+    error: null,
+  },
+  connector: { version: null, reason: "not exposed by probe/helper yet" },
+}
+
+/** probe 不可达 + helper 不可用：`/version` 仍 200，页面走降级展示。 */
+export const degradedVersionFixture: VersionResponse = {
+  bff: { version: "0.0.0-test", phase: "P0", contract: "ui/v1" },
+  probe: {
+    reachable: false,
+    version: null,
+    contract: null,
+    error: { code: "probe_unreachable", message: "probe API is unreachable" },
+  },
+  helper: {
+    available: false,
+    version: null,
+    probe_version: null,
+    upgrade_enabled: null,
+    error: {
+      code: "helper_unavailable",
+      message: "privileged helper is not available",
+    },
+  },
+  connector: { version: null, reason: "not exposed by probe/helper yet" },
+}
+
+/** 能力全开（含 engine_check / logs_stream / audit / version），upgrade 仍不可用。 */
+export const fullSettingsFixture: SettingsResponse = {
+  ...settingsFixture,
+  capabilities: [
+    {
+      id: "change_password",
+      available: true,
+      path: "/api/ui/v1/settings/password",
+      requires: null,
+    },
+    {
+      id: "view_config",
+      available: true,
+      path: "/api/ui/v1/config",
+      requires: null,
+    },
+    {
+      id: "engine_check",
+      available: true,
+      path: "/api/ui/v1/engines/zeek/check",
+      requires: null,
+    },
+    {
+      id: "logs_stream",
+      available: true,
+      path: "/api/ui/v1/logs/stream",
+      requires: null,
+    },
+    {
+      id: "audit",
+      available: true,
+      path: "/api/ui/v1/audit",
+      requires: null,
+    },
+    {
+      id: "version",
+      available: true,
+      path: "/api/ui/v1/version",
+      requires: null,
+    },
+    {
+      id: "upgrade",
+      available: false,
+      path: null,
+      requires: "release artifacts + helper upgrade.probe (T-41)",
+    },
+  ],
 }
 
 // ——— 概览（contract-v1.5.0：business / modules） ———

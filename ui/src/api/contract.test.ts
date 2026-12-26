@@ -22,6 +22,7 @@ import type {
   ConfigValidationResult,
   EffectiveConfigProjection,
   EffectiveConfigResponse,
+  EngineCheckResponse,
   EnginesPayload,
   EnginesResponse,
   ExportDocument,
@@ -47,6 +48,7 @@ import type {
   StatsResponse,
   StatsSample,
   SystemState,
+  VersionResponse,
 } from "@/api/types"
 
 // 编译期契约测试：`npm run typecheck`（CI typecheck）失败即说明生成契约和前端假设脱节。
@@ -278,6 +280,28 @@ describe("契约派生（T-50）", () => {
       AuditListResponse["events"][number]
     >().toEqualTypeOf<AuditEvent>()
     expectTypeOf<AuditEvent["status"]>().toEqualTypeOf<number>()
+    // W30：翻页游标与 has_more 是追加字段（审计页的“加载更多”依赖它们）。
+    expectTypeOf<AuditListResponse["has_more"]>().toEqualTypeOf<boolean>()
+    expectTypeOf<AuditListResponse["next_cursor"]>().toEqualTypeOf<
+      SchemaOf<"AuditCursor"> | null | undefined
+    >()
+
+    // W30：版本清单是具名模型；三段可用性字段决定降级展示。
+    expectTypeOf<
+      IsFreeForm<OpOk<"version_info_api_ui_v1_version_get">>
+    >().toEqualTypeOf<false>()
+    expectTypeOf<
+      VersionResponse["probe"]["reachable"]
+    >().toEqualTypeOf<boolean>()
+    expectTypeOf<
+      VersionResponse["helper"]["available"]
+    >().toEqualTypeOf<boolean>()
+    expectTypeOf<VersionResponse["helper"]["upgrade_enabled"]>().toEqualTypeOf<
+      boolean | null | undefined
+    >()
+    expectTypeOf<VersionResponse["connector"]["version"]>().toEqualTypeOf<
+      string | null | undefined
+    >()
 
     expectTypeOf<
       IsFreeForm<OpOk<"healthz_api_ui_v1_healthz_get">>
@@ -354,12 +378,15 @@ describe("契约派生（T-50）", () => {
 
     expectTypeOf<StatsResponse>().toEqualTypeOf<StatsPayload>()
     expectTypeOf<EnginesResponse>().toEqualTypeOf<EnginesPayload>()
+    expectTypeOf<EngineCheckResponse>().toEqualTypeOf<EnginesPayload>()
     expectTypeOf<EffectiveConfigResponse>().toEqualTypeOf<EffectiveConfigProjection>()
 
     // 改口令已建模：`SessionResponse + sessions_revoked`，不是自由 dict。
     expectTypeOf<
       IsFreeForm<OpOk<"change_password_api_ui_v1_settings_password_post">>
     >().toEqualTypeOf<false>()
-    expectTypeOf<PasswordChangeResponse["sessions_revoked"]>().toEqualTypeOf<number>()
+    expectTypeOf<
+      PasswordChangeResponse["sessions_revoked"]
+    >().toEqualTypeOf<number>()
   })
 })

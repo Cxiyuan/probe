@@ -2,6 +2,7 @@ import type { ComponentType } from "react"
 import { Link, Outlet, useLocation, useNavigate } from "react-router"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import {
+  ClipboardListIcon,
   FileCogIcon,
   GaugeIcon,
   ListFilterIcon,
@@ -55,6 +56,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/config", label: "配置", icon: FileCogIcon },
   { to: "/rules", label: "规则", icon: ListFilterIcon },
   { to: "/logs", label: "日志", icon: ScrollTextIcon },
+  { to: "/audit", label: "审计", icon: ClipboardListIcon },
   { to: "/settings", label: "设置", icon: SettingsIcon },
 ]
 

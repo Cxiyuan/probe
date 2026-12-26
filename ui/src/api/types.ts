@@ -364,8 +364,16 @@ export type SettingsResponse = OpOk<"read_settings_api_ui_v1_settings_get">
 /** 一条审计事件：契约里的 `AuditEvent`（字段是白名单，没有 detail）。 */
 export type AuditEvent = SchemaOf<"AuditEvent">
 
-/** `GET /audit`：按 `ts_ms` 倒序的审计事件列表（本轮只补类型，页面另做）。 */
+/** 游标：与列表排序键 `(ts_ms, id)` 一一对应（下一页的上界，不含）。 */
+export type AuditCursor = SchemaOf<"AuditCursor">
+
+/** `GET /audit`：按 `ts_ms` 倒序的一页审计事件 + 逆向游标。 */
 export type AuditListResponse = OpOk<"read_audit_api_ui_v1_audit_get">
+
+// ——— 版本 ———
+
+/** `GET /version`：BFF/probe/helper 三方版本；任一侧不可用仍是 200。 */
+export type VersionResponse = OpOk<"version_info_api_ui_v1_version_get">
 
 // ——— 系统 ———
 
@@ -422,6 +430,15 @@ export type StatsResponse = SchemaOr<"stats_api_ui_v1_stats_get", StatsPayload>
 /** UI 侧投影：`GET /engines`（probe 的 engines 原样透传，BFF 没有 `response_model`）。 */
 export type EnginesResponse = SchemaOr<
   "engines_api_ui_v1_engines_get",
+  EnginesPayload
+>
+
+/**
+ * UI 侧投影：`POST /engines/zeek/check`（probe 的同步 `check_once()` 透传，
+ * BFF 没有 `response_model`）。返回与 `GET /engines` 同形状，页面复用引擎视图。
+ */
+export type EngineCheckResponse = SchemaOr<
+  "engine_check_api_ui_v1_engines_zeek_check_post",
   EnginesPayload
 >
 

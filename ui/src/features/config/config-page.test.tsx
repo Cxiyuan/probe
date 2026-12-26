@@ -9,6 +9,7 @@ import {
   configDraftFixture,
   configSettingsFixture,
   configTemplateFixture,
+  redactedConfigTemplateFixture,
   settingsFixture,
 } from "@/test/fixtures"
 import { mockFetch } from "@/test/fetch-mock"
@@ -337,7 +338,9 @@ describe("ConfigPage", () => {
     await screen.findByLabelText("配置草稿 JSON")
 
     const user = userEvent.setup()
-    await user.click(screen.getByRole("button", { name: `回滚到 ${activeShort}` }))
+    await user.click(
+      screen.getByRole("button", { name: `回滚到 ${activeShort}` })
+    )
     const dialog = await screen.findByRole("alertdialog")
     // 对话框里只有一个 checkbox：回滚后重启探针。
     await user.click(within(dialog).getByRole("checkbox"))
@@ -374,5 +377,97 @@ describe("ConfigPage", () => {
 
     expect(await screen.findByText("helper 忙，可重试")).toBeInTheDocument()
     expect(screen.queryByText("活动版本已变化，未应用")).not.toBeInTheDocument()
+  })
+
+  it("api.token 是脱敏占位符时显著提示并禁用保存/校验/应用", async () => {
+    mockFetch({
+      "/api/ui/v1/settings": { body: configSettingsFixture },
+      "/api/ui/v1/config": { body: redactedConfigTemplateFixture },
+      "/api/ui/v1/config/draft": {
+        status: 404,
+        body: {
+          error: { code: "draft_not_found", message: "还没有草稿" },
+        },
+      },
+      "/api/ui/v1/config/revisions": {
+        body: { revisions: [], active: "" },
+      },
+    })
+
+    renderWithProviders(<ConfigPage />, { route: "/config" })
+    const editor = await screen.findByLabelText("配置草稿 JSON")
+    const redactedContent = JSON.stringify(
+      redactedConfigTemplateFixture.config,
+      null,
+      2
+    )
+    expect(editor).toHaveValue(redactedContent)
+    expect(
+      screen.getByText("api.token 是脱敏占位符 <redacted>")
+    ).toBeInTheDocument()
+    expect(screen.getByText(/重新输入真实 token/)).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "保存草稿" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "校验" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "应用" })).toBeDisabled()
+    expect(editor).toHaveAttribute("aria-invalid", "true")
+
+    // 删掉 api.token 后先拦解除：保存/校验重新可用（应用仍需要先存草稿）。
+    const parsed = JSON.parse(redactedContent) as {
+      api?: { token?: string }
+    }
+    delete parsed.api?.token
+    fireEvent.change(editor, {
+      target: { value: JSON.stringify(parsed, null, 2) },
+    })
+    expect(screen.queryByText(/脱敏占位符/)).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "保存草稿" })).toBeEnabled()
+    expect(screen.getByRole("button", { name: "校验" })).toBeEnabled()
+  })
+
+  it("connector_state / suricata 的 v1.5 提示随正文更新，但不阻止保存", async () => {
+    mockFetch({
+      "/api/ui/v1/settings": { body: configSettingsFixture },
+      "/api/ui/v1/config": { body: configTemplateFixture },
+      "/api/ui/v1/config/draft": {
+        status: 404,
+        body: {
+          error: { code: "draft_not_found", message: "还没有草稿" },
+        },
+      },
+      "/api/ui/v1/config/revisions": {
+        body: { revisions: [], active: "" },
+      },
+    })
+
+    renderWithProviders(<ConfigPage />, { route: "/config" })
+    const editor = await screen.findByLabelText("配置草稿 JSON")
+
+    expect(screen.getByText("contract-v1.5.0 配置段")).toBeInTheDocument()
+    expect(
+      screen.getByText("connector_state.control_business")
+    ).toBeInTheDocument()
+    expect(screen.getByText("suricata.enabled")).toBeInTheDocument()
+
+    fireEvent.change(editor, {
+      target: {
+        value: JSON.stringify(
+          {
+            capture: { interface: "eth1" },
+            connector_state: { enabled: true, control_business: false },
+            spool: { handoff_enabled: false },
+            suricata: { enabled: true },
+          },
+          null,
+          2
+        ),
+      },
+    })
+
+    expect(
+      await screen.findByText("suricata.enabled 需要 spool.handoff_enabled")
+    ).toBeInTheDocument()
+    expect(screen.getByText("connector 只观测，不会停业务")).toBeInTheDocument()
+    // 允许的组合：只提示后果，不阻止保存。
+    expect(screen.getByRole("button", { name: "保存草稿" })).toBeEnabled()
   })
 })

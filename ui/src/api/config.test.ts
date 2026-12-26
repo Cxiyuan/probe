@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 
 import { ApiError } from "@/api/client"
-import { isApplyBusy, isRevisionConflict } from "@/api/config"
+import { hasRedactedToken, isApplyBusy, isRevisionConflict } from "@/api/config"
 
 /**
  * W27 P2 #7：`revision_conflict` 只能由错误码或 `detail.helper_code` 判定。
@@ -10,9 +10,9 @@ import { isApplyBusy, isRevisionConflict } from "@/api/config"
  */
 describe("配置错误分类", () => {
   it("revision_conflict 只认错误码或 detail.helper_code", () => {
-    expect(isRevisionConflict(new ApiError(409, "revision_conflict", "冲突"))).toBe(
-      true
-    )
+    expect(
+      isRevisionConflict(new ApiError(409, "revision_conflict", "冲突"))
+    ).toBe(true)
     expect(
       isRevisionConflict(
         new ApiError(409, "helper_error", "冲突", {
@@ -26,10 +26,12 @@ describe("配置错误分类", () => {
         new ApiError(409, "helper_error", "忙", { helper_code: "apply_busy" })
       )
     ).toBe(false)
-    expect(isRevisionConflict(new ApiError(409, "helper_error", "忙"))).toBe(false)
-    expect(isRevisionConflict(new ApiError(400, "invalid_argument", "参数"))).toBe(
+    expect(isRevisionConflict(new ApiError(409, "helper_error", "忙"))).toBe(
       false
     )
+    expect(
+      isRevisionConflict(new ApiError(400, "invalid_argument", "参数"))
+    ).toBe(false)
     expect(isRevisionConflict(new Error("network down"))).toBe(false)
   })
 
@@ -41,7 +43,49 @@ describe("配置错误分类", () => {
     ).toBe(true)
     // BFF 已经映射成 helper_error，没有 detail 时无法确认是 busy。
     expect(isApplyBusy(new ApiError(409, "helper_error", "忙"))).toBe(false)
-    expect(isApplyBusy(new ApiError(409, "revision_conflict", "冲突"))).toBe(false)
+    expect(isApplyBusy(new ApiError(409, "revision_conflict", "冲突"))).toBe(
+      false
+    )
     expect(isApplyBusy(new Error("network down"))).toBe(false)
+  })
+})
+
+/**
+ * 脱敏 token（AC-95 / W25）：probe 把 `api.token` 脱敏成 `<redacted>`，BFF 对
+ * 保存/校验/应用三条路径都回 400；UI 必须在发请求前就拦住。
+ */
+describe("脱敏 token 检测", () => {
+  it("只认 api.token === <redacted>", () => {
+    expect(
+      hasRedactedToken(JSON.stringify({ api: { token: "<redacted>" } }))
+    ).toBe(true)
+    expect(
+      hasRedactedToken(
+        JSON.stringify({ capture: {}, api: { token: "<redacted>" } })
+      )
+    ).toBe(true)
+    // 真 token（包括像占位符的名字）不拦。
+    expect(
+      hasRedactedToken(JSON.stringify({ api: { token: "real-token" } }))
+    ).toBe(false)
+    expect(
+      hasRedactedToken(
+        JSON.stringify({
+          api: { token: "redacted" },
+          nested: { api: { token: "<redacted>" } },
+        })
+      )
+    ).toBe(false)
+  })
+
+  it("空正文/非法 JSON/非对象/无 api 段都不误报", () => {
+    expect(hasRedactedToken(null)).toBe(false)
+    expect(hasRedactedToken("")).toBe(false)
+    expect(hasRedactedToken("{ not json")).toBe(false)
+    expect(hasRedactedToken(JSON.stringify(["<redacted>"]))).toBe(false)
+    expect(hasRedactedToken(JSON.stringify({ api: "<redacted>" }))).toBe(false)
+    expect(hasRedactedToken(JSON.stringify({ api: { token: null } }))).toBe(
+      false
+    )
   })
 })

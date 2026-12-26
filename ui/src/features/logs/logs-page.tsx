@@ -1,9 +1,21 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
-import { RefreshCwIcon, ScrollTextIcon, SearchIcon } from "lucide-react"
+import {
+  CircleAlertIcon,
+  PauseIcon,
+  PlayIcon,
+  RadioIcon,
+  RefreshCwIcon,
+  ScrollTextIcon,
+  SearchIcon,
+  SquareIcon,
+  TriangleAlertIcon,
+} from "lucide-react"
 
 import { ApiError, errorMessage } from "@/api/client"
-import { useLogsQuery, type LogQuery } from "@/api/logs"
+import { LOGS_FALLBACK_POLL_MS, useLogsQuery, type LogQuery } from "@/api/logs"
+import { useLogsStream, type LogsStreamFailure } from "@/api/logs-stream"
+import { useSettingsQuery } from "@/api/settings"
 import type { LogEntry } from "@/api/types"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -33,6 +45,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Switch } from "@/components/ui/switch"
 import {
   Table,
   TableBody,
@@ -109,15 +122,121 @@ function LogRow({ entry }: { entry: LogEntry }) {
   )
 }
 
+function LogTable({ entries }: { entries: LogEntry[] }) {
+  return (
+    <Table>
+      <TableHeader>
+        <TableRow>
+          <TableHead className="w-48">时间</TableHead>
+          <TableHead className="w-24">级别</TableHead>
+          <TableHead className="w-40">unit</TableHead>
+          <TableHead>消息</TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {entries.map((entry, index) => (
+          <LogRow key={`${entry.ts}-${entry.unit}-${index}`} entry={entry} />
+        ))}
+      </TableBody>
+    </Table>
+  )
+}
+
+/**
+ * 失败标题：HTTP 429/503 在读不到的 body 里，只能结合设置页的名额推断。
+ * `active_streams >= stream_max` 说明多半是“并发名额已满”，否则按不可用处理。
+ */
+export function logsStreamFailureTitle(
+  failure: LogsStreamFailure,
+  atCapacity: boolean
+): string {
+  if (failure.kind === "unauthenticated") {
+    return "实时尾随会话已失效"
+  }
+  if (failure.kind === "expired") {
+    return "实时尾随已到期"
+  }
+  if (failure.kind === "closed" && atCapacity) {
+    return "实时尾随已达上限"
+  }
+  return "实时尾随不可用"
+}
+
 export function LogsPage() {
   const queryClient = useQueryClient()
   const [draft, setDraft] = useState<LogQuery>(DEFAULT_QUERY)
   const [query, setQuery] = useState<LogQuery>(DEFAULT_QUERY)
-  const logsQuery = useLogsQuery(query)
-  const entries = logsQuery.data?.entries ?? []
+  const [streamEnabled, setStreamEnabled] = useState(false)
+  const [streamPaused, setStreamPaused] = useState(false)
+  const [autoScroll, setAutoScroll] = useState(true)
+  // 实时尾随失败后回退到一次性查询的轮询（不静默停在旧数据上）。
+  const [fallback, setFallback] = useState(false)
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+
+  const logsQuery = useLogsQuery(query, { polling: fallback })
+  const settingsQuery = useSettingsQuery()
+  const stream = useLogsStream({
+    enabled: streamEnabled,
+    paused: streamPaused,
+    query,
+    onFatal: () => {
+      setFallback(true)
+      void logsQuery.refetch()
+    },
+  })
+
+  const streamMax = settingsQuery.data?.logs.stream_max ?? null
+  const activeStreams = settingsQuery.data?.logs.active_streams ?? null
+  const atCapacity =
+    streamMax !== null && activeStreams !== null && activeStreams >= streamMax
+  const streaming = streamEnabled && stream.failure === null
+  const streamEntries = stream.entries
+  const displayEntries = streaming
+    ? streamEntries
+    : (logsQuery.data?.entries ?? [])
   const unavailable =
+    !streaming &&
     logsQuery.error instanceof ApiError &&
     logsQuery.error.code === "logs_unavailable"
+
+  useEffect(() => {
+    if (!streaming || !autoScroll) {
+      return
+    }
+    const element = scrollRef.current
+    if (element) {
+      element.scrollTop = element.scrollHeight
+    }
+  }, [streaming, autoScroll, streamEntries.length])
+
+  const startStream = () => {
+    setFallback(false)
+    setStreamPaused(false)
+    setAutoScroll(true)
+    // 换一轮流：丢弃上次失败态与旧条目，重新从空列表开始尾随。
+    stream.restart()
+    setStreamEnabled(true)
+  }
+
+  const stopStream = () => {
+    stream.restart()
+    setStreamEnabled(false)
+    setStreamPaused(false)
+    setFallback(false)
+  }
+
+  const retryStream = () => {
+    setFallback(false)
+    stream.restart()
+  }
+
+  const entriesCardTitle = streaming
+    ? `实时尾随 · 已接收 ${streamEntries.length} 条`
+    : logsQuery.data
+      ? `${logsQuery.data.count} 条 · 来源 ${logsQuery.data.source}${
+          logsQuery.data.q ? ` · 过滤 “${logsQuery.data.q}”` : ""
+        }`
+      : "按条件查询 journald"
 
   return (
     <div className="flex flex-col gap-4">
@@ -254,21 +373,159 @@ export function LogsPage() {
               </Button>
             </div>
           </form>
+          <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-3 border-t pt-4">
+            <Field orientation="horizontal" className="w-auto">
+              <Switch
+                id="logs-stream"
+                checked={streamEnabled}
+                onCheckedChange={(checked) => {
+                  if (checked) {
+                    startStream()
+                  } else {
+                    stopStream()
+                  }
+                }}
+              />
+              <FieldLabel htmlFor="logs-stream">实时尾随</FieldLabel>
+            </Field>
+            <p className="text-xs text-muted-foreground">
+              SSE 长连接；按已提交的级别/时间窗/关键字建流，改筛选后自动重连。
+            </p>
+            <p
+              className="text-xs text-muted-foreground"
+              data-testid="logs-stream-capacity"
+            >
+              实时名额 {activeStreams ?? "—"} / {streamMax ?? "—"}
+            </p>
+          </div>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle>日志条目</CardTitle>
-          <CardDescription>
-            {logsQuery.data
-              ? `${logsQuery.data.count} 条 · 来源 ${logsQuery.data.source}
-                ${logsQuery.data.q ? ` · 过滤 “${logsQuery.data.q}”` : ""}`
-              : "按条件查询 journald"}
-          </CardDescription>
+          <CardTitle className="flex flex-wrap items-center gap-2">
+            {streaming ? (
+              <RadioIcon className="size-4" />
+            ) : (
+              <ScrollTextIcon className="size-4" />
+            )}
+            日志条目
+            {streaming ? (
+              <Badge
+                variant={stream.status === "open" ? "default" : "secondary"}
+              >
+                {stream.status === "open"
+                  ? "实时"
+                  : streamPaused
+                    ? "已暂停"
+                    : "连接中"}
+              </Badge>
+            ) : null}
+          </CardTitle>
+          <CardDescription>{entriesCardTitle}</CardDescription>
         </CardHeader>
-        <CardContent>
-          {logsQuery.isPending ? (
+        <CardContent className="flex flex-col gap-3">
+          {streamEnabled ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setStreamPaused((value) => !value)}
+              >
+                {streamPaused ? (
+                  <PlayIcon data-icon="inline-start" />
+                ) : (
+                  <PauseIcon data-icon="inline-start" />
+                )}
+                {streamPaused ? "继续" : "暂停"}
+              </Button>
+              {stream.failure ? (
+                <Button variant="outline" size="sm" onClick={retryStream}>
+                  <RefreshCwIcon data-icon="inline-start" />
+                  重新连接
+                </Button>
+              ) : null}
+              <Button variant="ghost" size="sm" onClick={stopStream}>
+                <SquareIcon data-icon="inline-start" />
+                停止
+              </Button>
+              {streaming ? (
+                <Field orientation="horizontal" className="ml-auto w-auto">
+                  <Switch
+                    id="logs-autoscroll"
+                    size="sm"
+                    checked={autoScroll}
+                    onCheckedChange={(checked) =>
+                      setAutoScroll(checked === true)
+                    }
+                  />
+                  <FieldLabel htmlFor="logs-autoscroll">自动滚动</FieldLabel>
+                </Field>
+              ) : null}
+            </div>
+          ) : null}
+
+          {streamEnabled && stream.failure ? (
+            <Alert
+              variant={
+                stream.failure.kind === "unauthenticated"
+                  ? "destructive"
+                  : "default"
+              }
+            >
+              {stream.failure.kind === "expired" ? (
+                <TriangleAlertIcon />
+              ) : (
+                <CircleAlertIcon />
+              )}
+              <AlertTitle>
+                {logsStreamFailureTitle(stream.failure, atCapacity)}
+              </AlertTitle>
+              <AlertDescription className="flex flex-col gap-1">
+                <span>{stream.failure.message}</span>
+                <span>
+                  已回退为每 {LOGS_FALLBACK_POLL_MS / 1000} 秒轮询（GET
+                  /logs），仍可手动查询/刷新；当前名额 {activeStreams ?? "—"} /{" "}
+                  {streamMax ?? "—"}。
+                </span>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {streaming && streamPaused ? (
+            <p className="text-xs text-muted-foreground">
+              已暂停接收新日志（连接已关闭）；继续会按当前筛选重新建流。
+            </p>
+          ) : null}
+
+          {streaming ? (
+            streamEntries.length === 0 ? (
+              <Empty className="border-0">
+                <EmptyHeader>
+                  <EmptyTitle>正在等待新日志</EmptyTitle>
+                  <EmptyDescription>
+                    已建立 SSE 流；journald 无新行时每 15 秒发一次心跳。
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ) : (
+              <div
+                ref={scrollRef}
+                className="max-h-[60vh] overflow-y-auto"
+                onScroll={(event) => {
+                  const element = event.currentTarget
+                  setAutoScroll(
+                    element.scrollHeight -
+                      element.scrollTop -
+                      element.clientHeight <
+                      24
+                  )
+                }}
+              >
+                <LogTable entries={streamEntries} />
+              </div>
+            )
+          ) : logsQuery.isPending ? (
             <div className="flex flex-col gap-2">
               {Array.from({ length: 8 }).map((_, index) => (
                 <Skeleton key={index} className="h-9 w-full" />
@@ -301,7 +558,7 @@ export function LogsPage() {
                 </Button>
               </EmptyContent>
             </Empty>
-          ) : entries.length === 0 ? (
+          ) : displayEntries.length === 0 ? (
             <Empty className="border-0">
               <EmptyHeader>
                 <EmptyTitle>没有匹配的日志</EmptyTitle>
@@ -312,21 +569,7 @@ export function LogsPage() {
             </Empty>
           ) : (
             <div className="overflow-x-auto">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead className="w-48">时间</TableHead>
-                    <TableHead className="w-24">级别</TableHead>
-                    <TableHead className="w-40">unit</TableHead>
-                    <TableHead>消息</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {entries.map((entry, index) => (
-                    <LogRow key={`${entry.ts}-${index}`} entry={entry} />
-                  ))}
-                </TableBody>
-              </Table>
+              <LogTable entries={displayEntries} />
             </div>
           )}
         </CardContent>

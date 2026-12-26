@@ -20,6 +20,7 @@ import {
   configFailureDetail,
   configQueryKey,
   draftByteSize,
+  hasRedactedToken,
   isApplyBusy,
   isHelperUnavailable,
   isHelperUnsupported,
@@ -78,9 +79,12 @@ import {
   FieldLabel,
 } from "@/components/ui/field"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Separator } from "@/components/ui/separator"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 import { formatBytes, formatNumber } from "@/lib/format"
+
+import { configRiskHints } from "./config-hints"
 
 type Feedback = {
   tone: "error" | "warning"
@@ -414,16 +418,32 @@ export function ConfigPage() {
   const dirty = content !== null && baseline !== null && content !== baseline
   const byteSize = content === null ? 0 : draftByteSize(content)
   const tooLarge = byteSize > MAX_DRAFT_BYTES
+  // 脱敏占位符：来自 GET /config 的有效配置（或在升级前存下的草稿）。
+  // 保存/校验/应用都等于用 `<redacted>` 覆盖真实 token，BFF 也会 400；UI 先拦。
+  const redactedToken = hasRedactedToken(content)
+  // contract-v1.5.0 新配置段的风险提示（允许的组合，但后果要说清楚）。
+  const riskHints = configRiskHints(content)
   const revisionsReady = revisionsQuery.isSuccess
   const canSaveDraft =
-    canEdit && !draftUnavailable && content !== null && byteSize > 0 && !tooLarge
+    canEdit &&
+    !draftUnavailable &&
+    !redactedToken &&
+    content !== null &&
+    byteSize > 0 &&
+    !tooLarge
   const canValidate =
-    canEdit && !draftUnavailable && content !== null && byteSize > 0 && !tooLarge
+    canEdit &&
+    !draftUnavailable &&
+    !redactedToken &&
+    content !== null &&
+    byteSize > 0 &&
+    !tooLarge
   // expected_revision 只能来自已成功加载的 revisions.active：没加载成功就
   // 不知道活动版本，此时 apply 必须禁用，而不是默默地不加乐观锁。
   const canApplyDraft =
     canApply &&
     !draftUnavailable &&
+    !redactedToken &&
     revisionsReady &&
     draft !== null &&
     content !== null &&
@@ -433,6 +453,9 @@ export function ConfigPage() {
   const applyBlockedReason = (() => {
     if (applyGate) {
       return applyGate.requires
+    }
+    if (redactedToken) {
+      return "api.token 是脱敏占位符，请重新输入或删除该字段"
     }
     if (draftUnavailable) {
       return "草稿加载失败，重试成功后才能应用"
@@ -836,8 +859,28 @@ export function ConfigPage() {
                 </AlertDescription>
               </Alert>
             ) : null}
+            {redactedToken ? (
+              <Alert variant="destructive">
+                <ShieldAlertIcon />
+                <AlertTitle>api.token 是脱敏占位符 &lt;redacted&gt;</AlertTitle>
+                <AlertDescription className="flex flex-col gap-1">
+                  <span>
+                    这份正文来自 probe
+                    脱敏后的有效配置。原样保存、校验或应用会用占位符覆盖真实
+                    token（BFF 会返回 400 invalid_draft）。
+                  </span>
+                  <span>
+                    请重新输入真实 token，或删除{" "}
+                    <code className="font-mono">api.token</code>{" "}
+                    字段后再继续；在此之前保存/校验/应用已禁用。
+                  </span>
+                </AlertDescription>
+              </Alert>
+            ) : null}
             <FieldGroup>
-              <Field data-invalid={tooLarge ? true : undefined}>
+              <Field
+                data-invalid={tooLarge || redactedToken ? true : undefined}
+              >
                 <FieldLabel htmlFor="config-editor">配置草稿 JSON</FieldLabel>
                 <Textarea
                   id="config-editor"
@@ -847,7 +890,7 @@ export function ConfigPage() {
                     setValidation(null)
                   }}
                   readOnly={!canEdit || draftUnavailable}
-                  aria-invalid={tooLarge ? true : undefined}
+                  aria-invalid={tooLarge || redactedToken ? true : undefined}
                   spellCheck={false}
                   rows={18}
                   className="max-h-[70vh] min-h-[420px] resize-y font-mono text-xs leading-relaxed"
@@ -873,17 +916,52 @@ export function ConfigPage() {
                 )}
               </Field>
             </FieldGroup>
+            <Separator />
+            <div className="flex flex-col gap-2 text-xs text-muted-foreground">
+              <p className="text-sm font-medium text-foreground">
+                contract-v1.5.0 配置段
+              </p>
+              <ul className="flex list-disc flex-col gap-1 pl-4">
+                <li>
+                  <code className="font-mono">
+                    connector_state.control_business
+                  </code>
+                  （默认 true）：false 表示只观测/展示 connector 状态，Kafka C
+                  时不会停 capture/spool；{" "}
+                  <code className="font-mono">state_file</code> 默认
+                  /run/probe/egress/connector-state.json，enabled=true
+                  时不能为空。
+                </li>
+                <li>
+                  <code className="font-mono">suricata.enabled</code>（默认
+                  false）：只表示部署里有以{" "}
+                  <code className="font-mono">spool.handoff</code> 为输入的
+                  sidecar；启用前需要{" "}
+                  <code className="font-mono">spool.handoff_enabled=true</code>
+                  ，否则健康报 misconfigured（配置允许，但不喂数据）。
+                </li>
+              </ul>
+            </div>
+            {riskHints.map((hint) => (
+              <Alert key={hint.title}>
+                <TriangleAlertIcon />
+                <AlertTitle>{hint.title}</AlertTitle>
+                <AlertDescription>{hint.detail}</AlertDescription>
+              </Alert>
+            ))}
             {canApplyDraft ? null : (
               <p className="text-xs text-muted-foreground">
-                {draftUnavailable
-                  ? "草稿加载失败；重试成功前不能应用。"
-                  : draft === null
-                    ? "应用前请先保存草稿。"
-                    : dirty
-                      ? "编辑器有未保存改动；应用只会使用已保存的草稿。"
-                      : revisionsReady
-                        ? "当前能力或草稿状态不允许应用。"
-                        : "历史版本未就绪；确认不了 active revision 前不应用。"}
+                {redactedToken
+                  ? "api.token 是脱敏占位符；重新输入或删除该字段前不能应用。"
+                  : draftUnavailable
+                    ? "草稿加载失败；重试成功前不能应用。"
+                    : draft === null
+                      ? "应用前请先保存草稿。"
+                      : dirty
+                        ? "编辑器有未保存改动；应用只会使用已保存的草稿。"
+                        : revisionsReady
+                          ? "当前能力或草稿状态不允许应用。"
+                          : "历史版本未就绪；确认不了 active revision 前不应用。"}
               </p>
             )}
           </CardContent>

@@ -20,6 +20,36 @@ import { formatIso, formatTime } from "@/lib/format"
 // 与 BFF 的草稿上限保持一致：48 KiB（字节数按 UTF-8 计算，不是字符数）。
 export const MAX_DRAFT_BYTES = 48 * 1024
 
+/**
+ * probe 的 `GET /api/v1/config/effective` 把 `api.token` 脱敏成这个占位符。
+ * 把它原样存回/校验/应用就是用占位符覆盖真实 token。
+ */
+export const REDACTED_TOKEN = "<redacted>"
+
+/**
+ * 正文里出现 `api.token === "<redacted>"` 就说明它来自脱敏的有效配置（或升级前
+ * 存下的草稿）。BFF 在保存/校验/应用三条路径上都会 400 `invalid_draft`，UI 先拦。
+ */
+export function hasRedactedToken(content: string | null): boolean {
+  if (content === null || content.trim() === "") {
+    return false
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(content) as unknown
+  } catch {
+    return false
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return false
+  }
+  const api = (parsed as Record<string, unknown>).api
+  if (api === null || typeof api !== "object" || Array.isArray(api)) {
+    return false
+  }
+  return (api as Record<string, unknown>).token === REDACTED_TOKEN
+}
+
 export const configQueryKey = ["config"] as const
 export const effectiveConfigQueryKey = ["config", "effective"] as const
 export const configDraftQueryKey = ["config", "draft"] as const
