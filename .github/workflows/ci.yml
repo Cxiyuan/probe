@@ -114,6 +114,125 @@ jobs:
           report_state "both_down"
           echo "runner supports veth: YES (${local_if}<->${peer_if})"
 
+  e2e-veth-harness:
+    name: e2e-veth-harness (blocking data-path E2E)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # FEAT-07 / issue #73：真实 probe + 真实 probe-connector；只替换 Zeek/Suricata 两个对端。
+    # 与 e2e-veth-probe（runner 能力探测、continue-on-error）独立：本 job 的断言失败即失败。
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev iproute2 util-linux
+      - name: Build probe and probe-connector
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-e2e \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPROBE_WERROR=ON \
+            -DPROBE_BUILD_TESTS=OFF
+          cmake --build build-e2e --target probe probe-connector --parallel "$(nproc)"
+      - name: Install contract validator dependency
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet -r src/contracts/ocsf-v1/requirements.txt
+      - name: "Run veth end-to-end harness (root: netns/tmpfs/AF_PACKET)"
+        run: |
+          set -euo pipefail
+          sudo -E env PATH="${PATH}" "$(command -v python3)" tests/e2e-veth/run_e2e.py \
+            --probe "${GITHUB_WORKSPACE}/build-e2e/probe" \
+            --connector "${GITHUB_WORKSPACE}/build-e2e/probe-connector" \
+            --workdir "${GITHUB_WORKSPACE}/.ci-e2e-veth" \
+            --summary "${GITHUB_WORKSPACE}/.ci-e2e-veth/summary.json"
+      - name: Validate mock Kafka topics with the OCSF contract tools
+        run: |
+          set -euo pipefail
+          # .ci-e2e-veth 由 root 运行 harness 创建，非 root 无法在该目录写文件；
+          # 这里以 root 执行 validator 并把报告写回该目录。
+          sudo -E env PATH="${PATH}" PYTHONPATH=src/contracts/ocsf-v1/tools \
+            "$(command -v python3)" -m probe_ocsf.cli consume \
+            --topics-dir .ci-e2e-veth/validation/topics \
+            | sudo tee .ci-e2e-veth/contract-report.json
+          python - <<'PY'
+          import json
+          with open(".ci-e2e-veth/contract-report.json", encoding="utf-8") as handle:
+              report = json.load(handle)
+          assert report["ok"] is True
+          assert {item["topic"] for item in report["topics"]} == {
+              "probe.zeek.v1",
+              "probe.suricata.alert.v1",
+          }
+          PY
+      - name: Show summary and diagnostics
+        if: always()
+        run: |
+          set +e
+          if [ -f .ci-e2e-veth/summary.json ]; then
+            cat .ci-e2e-veth/summary.json
+          fi
+          for file in .ci-e2e-veth/diagnostics-*.txt; do
+            if [ -f "${file}" ]; then
+              echo "::group::${file}"
+              cat "${file}"
+              echo "::endgroup::"
+            fi
+          done
+          ip -br link || true
+          ip netns list || true
+      - name: Make artifacts readable
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -d .ci-e2e-veth ]; then
+            sudo chmod -R a+rX .ci-e2e-veth
+          fi
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-veth-harness-artifacts
+          path: .ci-e2e-veth/
+          # .ci-e2e-veth 以点开头；upload-artifact v4 默认跳过隐藏路径，
+          # 不打开该开关会导致诊断/summary 永远上传不上去（只有 warn）。
+          include-hidden-files: true
+          if-no-files-found: warn
+      - name: Cleanup netns/tmpfs/processes
+        if: always()
+        run: |
+          set +e
+          if [ -f .ci-e2e-veth/names.env ]; then
+            . .ci-e2e-veth/names.env
+            if [ -n "${MOUNTS:-}" ]; then
+              for mount_point in ${MOUNTS}; do
+                sudo umount -l "${mount_point}" 2>/dev/null
+              done
+            fi
+            if [ -n "${NETNS:-}" ]; then
+              sudo ip netns del "${NETNS}" 2>/dev/null
+            fi
+            if [ -n "${LINKS:-}" ]; then
+              for link in ${LINKS}; do
+                sudo ip link del "${link}" 2>/dev/null
+              done
+            fi
+            if [ -n "${SHM_DIR:-}" ]; then
+              sudo rm -rf "${SHM_DIR}"
+            fi
+          fi
+          sudo pkill -f 'tests/e2e-veth/zeek_stub.py' 2>/dev/null
+          sudo pkill -f 'tests/e2e-veth/suricata_stub.py' 2>/dev/null
+          sudo pkill -f "${GITHUB_WORKSPACE}/build-e2e/probe-connector" 2>/dev/null
+          sudo pkill -f "${GITHUB_WORKSPACE}/build-e2e/probe" 2>/dev/null
+          sudo rm -rf "${GITHUB_WORKSPACE}/.ci-e2e-veth"
+
   build-test:
     name: build-test
     runs-on: ubuntu-24.04
