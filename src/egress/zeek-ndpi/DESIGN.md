@@ -134,8 +134,22 @@ M2a 在 M1 五列之外增加可选列，回答三类问题：
 risk/score/时间可解析为数字。M2a 套件的成功标记为
 `NDPI::Zeek M2a metadata assertions passed`，M1 标记保持不变。
 
-CI run（`zeek-ndpi` image-smoke / plugin-clang-tidy / plugin-sanitizer、
-`zeek-writer`、`ci`）的 run id 与结论见 PR 描述；DESIGN 在拿到 run id 后回填。
+CI 实测（代码提交 `8f1349e`，全部在 GitHub Actions 执行，本地不构建）：
+
+- `zeek-ndpi` run 51910887444：image-smoke、plugin-clang-tidy、
+  plugin-sanitizer 全绿；image-smoke 与 sanitizer 日志均出现
+  `NDPI::Zeek M1 pcap assertions passed` 与
+  `NDPI::Zeek M2a metadata assertions passed`。
+- `zeek-writer` run 51910887486：writer-core、writer-e2e 全绿；writer-e2e
+  输出 `pcap envelopes validated: 31 records`，M1/M2a 断言均通过。
+- `ci` run 51910887655：17 个 job 全绿（clang-tidy、sanitizer ASan+UBSan、
+  build-test、coverage、connector-e2e、e2e-veth-harness、suricata-e2e 等）。
+- push 事件对应 run 51910883549 / 51910883609 / 51910883565 同样全绿。
+
+首次 run 51909286575 曾失败：m2a 的 SYN 没有 TCP 选项，nDPI 6.0 将其判为
+扫描器指纹（`NDPI_MALICIOUS_FINGERPRINT`，bit 28），使 risk=268435520、
+score=200。m2a fixture 改为让 SYN 携带常规 TCP 选项后，risk 恢复为仅
+self-signed 的 64/100，上述 run 全绿。本文档的回填提交只修改 DESIGN.md。
 
 ## 6. 未覆盖 / 未实现
 
