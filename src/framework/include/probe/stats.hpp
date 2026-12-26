@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 
+#include "probe/business.hpp"
 #include "probe/spool.hpp"
 #include "probe/types.hpp"
 
@@ -91,6 +92,7 @@ struct FlowCounters {
 struct SpoolGauges {
     bool enabled = false;
     bool running = false;
+    bool handoff_enabled = false;
     SpoolState state = SpoolState::kDisabled;
 
     // 累计计数
@@ -117,6 +119,16 @@ struct SpoolGauges {
     std::uint64_t disk_low_events = 0;           // 进入 disk_low 的次数
     std::uint64_t disk_recovered_events = 0;     // 从 disk_low/write_error 恢复的次数
     std::uint64_t budget_warnings = 0;           // 启动时预算超出磁盘容量的告警次数
+
+    // FEAT-03 handoff（FEAT-06b 暴露 gauge）。linked/pending 是当前完整段的快照：
+    // linked_segments = 已成功建立 ready 链接（或确认已被容器移入 quarantine）的段；
+    // pending_links = 尚未成功链接、等待周期重试的段；errors 是进程启动以来的
+    // 链接/删除/扫描失败累计次数（只增不减），last_error 为最近一条脱敏错误文本。
+    std::string handoff_dir;
+    std::uint64_t handoff_linked_segments = 0;
+    std::uint64_t handoff_pending_links = 0;
+    std::uint64_t handoff_errors = 0;
+    std::string handoff_last_error;
 
     // 当前值（gauge）
     std::uint64_t used_bytes = 0;  // 完整段 + 当前段（含 pcap 全局头）
@@ -146,6 +158,8 @@ struct StatsSnapshot {
     std::array<EngineCounters, kEngineCount> engines{};
     FlowCounters flow;
     SpoolGauges spool;
+    // FEAT-06b：业务状态机与 capture 线程真实状态（由 BusinessController 发布）。
+    BusinessStatus business;
 };
 
 // 计数类接口由 capture 线程、dispatch 工作线程与 API 线程并发调用，实现必须线程安全。
@@ -173,6 +187,10 @@ public:
     // pcap spool 计数/状态（FEAT-02）。默认空实现。只能由 spool worker 线程调用；
     // 实现可以在此加与 snapshot 共享的互斥锁（该锁不与 capture 线程的 on_* 共享）。
     virtual void on_spool_gauges(const SpoolGauges& gauges) noexcept { (void)gauges; }
+
+    // 业务状态机/capture 真实状态（FEAT-06b）。默认空实现。由 BusinessController
+    // 在状态切换或失败更新时调用；实现需线程安全（不与 capture 线程的 on_* 共享锁）。
+    virtual void on_business_status(const BusinessStatus& status) noexcept { (void)status; }
 
     // 快照必须可在抓包过程中调用，不阻塞收包路径。实现约束：
     //  - on_* 使用 std::atomic 以 relaxed 累加；snapshot 以 relaxed 读取，允许非严格一致视图；

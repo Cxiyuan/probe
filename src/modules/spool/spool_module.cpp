@@ -39,6 +39,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -52,6 +53,7 @@
 #include <unistd.h>
 
 #include "probe/stats.hpp"
+#include "probe/text.hpp"
 #include "probe/types.hpp"
 #include "spool_testing.hpp"
 
@@ -65,6 +67,8 @@ constexpr std::size_t kPcapRecordHeaderBytes = 16;
 constexpr std::uint32_t kPcapSnaplen = 262144;  // capture.snaplen 的最大允许值
 constexpr std::uint32_t kPcapLinkTypeEthernet = 1;
 constexpr std::size_t kBatchMaxFrames = 256;
+constexpr std::size_t kMaxHandoffErrorBytes = 512;
+constexpr std::size_t kMaxHandoffPathBytes = 4096;
 constexpr std::chrono::milliseconds kWorkerWaitInterval{250};
 constexpr std::int64_t kSweepIntervalMs = 1000;
 constexpr std::int64_t kAuditLogIntervalMs = 30000;
@@ -75,6 +79,7 @@ std::atomic<unsigned> g_write_fault{0};
 std::atomic<bool> g_short_injected{false};
 std::atomic<bool> g_remove_fail{false};
 std::atomic<bool> g_writer_stall{false};
+std::atomic<bool> g_worker_abort{false};
 std::atomic<bool> g_free_override_set{false};
 std::atomic<std::uint64_t> g_free_override{0};
 std::atomic<bool> g_capacity_override_set{false};
@@ -354,6 +359,13 @@ struct OrphanPartial {
     std::uint64_t bytes = 0;
 };
 
+// 段文件已删除、但 ready 硬链接删除失败：链接仍占 inode 空间，字节在链接删除前
+// 继续计入 used_bytes_，由周期扫描重试；重启时 reconcile 也会清理残留链接。
+struct OrphanHandoffLink {
+    fs::path path;
+    std::uint64_t bytes = 0;
+};
+
 bool has_control_character(const std::string& text) {
     for (const char value : text) {
         const auto byte = static_cast<unsigned char>(value);
@@ -474,6 +486,15 @@ private:
         if (running_.load(std::memory_order_relaxed)) {
             return OpResult::success();  // 幂等
         }
+        // 防御性兜底：worker 可能已因异常退出（running_=false）但 std::thread
+        // 仍 joinable；直接对它赋新线程会 std::terminate。先 join 并把残留队列
+        // 按降级丢弃处理。
+        if (worker_.joinable()) {
+            worker_.join();
+            drop_pending_queue_as_degraded();
+        }
+        // stop() 通过递增 generation 取消本次扫描（不持 lifecycle 锁即可置位）。
+        start_generation_ = stop_generation_.load(std::memory_order_acquire);
         if (!config_.enabled) {
             stop_requested_.store(false, std::memory_order_relaxed);
             state_.store(SpoolState::kDisabled, std::memory_order_relaxed);
@@ -482,6 +503,17 @@ private:
         }
 
         stop_requested_.store(false, std::memory_order_relaxed);
+        // FEAT-06b：业务从 stopped 恢复到 running 会再次调用 start()。必须清空
+        // 上一次运行的段索引/占用，再重新扫描目录对账；否则 recover_existing
+        // 会把同一批段重复登记、used_bytes 重复累计。
+        segments_.clear();
+        orphan_partials_.clear();
+        orphan_handoff_links_.clear();
+        used_bytes_ = 0;
+        effective_max_bytes_ = config_.max_bytes;
+        watermark_bytes_ = 0;
+        next_sweep_ms_ = 0;
+        next_recovery_ms_ = 0;
         state_.store(SpoolState::kStarting, std::memory_order_relaxed);
         publish();
 
@@ -504,6 +536,9 @@ private:
 
         std::string recovery_error;
         if (!recover_existing(recovery_error)) {
+            if (start_cancelled()) {
+                return cancel_start();
+            }
             state_.store(SpoolState::kUnavailable, std::memory_order_relaxed);
             publish();
             log(LogLevel::kError,
@@ -512,6 +547,9 @@ private:
                                      "spool: " + recovery_error);
         }
         reconcile_handoff();
+        if (start_cancelled()) {
+            return cancel_start();
+        }
 
         running_.store(true, std::memory_order_relaxed);
         if (effective_max_bytes_ == 0) {
@@ -551,6 +589,23 @@ private:
                      : std::string()) +
                 ")");
         return OpResult::success();
+    }
+
+    // 启动扫描是否已被 stop() 取消（stop() 在取 lifecycle 锁之前递增 generation，
+    // 因此即使 start 正持锁扫描也能被尽快打断）。
+    bool start_cancelled() const noexcept {
+        return stop_generation_.load(std::memory_order_acquire) != start_generation_;
+    }
+
+    OpResult cancel_start() {
+        segments_.clear();
+        orphan_partials_.clear();
+        orphan_handoff_links_.clear();
+        used_bytes_ = 0;
+        state_.store(SpoolState::kStopped, std::memory_order_relaxed);
+        publish();
+        log(LogLevel::kInfo, "spool: start cancelled by stop request");
+        return OpResult::failure(OpStatus::kInternal, "spool: start cancelled");
     }
 
 public:
@@ -608,30 +663,28 @@ public:
 
     void stop() noexcept override {
         try {
-            {
-                std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
-                // acquire 与 worker_main 的 release 配对：worker 退出后其普通计数
-                // （segments_/used_bytes_ 等）对停机路径可见。
-                if (!running_.load(std::memory_order_acquire)) {
-                    if (config_.enabled &&
-                        state_.load(std::memory_order_relaxed) != SpoolState::kUnavailable) {
-                        state_.store(SpoolState::kStopped, std::memory_order_relaxed);
-                    }
-                    // 启动失败（unavailable）时没有 worker，停机前再发布一次计数，
-                    // 让停机摘要/审计能看到降级期间的丢弃数。
-                    publish();
-                    return;
-                }
-                stop_requested_.store(true, std::memory_order_relaxed);
-            }
+            // 先请求取消可能正在进行的 start() 目录扫描（无需 lifecycle 锁）；
+            // stop 随后获取 lifecycle 锁时，扫描会尽快退出，避免停机被长扫描拖住。
+            stop_generation_.fetch_add(1, std::memory_order_acq_rel);
+            std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+            stop_requested_.store(true, std::memory_order_relaxed);
             cv_.notify_all();
+            // 无条件 join：worker 可能已因异常退出（running_=false）但 std::thread
+            // 仍 joinable；不 join 就再次 start() 会对 joinable thread 赋值而
+            // std::terminate。worker 不依赖 lifecycle 锁，持锁 join 安全。
             if (worker_.joinable()) {
                 worker_.join();
             }
-            std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+            // worker 已退出后残留的队列帧不再写盘，计入降级丢弃；正常 stop 路径
+            // 的队列已由 worker drain_on_stop() 写盘，此处为空操作。
+            drop_pending_queue_as_degraded();
             running_.store(false, std::memory_order_relaxed);
-            state_.store(config_.enabled ? SpoolState::kStopped : SpoolState::kDisabled,
-                         std::memory_order_relaxed);
+            if (!config_.enabled) {
+                state_.store(SpoolState::kDisabled, std::memory_order_relaxed);
+            } else if (state_.load(std::memory_order_relaxed) != SpoolState::kUnavailable) {
+                // 启动失败（unavailable）保持可见，不被停机覆盖。
+                state_.store(SpoolState::kStopped, std::memory_order_relaxed);
+            }
             publish();
             log(LogLevel::kDebug, "spool: stopped");
         } catch (...) {
@@ -905,6 +958,9 @@ private:
         if (!config_.handoff_enabled) {
             return;
         }
+        if (start_cancelled()) {
+            return;
+        }
         const std::set<std::string> quarantined = read_quarantine_names();
 
         std::set<std::string> spool_names;
@@ -923,6 +979,9 @@ private:
             return;
         }
         for (const fs::directory_entry& entry : iterator) {
+            if (start_cancelled()) {
+                return;
+            }
             const std::string name = entry.path().filename().string();
             std::int64_t start_ms = 0;
             std::uint64_t seq = 0;
@@ -951,6 +1010,9 @@ private:
         std::size_t kept = 0;
         std::size_t quarantined_skipped = 0;
         for (SegmentInfo& info : segments_) {
+            if (start_cancelled()) {
+                return;
+            }
             const std::string name = info.path.filename().string();
             if (quarantine_contains_name(quarantined, name)) {
                 info.linked = true;
@@ -999,6 +1061,14 @@ private:
 
     void handoff_error(const std::string& message) noexcept {
         handoff_errors_++;
+        try {
+            // 保留最近一条错误供 /api/v1/stats 的 spool.handoff.last_error 展示
+            // （API 侧按 512 B 脱敏限长；这里只保存原文，避免在 noexcept 路径
+            // 做多余分配之外的复杂处理）。
+            last_handoff_error_ = message;
+        } catch (...) {
+            (void)0;
+        }
         if (handoff_limiter_.allow(monotonic_millis())) {
             safe_log(LogLevel::kWarn, "spool: " + message);
         }
@@ -1092,6 +1162,10 @@ private:
         std::vector<ScannedSegment> scanned;
         std::uint64_t max_seq = 0;
         for (const fs::directory_entry& entry : iterator) {
+            if (start_cancelled()) {
+                error = "spool: start cancelled";
+                return false;
+            }
             const std::string name = entry.path().filename().string();
             std::int64_t start_ms = 0;
             std::uint64_t seq = 0;
@@ -1144,6 +1218,10 @@ private:
                   });
 
         for (const ScannedSegment& item : scanned) {
+            if (start_cancelled()) {
+                error = "spool: start cancelled";
+                return false;
+            }
             segments_.push_back(item.info);
             used_bytes_ += item.info.bytes;
         }
@@ -1192,6 +1270,11 @@ private:
         std::vector<QueuedFrame> batch;
         batch.reserve(kBatchMaxFrames);
         while (true) {
+            if (g_worker_abort.load(std::memory_order_relaxed)) {
+                // 测试注入：模拟 worker 内部异常退出（running_ 由 worker_main 置 false，
+                // 但 std::thread 仍 joinable）。
+                throw std::runtime_error("spool: test-injected worker abort");
+            }
             bool stopping = false;
             {
                 std::unique_lock<std::mutex> lock(queue_mutex_);
@@ -1233,6 +1316,7 @@ private:
                 next_sweep_ms_ = now_mono + kSweepIntervalMs;
                 retry_orphan_partials();
                 retry_pending_handoff();
+                retry_orphan_handoff_links();
                 refresh_free_bytes();
                 evict_segments(wall_millis());
             }
@@ -1257,6 +1341,7 @@ private:
         next_sweep_ms_ = now_mono + kSweepIntervalMs;
         retry_orphan_partials();
         retry_pending_handoff();
+        retry_orphan_handoff_links();
         const bool known = refresh_free_bytes();
         if (known && last_free_bytes_ < config_.min_free_bytes) {
             enter_disk_low();
@@ -1650,6 +1735,27 @@ private:
         }
     }
 
+    // 段已删除、ready 链接删除失败的残留：链接消失前继续占磁盘，删除成功后才
+    // 释放 used_bytes_（重启时 reconcile 也会清理这类无主链接）。
+    void retry_orphan_handoff_links() {
+        if (orphan_handoff_links_.empty()) {
+            return;
+        }
+        for (auto it = orphan_handoff_links_.begin(); it != orphan_handoff_links_.end();) {
+            std::error_code ec;
+            if (!remove_file(it->path, ec)) {
+                ++it;
+                continue;
+            }
+            release_used_bytes(it->bytes);
+            log_rate_limited(LogLevel::kInfo,
+                             "spool: removed orphan handoff link " + it->path.string() +
+                                 " bytes=" + std::to_string(it->bytes),
+                             monotonic_millis());
+            it = orphan_handoff_links_.erase(it);
+        }
+    }
+
     void evict_segments(std::int64_t now_wall_ms) {
         while (!segments_.empty()) {
             const SegmentInfo& oldest = segments_.front();
@@ -1663,20 +1769,16 @@ private:
             }
             const std::uint64_t bytes = oldest.bytes;
             const std::uint64_t seq = oldest.seq;
+            const fs::path ready =
+                config_.handoff_enabled
+                    ? handoff_path(oldest.path.filename().string())
+                    : fs::path();
             std::error_code remove_error;
-            // 先删 ready 硬链接再删 spool 文件：同一 inode 的磁盘空间要等两个名字
-            // 都消失才释放；ready 链接删不掉时推迟淘汰，保持 budget 记账与真实占用一致。
-            if (config_.handoff_enabled) {
-                const fs::path ready = handoff_path(oldest.path.filename().string());
-                fs::remove(ready, remove_error);
-                if (remove_error) {
-                    handoff_error("cannot remove handoff link " + ready.string() + ": " +
-                                  remove_error.message() + "; deferring eviction");
-                    return;  // 下轮再试，避免忙循环
-                }
-            }
-            fs::remove(oldest.path, remove_error);
-            if (remove_error) {
+            // 顺序：先删 spool 段，成功后再删 ready 硬链接。段删除失败时链接保持
+            // 完整，linked_segments/pending_links 与磁盘真实状态一致；段删除成功
+            // 而链接删除失败时，链接作为 orphan 继续计入 used_bytes_ 并周期重试，
+            // 避免预算记账低估真实占用。
+            if (!remove_file(oldest.path, remove_error)) {
                 write_errors_++;
                 log_rate_limited(LogLevel::kError,
                                  "spool: cannot evict segment " + oldest.path.string() + ": " +
@@ -1684,7 +1786,19 @@ private:
                                  monotonic_millis());
                 return;  // 下轮再试，避免忙循环
             }
-            release_used_bytes(bytes);
+            bool link_removed = true;
+            if (config_.handoff_enabled) {
+                std::error_code link_error;
+                if (!remove_file(ready, link_error)) {
+                    link_removed = false;
+                    handoff_error("cannot remove handoff link " + ready.string() + ": " +
+                                  link_error.message() + "; will retry");
+                    orphan_handoff_links_.push_back(OrphanHandoffLink{ready, bytes});
+                }
+            }
+            if (link_removed) {
+                release_used_bytes(bytes);
+            }
             const char* reason = expired ? "retention" : "budget";
             if (expired) {
                 segments_evicted_retention_++;
@@ -1756,6 +1870,31 @@ private:
         gauges.oldest_segment_started_ms = segments_.empty() ? 0 : segments_.front().start_ms;
         gauges.free_bytes = last_free_bytes_;
         gauges.min_free_bytes = config_.min_free_bytes;
+        // FEAT-03 handoff gauge（FEAT-06b 暴露）。linked/pending 只统计完整段；
+        // 淘汰后段从 segments_ 移除，计数同步下降。errors 是进程启动以来的累计值。
+        gauges.handoff_enabled = config_.handoff_enabled;
+        try {
+            gauges.handoff_dir = sanitize_utf8(config_.handoff_dir, kMaxHandoffPathBytes);
+            if (config_.handoff_enabled) {
+                std::uint64_t linked = 0;
+                std::uint64_t pending = 0;
+                for (const SegmentInfo& info : segments_) {
+                    if (info.linked) {
+                        ++linked;
+                    } else {
+                        ++pending;
+                    }
+                }
+                gauges.handoff_linked_segments = linked;
+                gauges.handoff_pending_links = pending;
+                gauges.handoff_errors = handoff_errors_;
+                gauges.handoff_last_error =
+                    sanitize_utf8(last_handoff_error_, kMaxHandoffErrorBytes);
+            }
+        } catch (...) {
+            // 脱敏/拷贝失败只丢失 handoff gauge，不影响 spool 状态与计数。
+            (void)0;
+        }
         try {
             std::lock_guard<std::mutex> guard(queue_mutex_);
             gauges.queue_depth = static_cast<std::uint64_t>(queue_.size());
@@ -1793,6 +1932,10 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<SpoolState> state_{SpoolState::kDisabled};
+    // stop() 在取 lifecycle 锁前递增；start_impl 记录进入时的值，扫描期间发现
+    // 变化即取消本次启动（避免停机等待整个目录扫描）。
+    std::atomic<std::uint64_t> stop_generation_{0};
+    std::uint64_t start_generation_ = 0;
 
     std::mutex queue_mutex_;
     std::condition_variable cv_;
@@ -1834,10 +1977,12 @@ private:
     fs::path handoff_dir_;
     std::int64_t last_handoff_mtime_ns_ = 0;
     std::uint64_t handoff_errors_ = 0;
+    std::string last_handoff_error_;
     LogLimiter handoff_limiter_;
 
     std::deque<SegmentInfo> segments_;
     std::vector<OrphanPartial> orphan_partials_;
+    std::vector<OrphanHandoffLink> orphan_handoff_links_;
 
     // 当前写入段。段内记录只有 fsync+close+rename 成功后才提交到 frames_written_/
     // bytes_written_；段被丢弃时这些记录转入 degraded_drops_/degraded_drop_bytes_。
@@ -1888,6 +2033,10 @@ void set_remove_fail(bool fail) noexcept {
 
 void set_writer_stall(bool stalled) noexcept {
     g_writer_stall.store(stalled, std::memory_order_relaxed);
+}
+
+void set_worker_abort(bool abort) noexcept {
+    g_worker_abort.store(abort, std::memory_order_relaxed);
 }
 
 void set_free_bytes_override(std::uint64_t bytes) noexcept {

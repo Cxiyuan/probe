@@ -46,6 +46,26 @@
   - FEAT-03 sidecar 交接（默认关闭）：`spool.handoff_enabled=true` 时完整段额外以硬链接
     出现在 `handoff_dir`（默认 `/xbits/data/spool-ready`，group `handoff_gid`），供独立
     Suricata 容器消费；spool 保留/预算语义不变。契约见 `src/suricata-eve/DESIGN.md`。
+- FEAT-06a/06b 控制面（`contract-v1.5.0`，只增字段）：
+  - 新增顶层配置段 `connector_state`（`enabled`/`state_file`/`stale_ms`/
+    `control_business`，默认开启）与 `suricata.enabled`（默认 false）。
+  - `/api/v1/health`、`/api/v1/stats` 新增顶层 `business`：
+    `state`（running/stopping/stopped/starting）、`reason`（`kafka_unavailable` 或 null）、
+    `since_ms`、`control_enabled`、`last_error`。
+  - Kafka C 态动作（D8.3）：connector 状态文件 fresh C 时停止 capture 线程、Zeek 送帧与
+    pcap spool（`spool.stop()` finalize 当前段），Suricata feed 暂停但**不 kill 容器**、
+    **不缓存、不回放**；fresh A 自动恢复（spool 重启 + capture 重建），恢复失败按 5 s
+    重试并在 health 可见。unknown/unavailable/stale 不动作；`control_business=false`
+    时只观测。启动即 fresh C 时以 stopped 启动（不建 capture，API 正常）。
+  - `modules.capture.state`/`modules.flow.state` 保持 legacy 语义（进程存活期间固定
+    `running`，旧客户端断言不破）；新增 `runtime_state` 反映真实线程/业务状态。
+    `modules.zeek.state` 仍表示 dispatch veth 链路状态（不代表 Zeek 进程存活）。
+  - 新增 `modules.suricata`（只报告 probe 可观测事实：`enabled`、`state`、`handoff`、
+    `container=not_observed`、`detail`）与 `spool.handoff`/`modules.spool.handoff`
+    （`linked_segments`/`pending_links`/`errors`/`last_error`）。Suricata 容器/EVE
+    仍不由 probe 管理或读取。
+  - 真实 Kafka metadata/admin 探活与真实 producer 仍不在 v1：Kafka 可用性只来自
+    connector 状态文件（v1 mock probe 文件）。
 - CI：编译、cppcheck、ctest、gitleaks、actionlint/yamllint、独立非阻塞 veth 探测；
   runtime-verification 覆盖真实 veth 建链、EMSGSIZE、MTU 恢复、netns 直挂与容器重启自愈。
 

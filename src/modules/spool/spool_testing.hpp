@@ -34,6 +34,10 @@ void set_remove_fail(bool fail) noexcept;
 // 暂停/恢复 worker 消费队列，用于确定性的队列溢出测试。
 void set_writer_stall(bool stalled) noexcept;
 
+// 让 worker 在下一次循环抛出异常后退出（running=false，但 std::thread 仍
+// joinable），用于验证异常退出后的 stop()/start() 生命周期。
+void set_worker_abort(bool abort) noexcept;
+
 // 覆盖 statvfs 可用空间（字节）；clear 恢复真实 statvfs。
 void set_free_bytes_override(std::uint64_t bytes) noexcept;
 void clear_free_bytes_override() noexcept;

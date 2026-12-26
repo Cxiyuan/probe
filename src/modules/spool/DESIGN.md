@@ -151,7 +151,12 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
   `disk_recovered_events`、`budget_warnings`；
 - 当前值：`used_bytes`、`max_bytes`、`watermark_bytes`、`segment_bytes`、`retention_ms`、
   `segment_count`、`current_segment_bytes`、`current_segment_started_ms`、
-  `oldest_segment_started_ms`、`queue_depth`、`queue_bytes`、`free_bytes`、`min_free_bytes`。
+  `oldest_segment_started_ms`、`queue_depth`、`queue_bytes`、`free_bytes`、`min_free_bytes`；
+- handoff（FEAT-03，FEAT-06b 暴露）：`spool.handoff.{enabled,dir,linked_segments,
+  pending_links,errors,last_error}`。`linked_segments`/`pending_links` 只统计当前
+  完整段（淘汰后同步下降）；`errors` 是进程启动以来的累计值（只增不减）；
+  `last_error` 为最近一条链接/删除/扫描错误（API 侧按 512 B 脱敏）。
+  `health.modules.spool.handoff` 与 `stats.spool.handoff` 同形状。
 
 `GET /api/v1/health` 新增 `spool.{state,degraded}`：spool 降级不改变 capture 可用性，
 但必须能从健康接口解释“为什么没有副本”。
@@ -177,7 +182,12 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
   FEAT-03 handoff：完成段在 ready 可见（硬链接/0640/group/mtime 稳定）、`.part`
   永不可见、同一 wall clock 下完成的段 mtime 严格递增、保留淘汰同时删除 ready
   链接、启动对账（补链/清残留/quarantine 跳过/未知文件保留）、链接失败周期重试、
-  默认关闭不创建 ready 目录、目录不可用/跨文件系统启动失败。
+  默认关闭不创建 ready 目录、目录不可用/跨文件系统启动失败、handoff gauge
+  （linked/pending/errors/last_error 随链接失败与补链更新、淘汰后归零）、
+  同一实例 stop→start 重启对账不重复登记段/不重复累计 `used_bytes`；worker 异常
+  退出（running=false 但线程仍 joinable）后的 stop()/start() 生命周期与残留队列
+  drain；淘汰顺序（先段后链接；段删除失败不提前计数/不丢链接，链接删除失败按
+  orphan 重试并保持占用记账）。
   测试用注入时钟/容量/故障，不依赖真实大磁盘；只读目录用例在 root 下自动跳过。
 - 配置测试：默认值、范围校验、`segment_bytes ≤ max_bytes`、未知键拒绝、
   `config_to_json` 全量默认 JSON 断言。
@@ -205,9 +215,13 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
   跳过。mtime 一旦设置，后续段完成不得再改动它。
 - 权限：段文件（硬链接同 inode）chown 到 `handoff_gid`、chmod 0640；spool 目录
   仍 0700，因此只有容器可读该副本，宿主其它用户看不到 spool 目录内容。
-- 淘汰：保留窗口/预算淘汰时**先删除 ready 链接，再删除 spool 段**；ready 删除失败
-  则推迟本轮淘汰（保留预算记账真实）。硬链接只有两个名字都消失才释放空间。
-  淘汰不区分容器是否已消费：超过 retention/预算的段即使尚未被读取也会被删除
+- 淘汰：保留窗口/预算淘汰时**先删除 spool 段，成功后再删除 ready 链接**。段删除
+  失败则本轮不淘汰、链接原样保留（`linked_segments` 与磁盘一致，记账不提前释放）；
+  段删除成功但链接删除失败时，链接登记为 orphan，继续计入 `used_bytes` 并按周期
+  扫描重试，链接消失后才释放字节，避免预算记账低估真实占用。硬链接只有两个名字
+  都消失才释放空间。淘汰不区分容器是否已消费：超过 retention/预算的段即使尚未被
+  读取也会被删除；若容器已将 ready 链接移入 `quarantine/`，spool 段照常删除，
+  仅在链接仍在 ready 顶层时按上述顺序处理
   （FEAT-02 语义不变；部署需保证 sidecar 消费延迟远小于 retention）。
 - 启动对账（`recover_existing` 之后）：
   - spool 有段、ready 缺链接 → 补链（mtime 取当前关闭时刻，不会早于已处理水位）；
@@ -232,7 +246,7 @@ K = min(0.20 × C, W - S)                         # egress cache 上限（SPK-04
 - 已知限制（淘汰可能持续推迟）：若 ready 链接删除持续失败（EACCES/EIO/只读等），
   `evict_segments` 每轮直接返回并下个恢复周期重试，**淘汰（含 retention 与预算）
   持续推迟**；`used_bytes` 保持真实计入（未释放），因此盘占用可能持续超过
-  retention/预算。该失败只体现在 `handoff_errors` 计数与 30 s 限频 WARN，没有独立
-  gauge/API 字段；FEAT-06b 按“只增字段”补 gauge 后再暴露。
+  retention/预算。该失败体现在 `spool.handoff.errors`/`last_error`（FEAT-06b
+  已暴露）与 30 s 限频 WARN；健康接口据此把 `modules.suricata` 标为 `degraded`。
 - 未验证：跨盘/网络文件系统（硬链接不支持，启动即失败是预期）；SELinux 标签；
   非 10001 gid 的容器组合。

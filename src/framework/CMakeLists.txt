@@ -1,10 +1,13 @@
 add_library(probe_framework STATIC
     src/app.cpp
+    src/business.cpp
     src/config.cpp
+    src/connector_state.cpp
     src/logger.cpp
     src/network_system.cpp
     src/packet.cpp
     src/rule_service.cpp
+    src/text.cpp
     src/veth_mtu.cpp
 )
 

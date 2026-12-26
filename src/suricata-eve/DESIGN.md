@@ -225,7 +225,7 @@ docker run -d --name probe-suricata \
 | 规则/配置错误 | `-T` 非零或规则数 0 | — | entrypoint 退出 2，容器不空跑 |
 | 启动时 handoff 目录不可用/跨盘/非目录/不可写 | — | spool `unavailable`（start 失败），capture 继续 | 明确错误日志，不静默生成无人消费的副本；修复配置/挂载后需重启 probe 才重建 handoff |
 | 运行期链接失败（EACCES/ENOSPC/只读等） | — | 段不回滚、不丢成功计数；按 `recovery_interval_ms` 重试，`handoff_errors` 计数 + 30 s 限频 WARN | spool 仍 normal；期间新段可能缺 ready 链接（sidecar 看不到），不静默回滚 |
-| 运行期 ready 链接删除持续失败 | — | 淘汰持续推迟（每周期重试），`used_bytes` 不释放（记账真实） | 可能持续超 retention/预算；`handoff_errors` 仅限频 WARN 可见，FEAT-06b 补 gauge（见 spool DESIGN §9） |
+| 运行期 ready 链接删除持续失败 | — | 淘汰持续推迟（每周期重试），`used_bytes` 不释放（记账真实） | 可能持续超 retention/预算；`spool.handoff.errors/last_error` 可见，`modules.suricata` 报 `degraded`（见 spool DESIGN §9） |
 | probe 重启 | 已链接文件 mtime 不变 | 对账补链/清残留 | 已处理文件不重复，除非 Suricata 也重启 |
 
 ## 9. 健康与指标（与 FEAT-06 的边界）
@@ -233,12 +233,19 @@ docker run -d --name probe-suricata \
 - 本 WP 只交付容器 HEALTHCHECK（进程存活，见 §4），不伪造 EVE 连接或告警计数。
 - probe 侧可验证的部分：spool 是否可写、handoff 是否建立（日志
   `spool: handoff reconcile …` 与 `spool: cannot create handoff link …`）、spool
-  state/degraded 既有字段。**未新增 API 字段**，不改变 v1.5.0 contract。
-- 建议由 FEAT-06b（显式 `TODO(FEAT-06b)`）在既有“只增字段”原则下补：
-  - probe `spool.handoff`：`enabled`、`dir`、`linked_segments`、`pending_links`、
-    `errors`（当前 `handoff_errors_` 只写日志、无 gauge）；
-  - connector `inputs.suricata`：连接状态、收到/丢弃行数、最近事件时间。
-  这些需要在 FEAT-06b 里定义字段名与语义，本 WP 不预先占用 contract。
+  state/degraded 既有字段。
+- FEAT-06b 已按“只增字段”补齐（contract-v1.5.0，见
+  `src/framework/CONTRACT-v1.5.0.md` §3.3/§3.7）：
+  - `spool.handoff.{enabled,dir,linked_segments,pending_links,errors,last_error}`，
+    同时出现在 `/api/v1/stats.spool.handoff` 与
+    `/api/v1/health.modules.spool.handoff`；
+  - `modules.suricata.{enabled,state,handoff,container,detail}`。`container` 固定
+    `not_observed`；`state` 只由 `suricata.enabled`、handoff 配置/计数、业务状态
+    派生，**不是进程存活探针**；`misconfigured` 表示 enabled 但 handoff 关闭。
+  - 业务因 Kafka C 停止时 `modules.suricata.state=stopped`（feed 暂停），probe
+    不 kill/重启容器；恢复后自动继续 handoff。
+- connector `inputs.suricata`（EVE 连接状态、收到/丢弃行数、最近事件时间）仍归
+  connector 的健康端点，不进 probe API，也不在本 PR 范围内。
 
 ## 10. 测试与 CI
 
@@ -262,7 +269,9 @@ docker run -d --name probe-suricata \
 
 ## 11. 未决问题
 
-1. FEAT-06b 的 handoff gauge / connector EVE 连接指标字段命名与契约版本。
+1. ~~FEAT-06b 的 handoff gauge / connector EVE 连接指标字段命名与契约版本。~~
+   已定：handoff gauge 使用 contract-v1.5.0 的 `spool.handoff`/`modules.suricata`
+   （§9）；connector EVE 连接指标仍留在 connector 健康端点。
 2. 生产完整 ET Open 规则的更新与校验流程（谁负责 `suricata-update`、如何固定
    校验和、GPL sid 许可合规）。
 3. 慢读超过 socket 缓冲后的丢弃位置/比例需要压测；当前只证明“会阻塞、恢复后不丢

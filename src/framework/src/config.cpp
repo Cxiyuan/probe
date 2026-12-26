@@ -235,7 +235,7 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
     }
     if (!only_keys(root,
                    {"capture", "filter", "flow", "store", "dispatch", "spool",
-                    "connector_state", "api", "platform", "log"},
+                    "connector_state", "suricata", "api", "platform", "log"},
                    "config", error)) {
         return false;
     }
@@ -517,8 +517,8 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
             error = "config.connector_state must be an object";
             return false;
         }
-        if (!only_keys(section, {"enabled", "state_file", "stale_ms"}, "config.connector_state",
-                       error)) {
+        if (!only_keys(section, {"enabled", "state_file", "stale_ms", "control_business"},
+                       "config.connector_state", error)) {
             return false;
         }
         auto& connector_state = config.api.connector_state;
@@ -536,6 +536,25 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
             return false;
         }
         connector_state.stale_ms = static_cast<std::uint32_t>(stale_ms);
+        if (!get_bool(section, "control_business", connector_state.control_business,
+                      "config.connector_state", error)) {
+            return false;
+        }
+    }
+
+    if (root.contains("suricata")) {
+        const auto& section = root.at("suricata");
+        if (!section.is_object()) {
+            error = "config.suricata must be an object";
+            return false;
+        }
+        if (!only_keys(section, {"enabled"}, "config.suricata", error)) {
+            return false;
+        }
+        if (!get_bool(section, "enabled", config.api.suricata.enabled, "config.suricata",
+                      error)) {
+            return false;
+        }
     }
 
     if (root.contains("api")) {
@@ -827,6 +846,9 @@ bool validate_config(const AppConfig& config, std::string& error) {
                 std::to_string(kMaxConnectorStateStaleMs) + "]";
         return false;
     }
+    // suricata.enabled=true 但 spool.handoff_enabled=false 是允许的配置组合：
+    // 健康接口报 modules.suricata.state=misconfigured，进程照常启动（不崩）。
+    // probe 不管理/监控外部 Suricata 容器，因此这里没有更多可校验项。
     if (config.api.host != "127.0.0.1") {
         error = "api.host must be 127.0.0.1: v1 API only listens on loopback";
         return false;
@@ -1167,6 +1189,8 @@ bool config_to_json(const AppConfig& config, std::string& out, std::string& erro
         root["connector_state"]["enabled"] = config.api.connector_state.enabled;
         root["connector_state"]["state_file"] = config.api.connector_state.state_file;
         root["connector_state"]["stale_ms"] = config.api.connector_state.stale_ms;
+        root["connector_state"]["control_business"] = config.api.connector_state.control_business;
+        root["suricata"]["enabled"] = config.api.suricata.enabled;
         for (std::size_t i = 0; i < kEngineCount; ++i) {
             const auto engine = static_cast<Engine>(i);
             const auto& endpoint = config.dispatch.endpoints[i];

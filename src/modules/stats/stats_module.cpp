@@ -297,6 +297,17 @@ public:
         }
     }
 
+    // 只由业务控制器线程/启动路径调用；与 snapshot 共享 business_mutex_，
+    // 不与 capture 线程的 on_* 共享锁。
+    void on_business_status(const BusinessStatus& status) noexcept override {
+        try {
+            std::lock_guard<std::mutex> guard(business_mutex_);
+            business_ = status;
+        } catch (...) {
+            (void)0;
+        }
+    }
+
     StatsSnapshot snapshot() const override {
         StatsSnapshot out;
         const auto now = std::chrono::steady_clock::now();
@@ -325,6 +336,10 @@ public:
         {
             std::lock_guard<std::mutex> guard(spool_mutex_);
             out.spool = spool_;
+        }
+        {
+            std::lock_guard<std::mutex> guard(business_mutex_);
+            out.business = business_;
         }
         return out;
     }
@@ -422,6 +437,10 @@ private:
     // spool worker 线程写、snapshot/API 读；该锁不与 capture 线程的 on_* 共享。
     mutable std::mutex spool_mutex_;
     SpoolGauges spool_;
+
+    // 业务控制器写、snapshot/API 读；该锁不与 capture 线程的 on_* 共享。
+    mutable std::mutex business_mutex_;
+    BusinessStatus business_;
 
     std::mutex control_mutex_;
     std::condition_variable control_cv_;
