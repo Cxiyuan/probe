@@ -11,6 +11,7 @@ import { toast } from "sonner"
 import { errorMessage, setCsrfToken } from "@/api/client"
 import { sessionQueryKey } from "@/api/session"
 import { changePassword, useSettingsQuery } from "@/api/settings"
+import { versionQueryKey } from "@/api/version"
 import type { Capability } from "@/api/types"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -40,12 +41,19 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
 import { formatDuration, formatNumber, formatTime } from "@/lib/format"
 
+import { EngineCheckCard, VersionCard } from "./version-cards"
+
 const CAPABILITY_LABELS: Record<string, string> = {
   change_password: "修改管理口令",
+  view_config: "查看生效配置",
   edit_config: "编辑探针配置",
   apply_config: "应用配置 / 回滚",
   restart_probe: "重启探针",
   engine_check: "引擎安全重试",
+  logs_stream: "日志实时尾随",
+  audit: "操作审计",
+  version: "组件版本清单",
+  upgrade: "升级 probe",
   pcap_diagnostics: "pcap 诊断会话",
 }
 
@@ -249,6 +257,9 @@ export function SettingsPage() {
   }
 
   const settings = settingsQuery.data
+  const engineCheckCapability = settings.capabilities.find(
+    (capability) => capability.id === "engine_check"
+  )
 
   return (
     <div className="flex flex-col gap-4">
@@ -262,9 +273,10 @@ export function SettingsPage() {
         <Button
           variant="outline"
           size="sm"
-          onClick={() =>
+          onClick={() => {
             void queryClient.invalidateQueries({ queryKey: ["settings"] })
-          }
+            void queryClient.invalidateQueries({ queryKey: versionQueryKey })
+          }}
         >
           <RefreshCwIcon data-icon="inline-start" />
           刷新
@@ -396,6 +408,10 @@ export function SettingsPage() {
             </dl>
           </CardContent>
         </Card>
+
+        <VersionCard />
+
+        <EngineCheckCard capability={engineCheckCapability} />
       </div>
 
       <Card>

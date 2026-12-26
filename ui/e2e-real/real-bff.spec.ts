@@ -159,7 +159,9 @@ test.describe("真实 BFF（无 probe / 无 helper）", () => {
     expect(applied.status()).toBe(503)
     const failure = await applied.json()
     expect(failure.error.code).toBe("helper_unavailable")
-    expect(failure.error.message).toContain("privileged helper is not available")
+    expect(failure.error.message).toContain(
+      "privileged helper is not available"
+    )
     await captureScreen(page, "real-03-config-apply-503")
   })
 
@@ -192,13 +194,33 @@ test.describe("真实 BFF（无 probe / 无 helper）", () => {
 
     // 服务端删了会话行、响应清了 Cookie：浏览器里不该再留下会话 Cookie。
     const cookies = await page.context().cookies()
-    expect(
-      cookies.find((item) => item.name === SESSION_COOKIE)
-    ).toBeUndefined()
+    expect(cookies.find((item) => item.name === SESSION_COOKIE)).toBeUndefined()
 
     // 会话真的失效：重新访问受保护路由被守卫送回登录页，概览不渲染。
     await page.goto("/")
     await expect(page).toHaveURL(/\/login$/)
     await expect(page.getByRole("heading", { name: "概览" })).toHaveCount(0)
+  })
+
+  test("审计页展示真实登录留痕；设置页版本卡在无 probe/helper 时降级", async ({
+    page,
+  }) => {
+    await login(page)
+
+    // 登录本身是已登记的写操作（auth.login），审计页应能看到。
+    await page.goto("/audit")
+    await expect(page.getByRole("heading", { name: "审计" })).toBeVisible()
+    await expect(
+      page.locator("tbody").getByText("auth.login").first()
+    ).toBeVisible()
+    await captureScreen(page, "real-04-audit")
+
+    // 没有 probe、没有 helper：/version 仍 200，版本卡降级而不是整页报错。
+    await page.goto("/settings")
+    await expect(page.getByText("组件版本", { exact: true })).toBeVisible()
+    await expect(page.getByText("部分组件不可用，已降级展示")).toBeVisible()
+    await expect(page.getByText(/probe_unreachable/)).toBeVisible()
+    await expect(page.getByText(/helper_unavailable/)).toBeVisible()
+    await captureScreen(page, "real-05-settings-version")
   })
 })

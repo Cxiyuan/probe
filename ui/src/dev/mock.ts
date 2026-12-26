@@ -4,6 +4,8 @@ import { setupWorker } from "msw/browser"
 import { API_PREFIX } from "@/api/contract"
 import type { MockApiPath } from "@/api/contract"
 import type {
+  AuditEvent,
+  AuditListResponse,
   BusinessPayload,
   ConfigApplyResult,
   ConfigDraft,
@@ -12,6 +14,7 @@ import type {
   ConfigRollbackResult,
   ConfigValidationResult,
   EffectiveConfigResponse,
+  EnginesPayload,
   HistoryResponse,
   LogEntry,
   LogsResponse,
@@ -23,6 +26,7 @@ import type {
   SessionResponse,
   SettingsResponse,
   StatsSample,
+  VersionResponse,
 } from "@/api/types"
 
 /**
@@ -448,6 +452,60 @@ const LOG_ENTRIES: LogEntry[] = [
   message,
 }))
 
+// ---- 审计（GET /audit）mock 数据 ----
+// 120 条覆盖最近 2 小时：默认每页 50 条 → e2e 能点两次“加载更多”走完逆向游标；
+// 结果按 ok/denied/failed/error 轮转，方便编筛选用例。
+const AUDIT_BASE_MS = Date.now()
+const AUDIT_SEEDS: Array<{
+  action: string
+  method: string
+  path: string
+}> = [
+  { action: "auth.login", method: "POST", path: "/api/ui/v1/auth/login" },
+  { action: "config.draft", method: "PUT", path: "/api/ui/v1/config/draft" },
+  {
+    action: "config.validate",
+    method: "POST",
+    path: "/api/ui/v1/config/validate",
+  },
+  { action: "config.apply", method: "POST", path: "/api/ui/v1/config/apply" },
+  { action: "rules.create", method: "POST", path: "/api/ui/v1/rules" },
+  { action: "rules.delete", method: "POST", path: "/api/ui/v1/rules/delete" },
+  {
+    action: "system.restart",
+    method: "POST",
+    path: "/api/ui/v1/system/restart",
+  },
+  {
+    action: "engines.check",
+    method: "POST",
+    path: "/api/ui/v1/engines/zeek/check",
+  },
+]
+const AUDIT_RESULT_CYCLE: Array<{ result: string; status: number }> = [
+  { result: "ok", status: 200 },
+  { result: "ok", status: 200 },
+  { result: "ok", status: 200 },
+  { result: "denied", status: 403 },
+  { result: "failed", status: 400 },
+  { result: "error", status: 500 },
+]
+const AUDIT_EVENTS: AuditEvent[] = Array.from({ length: 120 }, (_, index) => {
+  const seed = AUDIT_SEEDS[index % AUDIT_SEEDS.length]
+  const outcome = AUDIT_RESULT_CYCLE[index % AUDIT_RESULT_CYCLE.length]
+  return {
+    id: 120 - index,
+    ts_ms: AUDIT_BASE_MS - index * 60_000,
+    actor: index % 9 === 0 ? "root@localhost" : "admin",
+    method: seed.method,
+    path: seed.path,
+    status: outcome.status,
+    result: outcome.result,
+    action: seed.action,
+    client_ip: index % 9 === 0 ? "::1" : "127.0.0.1",
+  }
+})
+
 // ---- 配置管理（草稿/校验/应用/回滚/重启）mock 状态 ----
 // 状态放模块变量：dev 预览与 e2e 的多次请求共享同一份“探针”。
 const CONFIG_TEMPLATE = {
@@ -461,6 +519,19 @@ const CONFIG_TEMPLATE = {
   queue: { max_packets: 65536, all_down_drop: true },
   engines: [{ name: "zeek", enabled: true, veth: "zeek-out", peer: "zeek-in" }],
   filters: { path: "/xbits/etc/filters.db" },
+  // contract-v1.5.0：connector 状态文件观测 + Suricata sidecar 声明。
+  connector_state: {
+    enabled: true,
+    state_file: "/run/probe/egress/connector-state.json",
+    stale_ms: 5000,
+    control_business: true,
+  },
+  spool: {
+    enabled: true,
+    handoff_enabled: true,
+    handoff_dir: "/var/lib/probe/spool/handoff",
+  },
+  suricata: { enabled: false },
   api: {
     bind: "127.0.0.1",
     port: 8787,
@@ -611,6 +682,12 @@ function settingsPayload(): SettingsResponse {
         requires: null,
       },
       {
+        id: "view_config",
+        available: true,
+        path: "/api/ui/v1/config",
+        requires: null,
+      },
+      {
         id: "edit_config",
         available: true,
         path: "/api/ui/v1/config/draft",
@@ -630,9 +707,33 @@ function settingsPayload(): SettingsResponse {
       },
       {
         id: "engine_check",
+        available: true,
+        path: "/api/ui/v1/engines/zeek/check",
+        requires: null,
+      },
+      {
+        id: "logs_stream",
+        available: true,
+        path: "/api/ui/v1/logs/stream",
+        requires: null,
+      },
+      {
+        id: "audit",
+        available: true,
+        path: "/api/ui/v1/audit",
+        requires: null,
+      },
+      {
+        id: "version",
+        available: true,
+        path: "/api/ui/v1/version",
+        requires: null,
+      },
+      {
+        id: "upgrade",
         available: false,
         path: null,
-        requires: "probe POST /api/v1/engines/zeek/check (P1)",
+        requires: "release artifacts + helper upgrade.probe (T-41)",
       },
       {
         id: "pcap_diagnostics",
@@ -642,6 +743,76 @@ function settingsPayload(): SettingsResponse {
       },
     ],
   }
+}
+
+/** probe 是否被 mock 成不可达（?mock=offline 或 e2e 中途切换的 localStorage）。 */
+function probeDown(): boolean {
+  const mode = pageMockMode()
+  return (
+    mode === "offline" ||
+    (mode === "offline-after-good" && probeDownRequested())
+  )
+}
+
+/**
+ * `GET /version`：probe/helper 都不可用时也是 200（各段自带 reachable/available）。
+ * `?mock=offline` 下演示降级渲染（probe 不可达 + helper 不可用）。
+ */
+function versionPayload(): VersionResponse {
+  if (probeDown()) {
+    return {
+      bff: { version: "0.0.0-dev+mock", phase: "P0", contract: "ui/v1" },
+      probe: {
+        reachable: false,
+        version: null,
+        contract: null,
+        error: {
+          code: "probe_unreachable",
+          message: "probe API is unreachable",
+        },
+      },
+      helper: {
+        available: false,
+        version: null,
+        probe_version: null,
+        upgrade_enabled: null,
+        error: {
+          code: "helper_unavailable",
+          message: "privileged helper is not available",
+        },
+      },
+      connector: { version: null, reason: "not exposed by probe/helper yet" },
+    }
+  }
+  return {
+    bff: { version: "0.0.0-dev+mock", phase: "P0", contract: "ui/v1" },
+    probe: {
+      reachable: true,
+      version: "v1.1.2-dev+mock",
+      contract: MOCK_CONTRACT,
+      error: null,
+    },
+    helper: {
+      available: true,
+      version: "1.2.0-mock",
+      probe_version: "v1.1.2-dev+mock",
+      upgrade_enabled: false,
+      error: null,
+    },
+    connector: { version: null, reason: "not exposed by probe/helper yet" },
+  }
+}
+
+function probeUnavailableResponse() {
+  return HttpResponse.json(
+    {
+      error: {
+        code: "probe_unreachable",
+        message: "probe API is unreachable",
+      },
+    },
+    { status: 502 }
+  )
 }
 
 function offlineOverview(): OverviewResponse {
@@ -665,6 +836,33 @@ function offlineOverview(): OverviewResponse {
 
 function parseBody<T>(request: Request): Promise<T> {
   return request.json() as Promise<T>
+}
+
+const LOG_LEVEL_RANKS = [
+  "emerg",
+  "alert",
+  "crit",
+  "err",
+  "warning",
+  "notice",
+  "info",
+  "debug",
+]
+
+/** `GET /logs` 与 `GET /logs/stream` 共用同一套过滤口径（级别是“最低级别”）。 */
+function filterLogEntries(url: URL, limit: number): LogEntry[] {
+  const level = url.searchParams.get("level")
+  const q = url.searchParams.get("q")?.toLowerCase() ?? ""
+  const minRank = level ? LOG_LEVEL_RANKS.indexOf(level) : -1
+  return LOG_ENTRIES.filter((entry) => {
+    const rank = LOG_LEVEL_RANKS.indexOf(entry.level)
+    return (
+      (minRank < 0 || rank <= minRank) &&
+      (!q ||
+        entry.message.toLowerCase().includes(q) ||
+        entry.unit.toLowerCase().includes(q))
+    )
+  }).slice(-limit)
 }
 
 export const worker = setupWorker(
@@ -840,34 +1038,102 @@ export const worker = setupWorker(
   http.get(apiRoute("/logs"), ({ request }) => {
     const url = new URL(request.url)
     const limit = Number(url.searchParams.get("limit") ?? "100")
-    const level = url.searchParams.get("level")
     const q = url.searchParams.get("q")?.toLowerCase() ?? ""
-    const ranks = [
-      "emerg",
-      "alert",
-      "crit",
-      "err",
-      "warning",
-      "notice",
-      "info",
-      "debug",
-    ]
-    const minRank = level ? ranks.indexOf(level) : -1
-    const entries = LOG_ENTRIES.filter((entry) => {
-      const rank = ranks.indexOf(entry.level)
-      return (
-        (minRank < 0 || rank <= minRank) &&
-        (!q ||
-          entry.message.toLowerCase().includes(q) ||
-          entry.unit.toLowerCase().includes(q))
-      )
-    }).slice(-limit)
+    const entries = filterLogEntries(url, limit)
     return HttpResponse.json<LogsResponse>({
       unit: "probe.service",
       source: "journald",
       q: q || null,
       count: entries.length,
       entries,
+    })
+  }),
+  http.get(apiRoute("/logs/stream"), ({ request }) => {
+    // 名额满：真实 BFF 在建流前回 429（EventSource 读不到 body），UI 按设置页的名额
+    // 解释成“已达上限”并回退轮询。`?mock=stream-full` 用来手动复现该分支。
+    if (pageMockMode() === "stream-full") {
+      return HttpResponse.json(
+        {
+          error: {
+            code: "too_many_streams",
+            message: "too many concurrent log streams: max 8, active 8",
+          },
+        },
+        { status: 429 }
+      )
+    }
+    const url = new URL(request.url)
+    const lines = Number(url.searchParams.get("lines") ?? "50")
+    // mock 只回放一小段（过滤前上限）然后结束：EventSource 会重连，前端按
+    // ts+message 去重，所以 dev 预览里能验证追加/暂停/停止，且列表不会膨胀。
+    const entries = filterLogEntries(url, Math.max(1, Math.min(lines, 500)))
+    const frames = entries
+      .map((entry) => `data: ${JSON.stringify(entry)}\n\n`)
+      .join("")
+    return HttpResponse.text(`${frames}: ping\n\n`, {
+      headers: {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+      },
+    })
+  }),
+  http.get(apiRoute("/audit"), ({ request }) => {
+    const url = new URL(request.url)
+    const limit = Number(url.searchParams.get("limit") ?? "100")
+    const action = url.searchParams.get("action")
+    const result = url.searchParams.get("result")
+    const sinceMs = url.searchParams.get("since_ms")
+    const beforeTs = url.searchParams.get("before_ts_ms")
+    const beforeId = url.searchParams.get("before_id")
+    const events = AUDIT_EVENTS.filter((event) => {
+      if (action && event.action !== action) {
+        return false
+      }
+      if (result && event.result !== result) {
+        return false
+      }
+      if (sinceMs && event.ts_ms < Number(sinceMs)) {
+        return false
+      }
+      if (beforeTs && beforeId) {
+        const ts = Number(beforeTs)
+        const id = Number(beforeId)
+        if (event.ts_ms > ts || (event.ts_ms === ts && event.id >= id)) {
+          return false
+        }
+      }
+      return true
+    })
+    const page = events.slice(0, limit)
+    const hasMore = events.length > limit
+    const tail = page[page.length - 1]
+    return HttpResponse.json<AuditListResponse>({
+      count: page.length,
+      events: page,
+      has_more: hasMore,
+      next_cursor: hasMore && tail ? { ts_ms: tail.ts_ms, id: tail.id } : null,
+    })
+  }),
+  http.get(apiRoute("/version"), () => HttpResponse.json(versionPayload())),
+  http.post(apiRoute("/engines/zeek/check"), () => {
+    if (probeDown()) {
+      return probeUnavailableResponse()
+    }
+    return HttpResponse.json<EnginesPayload>({
+      checked_at_ms: Date.now(),
+      engines: [
+        {
+          engine: "zeek",
+          veth: "zeek-out",
+          peer: "zeek-in",
+          state: "available",
+          available: true,
+          detail: "link up (mock check_once)",
+          effective_mtu: 1500,
+          mtu_errors: 0,
+          checked_at_ms: Date.now(),
+        },
+      ],
     })
   }),
   http.get(apiRoute("/settings"), () => HttpResponse.json(settingsPayload())),
