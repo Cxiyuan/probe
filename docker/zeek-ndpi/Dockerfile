@@ -4,6 +4,10 @@
 # The probe data plane is unchanged; the plugin only observes packets Zeek already
 # receives and writes per-connection nDPI results into conn.log when a connection
 # is removed.
+#
+# It also builds the SPK-01 PROBE_UDS log writer (writer-plugin/) so the
+# production sidecar can ship conn/http/dns/ssl/files records to
+# probe-connector over a Unix domain socket instead of stdout/files.
 
 ARG ZEEK_IMAGE=zeek/zeek:9.0.2@sha256:72ce114e08861889004732ca3f65744eb9b5b6ac69940e9633c58a496eb0f320
 ARG NDPI_VERSION=6.0
@@ -69,6 +73,18 @@ RUN zeek-config --version \
         -DNDPI_ROOT=/opt/ndpi \
     && cmake --build build --parallel "$(nproc)" --target NDPI_Zeek
 
+# SPK-01 writer: separate Zeek plugin directory so the nDPI plugin build,
+# activation and M1 regression stay unchanged. Derives from plugin-build to
+# reuse the Zeek toolchain and apt dependencies.
+FROM plugin-build AS writer-build
+
+COPY writer-plugin/ /src/writer-plugin/
+
+RUN cmake -S /src/writer-plugin -B /src/writer-plugin/build \
+        -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /src/writer-plugin/build --parallel "$(nproc)" \
+        --target PROBE_UDSWriter
+
 FROM plugin-build AS plugin-tidy
 
 RUN apt-get update \
@@ -127,6 +143,8 @@ COPY --from=ndpi-build /src/ndpi/README.license.md /usr/share/licenses/ndpi/READ
 
 COPY --from=plugin-build /src/plugin/build/lib/ /opt/zeek-ndpi/plugin/lib/
 COPY --from=plugin-build /src/plugin/build/__zeek_plugin__ /opt/zeek-ndpi/plugin/__zeek_plugin__
+COPY --from=writer-build /src/writer-plugin/build/lib/ /opt/zeek-probe-writer/plugin/lib/
+COPY --from=writer-build /src/writer-plugin/build/__zeek_plugin__ /opt/zeek-probe-writer/plugin/__zeek_plugin__
 COPY scripts/ /opt/zeek-ndpi/scripts/
 COPY tests/ /opt/zeek-ndpi/tests/
 COPY entrypoint.sh /usr/local/bin/zeek-ndpi-entrypoint
@@ -134,8 +152,8 @@ COPY entrypoint.sh /usr/local/bin/zeek-ndpi-entrypoint
 RUN chmod 0755 /usr/local/bin/zeek-ndpi-entrypoint /opt/zeek-ndpi/tests/run_m1_pcap.sh \
     && mkdir -p /var/log/zeek
 
-ENV ZEEK_PLUGIN_PATH=/opt/zeek-ndpi/plugin
-ENV ZEEK_PLUGIN_ACTIVATE=NDPI::Zeek
+ENV ZEEK_PLUGIN_PATH=/opt/zeek-ndpi/plugin:/opt/zeek-probe-writer/plugin
+ENV ZEEK_PLUGIN_ACTIVATE=NDPI::Zeek,PROBE::UDSWriter
 
 WORKDIR /var/log/zeek
 

@@ -1,0 +1,132 @@
+name: zeek-writer
+
+# SPK-01: build the Zeek 9.0.2 image with both the nDPI plugin and the
+# PROBE_UDS log writer, then exercise the real writer path:
+#   Zeek -> UDS frames -> probe-connector -> mock Kafka.
+# All builds/tests run here; the repository forbids local builds and image
+# builds. Failures are blocking (no continue-on-error).
+
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - 'docker/zeek-ndpi/**'
+      - '.github/workflows/zeek-writer.yml'
+  pull_request:
+    paths:
+      - 'docker/zeek-ndpi/**'
+      - '.github/workflows/zeek-writer.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zeek-writer-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  writer-core:
+    name: writer-core (unit + ASan/UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Build and run writer core tests
+        run: |
+          set -euo pipefail
+          cmake -S docker/zeek-ndpi/tests/writer -B build-writer-core \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPROBE_WRITER_SANITIZE=OFF
+          cmake --build build-writer-core --parallel "$(nproc)"
+          ctest --test-dir build-writer-core --output-on-failure
+      - name: Build and run writer core under ASan+UBSan
+        run: |
+          set -euo pipefail
+          cmake -S docker/zeek-ndpi/tests/writer -B build-writer-core-san \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DPROBE_WRITER_SANITIZE=ON
+          cmake --build build-writer-core-san --parallel "$(nproc)"
+          ctest --test-dir build-writer-core-san --output-on-failure
+
+  writer-e2e:
+    name: writer-e2e (real Zeek -> connector -> mock Kafka)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Arch guard (linux/amd64)
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+      - name: Build Zeek + nDPI + writer image
+        run: |
+          set -euo pipefail
+          zeek_image="$(sed -n 's/^ZEEK_IMAGE=//p' docker/zeek-ndpi/versions.env)"
+          ndpi_version="$(sed -n 's/^NDPI_VERSION=//p' docker/zeek-ndpi/versions.env)"
+          ndpi_commit="$(sed -n 's/^NDPI_COMMIT=//p' docker/zeek-ndpi/versions.env)"
+          test -n "${zeek_image}"
+          test -n "${ndpi_version}"
+          test -n "${ndpi_commit}"
+          start_epoch="$(date +%s)"
+          docker build --pull \
+            --build-arg "ZEEK_IMAGE=${zeek_image}" \
+            --build-arg "NDPI_VERSION=${ndpi_version}" \
+            --build-arg "NDPI_COMMIT=${ndpi_commit}" \
+            -f docker/zeek-ndpi/Dockerfile \
+            -t zeek-ndpi:ci \
+            docker/zeek-ndpi
+          end_epoch="$(date +%s)"
+          echo "zeek image build duration: $((end_epoch - start_epoch))s"
+      - name: Verify both plugins are discovered as non-root
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            --entrypoint zeek \
+            zeek-ndpi:ci -N 2>&1 | tee plugins.txt
+          grep -Fq 'NDPI::Zeek' plugins.txt
+          grep -Fq 'PROBE::UDSWriter' plugins.txt
+      - name: Run nDPI M1 pcap regression (no nDPI change)
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /opt/zeek-ndpi/tests/run_m1_pcap.sh \
+            zeek-ndpi:ci 2>&1 | tee m1.log
+          grep -Fq 'NDPI::Zeek M1 pcap assertions passed' m1.log
+      - name: Install probe-connector build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev
+      - name: Build probe-connector
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-connector \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DPROBE_WERROR=ON \
+            -DPROBE_BUILD_TESTS=OFF
+          cmake --build build-connector --target probe-connector --parallel "$(nproc)"
+      - name: Run real writer e2e (pcap, restart, KAFKA_UNAVAILABLE, nDPI fields)
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/writer-e2e"
+          python3 docker/zeek-ndpi/tests/writer_e2e.py \
+            --image zeek-ndpi:ci \
+            --connector ./build-connector/probe-connector \
+            --workdir "${RUNNER_TEMP}/writer-e2e" 2>&1 | tee writer-e2e.log
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: writer-e2e-diagnostics
+          path: |
+            plugins.txt
+            m1.log
+            writer-e2e.log
+            ${{ runner.temp }}/writer-e2e/**
+          if-no-files-found: ignore
+          retention-days: 7
