@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 import time
 from collections.abc import Callable
+from itertools import pairwise
 from pathlib import Path
 
 import httpx
@@ -273,9 +274,7 @@ def test_history_downsamples_24h_and_7d_windows(
     assert stamps[-1] == now_ms
     # 等距：除末条之外，相邻间隔都是 stride * step。末条是为「保留尾部」补上的，
     # 所以它与前一条的间隔可以小于 stride * step。
-    body_gaps = {
-        later - earlier for earlier, later in zip(stamps[:-1], stamps[1:-1])
-    }
+    body_gaps = {later - earlier for earlier, later in pairwise(stamps[:-1])}
     assert body_gaps <= {page.stride * step_ms}
 
 
