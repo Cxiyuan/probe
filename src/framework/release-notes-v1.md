@@ -1,7 +1,9 @@
 # 统一抓包入口 v1
 
 本 Release 由 tag 触发的 CI 在 `linux/amd64` 上构建并运行 ctest 后生成；资产为
-`probe` 与 `probe.sha256`。下载后需 `chmod +x probe`。
+`probe`、`probe-connector` 与各自的 `.sha256`。下载后需 `chmod +x probe probe-connector`。
+tag push 是唯一发布入口；`workflow_dispatch`（`publish=false`）与改动 release workflow
+的 PR 只做构建/测试/打包的 dry-run，不发布、不创建或覆盖 tag。
 
 ## v1 交付内容
 
@@ -90,7 +92,31 @@
   `/api/v1/health`（无 payload/告警内容）。
 - 交付 `docker/connector/Dockerfile`（多阶段、非 root、healthcheck）；CI 新增
   `connector-e2e`（真实二进制 + mock writer/EVE）与 `connector-image`，并把 connector 纳入
-  cppcheck/clang-tidy/ctest/ASan+UBSan。该二进制不进入 release 资产（release workflow 未改动）。
+  cppcheck/clang-tidy/ctest/ASan+UBSan。`probe-connector` 随 tag release 交付：与 `probe`
+  在同一次 release run 中构建、测试，并作为 `probe-connector` + `probe-connector.sha256`
+  资产发布；两者 `--version` 由同一个 `PROBE_VERSION_OVERRIDE=<tag>` 注入，必须等于 tag。
+  运行镜像仍由 `docker/connector/Dockerfile` 在 CI 构建，不作为 Release 资产。
+
+## Release 资产与 dry-run
+
+- tag push（`v*`）是唯一发布入口：release workflow 在同一次构建里构建 `probe` 与
+  `probe-connector`，跑全量 ctest（含 `connector_*`），校验两者 `--version` 与 tag 一致、
+  probe `/api/v1/health` 的 version 与 tag 一致，然后发布 `probe`、`probe.sha256`、
+  `probe-connector`、`probe-connector.sha256` 四个资产。
+- dry-run：`workflow_dispatch` 的 `publish` 输入默认 false，只构建/测试/打包并把四个文件
+  作为 artifact `probe-release-assets` 上传；改动 `.github/workflows/release.yml` 的 PR
+  自动触发同样的 dry-run。dry-run 只需要 `contents: read`，不发布、不创建或覆盖 tag；
+  分支 ref 上即使 `publish=true` 也不会发布。
+- 发布 job 的 `contents: write` 只在 ref 为 `v*` tag 时授予。发布走 draft 流程：
+  先 `gh release create --draft --verify-tag`（不挂资产）→ 上传四个资产 →
+  `gh release edit --draft=false` 公开。任一步失败时 Release 保持 draft，不公开；
+  同名 Release（含 draft）已存在时失败退出，不覆盖。重跑前需人工删除残留 draft
+  （必要时删 tag 后重打）再重跑。构建/测试失败会在打包和发布前终止。
+
+## 运行平台与依赖
+
+- Release 资产为 `linux/amd64` 动态链接 ELF，构建于 `ubuntu-24.04`（glibc 2.39）；
+  运行需 glibc >= 2.39 与 `libsqlite3-0`（publish job 会安装该库以执行校验）。
 
 ## 明确未验证（不得当作已通过）
 
@@ -117,7 +143,11 @@
 
 ## 校验
 
-- 本 tag 的 Actions run 中 `Build` 与 `Unit tests` 均通过；资产附 SHA-256。
-- `--version` 与 `/api/v1/health.version` 由构建注入：tag 构建等于 tag（如 `v1.1.2`），
-  普通 push/本地构建回退为 `0.0.0-dev+<12 位 short sha>`；release job 会真实启动实例校验 health 版本与 tag 一致。
+- 本 tag 的 Actions run 中 `Build` 与 `Unit tests` 均通过（含 `connector_*`）；资产附 SHA-256。
+- `probe --version`、`probe-connector --version` 与 `/api/v1/health.version` 由构建注入：
+  tag 构建等于 tag（如 `v1.1.2`），普通 push/本地构建回退为 `0.0.0-dev+<12 位 short sha>`。
+  release run 会校验两个 CLI 的 `--version`、真实启动实例校验 health 版本与 tag 一致；
+  发布 job 下载 artifact 后再次校验两个二进制的 `--version` 与校验和。
+- 当前 v1 二进制的 `--version` 报告 `contract-v1.5.0`；本文历史段落中的
+  `contract-v1.4.0` 仅指当时版本，不是当前二进制的报告值。
 - 程序只做链路层检测，不得把“链路 up”当成“引擎正常”。
