@@ -14,6 +14,7 @@ import os
 import re
 import stat
 import subprocess
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -422,21 +423,28 @@ def test_apply_failure_while_writing_the_backup_leaves_no_empty_revision(
     assert list_names(paths.revisions) == []
 
 
-def test_apply_dir_fsync_failure_keeps_backup(
+def test_apply_dir_fsync_failure_after_replace_keeps_backup(
     paths: StorePaths,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """replace 已成功：目录 fsync 报 EIO 只能告警，不能 502 后删掉旧内容备份。"""
+    """replace 已成功：**正式目录**的 fsync 报 EIO 只能告警。
+
+    备份目录的 fsync 是 replace **之前**的事，必须 fatal（见下一个用例）；
+    这里只让配置目录的 fsync 失败，验证“写成功后不谎报 502、也不删回滚点”。
+    """
 
     real_fsync = os.fsync
+    config_dir_stat = os.stat(paths.config_dir)
+    target_dir_id = (config_dir_stat.st_dev, config_dir_stat.st_ino)
 
-    def eio_on_directories(fd: int) -> None:
-        if stat.S_ISDIR(os.fstat(fd).st_mode):
+    def eio_on_config_dir(fd: int) -> None:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == target_dir_id:
             raise OSError(errno.EIO, "Input/output error")
         real_fsync(fd)
 
-    monkeypatch.setattr(os, "fsync", eio_on_directories)
+    monkeypatch.setattr(os, "fsync", eio_on_config_dir)
     with caplog.at_level(logging.WARNING, logger="probe_helper"):
         result = build_store(paths, FakeRunner()).apply(NEW.decode())
 
@@ -447,6 +455,35 @@ def test_apply_dir_fsync_failure_keeps_backup(
     assert backup.read_bytes() == OLD
     assert list_names(paths.revisions) == [sha256_hex(OLD)]
     assert any("cannot fsync" in record.getMessage() for record in caplog.records)
+
+
+def test_apply_fails_before_replace_when_the_backup_dir_fsync_fails(
+    paths: StorePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """备份目录的 fsync 在正式 replace 之前：必须 fatal，目标保持旧内容（QA P3）。
+
+    反之（只告警）会在掉电时同时失去旧内容与回滚点：正式文件换了，而备份目录项
+    可能根本没落盘。
+    """
+
+    real_fsync = os.fsync
+
+    def eio_on_directories(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "Input/output error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", eio_on_directories)
+    with pytest.raises(UpstreamFailedError) as excinfo:
+        build_store(paths, FakeRunner()).apply(NEW.decode())
+
+    assert excinfo.value.status == 502
+    assert "cannot fsync" in excinfo.value.message
+    # 正式文件一步都没动，刚写的半成品备份也清掉了。
+    assert paths.target.read_bytes() == OLD
+    assert list_names(paths.revisions) == []
+    assert list_names(paths.config_dir) == [".revisions", "probe.json"]
+    assert list_names(paths.drafts) == []
 
 
 def test_apply_refuses_a_missing_config_directory(paths: StorePaths) -> None:
@@ -823,6 +860,122 @@ def test_rollback_refuses_a_symlinked_backup(paths: StorePaths) -> None:
 
     with pytest.raises(UpstreamFailedError):
         build_store(paths, FakeRunner()).rollback(name)
+    assert paths.target.read_bytes() == OLD
+
+
+def test_apply_refuses_a_fifo_target_without_blocking(paths: StorePaths) -> None:
+    """FIFO 必须先 lstat 拒绝（O_NONBLOCK）：直接 open 会把单线程 helper 挂死（QA P3）。"""
+
+    if not hasattr(os, "mkfifo"):  # pragma: no cover - 非 POSIX 平台
+        pytest.skip("os.mkfifo is required to build the FIFO case")
+    paths.target.unlink()
+    os.mkfifo(paths.target)
+
+    errors: list[Exception] = []
+
+    def run() -> None:
+        try:
+            build_store(paths, FakeRunner()).apply(NEW.decode())
+        except Exception as exc:  # 交回主线程断言（阻塞会让 join 超时，而不是抛错）
+            errors.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+
+    assert not worker.is_alive(), "apply blocked on a FIFO target"
+    assert len(errors) == 1
+    assert isinstance(errors[0], UpstreamFailedError)
+    assert "regular file" in str(errors[0])
+    assert stat.S_ISFIFO(os.lstat(paths.target).st_mode)
+
+
+def test_revisions_refuses_a_symlinked_revisions_root(
+    paths: StorePaths, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside-revisions"
+    outside.mkdir()
+    paths.revisions.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(UpstreamFailedError) as excinfo:
+        build_store(paths, FakeRunner()).revisions()
+    assert "symlinked revisions directory" in excinfo.value.message
+
+
+def test_apply_refuses_a_symlinked_revisions_root(
+    paths: StorePaths, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside-revisions"
+    outside.mkdir()
+    paths.revisions.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(UpstreamFailedError):
+        build_store(paths, FakeRunner()).apply(NEW.decode())
+
+    assert paths.target.read_bytes() == OLD
+    assert list(outside.iterdir()) == []
+
+
+def test_revision_entries_ignore_symlinked_revision_directories(
+    paths: StorePaths, tmp_path: Path
+) -> None:
+    """.revisions/<sha256> 必须是真目录；符号链接不参与列表也不是回滚点。"""
+
+    real = tmp_path / "real-revision"
+    real.mkdir()
+    (real / "probe.json").write_bytes(OLD)
+    paths.revisions.mkdir(parents=True)
+    (paths.revisions / sha256_hex(OLD)).symlink_to(real, target_is_directory=True)
+
+    result = build_store(paths, FakeRunner()).revisions()
+
+    assert result["revisions"] == []
+    assert result["active"] == sha256_hex(OLD)
+
+
+def test_rollback_rejects_a_backup_that_does_not_match_its_revision(
+    paths: StorePaths,
+) -> None:
+    """内容寻址：读到的字节必须等于目录名（内容哈希），否则 502（QA P3）。"""
+
+    name = sha256_hex(OLD)
+    directory = paths.revisions / name
+    directory.mkdir(parents=True)
+    (directory / "probe.json").write_bytes(b'{"capture":{"interface":"evil"}}\n')
+    runner = FakeRunner()
+
+    with pytest.raises(UpstreamFailedError) as excinfo:
+        build_store(paths, runner).rollback(name)
+
+    assert excinfo.value.status == 502
+    assert "does not match its content hash" in excinfo.value.message
+    assert paths.target.read_bytes() == OLD
+    # 校验发生在任何子进程/写盘之前。
+    assert runner.calls == []
+
+
+def test_rollback_refuses_a_fifo_backup_without_blocking(paths: StorePaths) -> None:
+    if not hasattr(os, "mkfifo"):  # pragma: no cover - 非 POSIX 平台
+        pytest.skip("os.mkfifo is required to build the FIFO case")
+    name = sha256_hex(OLD)
+    directory = paths.revisions / name
+    directory.mkdir(parents=True)
+    os.mkfifo(directory / "probe.json")
+
+    errors: list[Exception] = []
+
+    def run() -> None:
+        try:
+            build_store(paths, FakeRunner()).rollback(name)
+        except Exception as exc:  # 交回主线程断言（阻塞会让 join 超时，而不是抛错）
+            errors.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout=5.0)
+
+    assert not worker.is_alive(), "rollback blocked on a FIFO backup"
+    assert len(errors) == 1
+    assert isinstance(errors[0], UpstreamFailedError)
     assert paths.target.read_bytes() == OLD
 
 

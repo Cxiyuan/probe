@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Final
@@ -147,16 +148,33 @@ def read_frame(
     recv: Callable[[int], bytes],
     *,
     max_bytes: int = MAX_FRAME_BYTES,
+    timeout_s: float | None = None,
+    prepare: Callable[[float], None] | None = None,
+    mono: Callable[[], float] = time.monotonic,
 ) -> bytes:
     """读到 ``\\n`` 为止的一帧（不含换行）。
 
     ``recv`` 传 ``socket.recv`` 即可，也可以注入测试替身。超限立即失败，
     不会为了找换行符把内存读爆。
+
+    ``timeout_s`` 是**整帧**的总预算，不是每次 ``recv`` 的预算（QA S4）：每读一次
+    之前都用 ``mono()`` 重新算剩余时间，并通过 ``prepare(remaining)`` 把它交给
+    socket（``conn.settimeout``）。慢速分片攻击（每个字节都在“单次超时”内到达，
+    但整帧永远读不完）因此无法把连接拖成永久半开。预算耗尽抛 ``TimeoutError``，
+    由调用方关闭连接。
     """
 
+    deadline = None if timeout_s is None else mono() + timeout_s
     buffer = bytearray()
     while True:
-        chunk = recv(min(4096, max_bytes + 1 - len(buffer)))
+        size = min(4096, max_bytes + 1 - len(buffer))
+        if deadline is not None:
+            remaining = deadline - mono()
+            if remaining <= 0:
+                raise TimeoutError("timed out while reading the frame")
+            if prepare is not None:
+                prepare(remaining)
+        chunk = recv(size)
         if not chunk:
             raise ProtocolError(
                 INVALID_REQUEST,

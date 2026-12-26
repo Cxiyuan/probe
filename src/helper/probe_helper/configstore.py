@@ -7,11 +7,15 @@
 * 临时文件一律 ``O_CREAT|O_EXCL|O_NOFOLLOW``、0600、带随机后缀，``os.replace``
   才改名；失败路径必须让“目标仍是旧内容”且不留 tmp。
 * 校验一律交给 ``probe --check-config``，helper 不复刻配置语义（防漂移）。
-* 备份按内容寻址：``.revisions/<sha256>/probe.json``，只保留最新 20 个。
+* 备份按内容寻址：``.revisions/<sha256>/probe.json``，只保留最新 20 个；
+  ``.revisions`` 与 ``<sha256>`` 都必须是**真目录**（``lstat`` 校验，符号链接一律
+  502），回滚读到的字节必须与目录名（内容哈希）一致，否则 502。
 * 任何一步失败都不动正式文件：先校验、再备份、最后 replace。
-* ``os.replace`` 之后再没有“能失败的动作”：目录 fsync 与裁剪备份都是
+* 一旦成功 **replace**，后续就没有“能失败的动作”：目录 fsync 与裁剪备份都是
   best-effort，失败只能记日志。配置已经落盘，此时抛 502 会让 BFF 把“写成功”
   当成“没写成功”（QA S1）。
+* 但**备份**的目录 fsync 是 replace **之前**的事，必须 fatal：备份目录项没落盘就
+  去替换正式文件，一旦掉电会同时失去旧内容与回滚点（QA P3）。
 """
 
 from __future__ import annotations
@@ -238,10 +242,23 @@ class ConfigStore:
 
         name = self._required_revision(revision)
         backup = os.path.join(self._revisions_dir, name, REVISION_FILE)
+        self._require_revisions_root()
         content = self._read_file(backup)
         if content is None:
             raise InvalidParamsError(
                 f"unknown revision {name}: no backup under {self._revisions_dir}"
+            )
+        # 内容寻址：备份文件名就是内容哈希。字节对不上名字说明备份被改写/损坏
+        # （.revisions 是 0700 root，只有 helper 与 root 能写），宁可 502 也不把
+        # 一个“不是它声称的版本”的配置写进正式落点（QA P3）。
+        actual = sha256_hex(content)
+        if actual != name:
+            LOG.error(
+                "revision %s content hashes to %s; refusing to roll back", name, actual
+            )
+            raise UpstreamFailedError(
+                f"revision {name} does not match its content hash ({actual}): "
+                "the backup was modified or corrupted, refusing to roll back"
             )
         result = self._apply_bytes(content, None)
         result["rolled_back_from"] = name
@@ -345,7 +362,14 @@ class ConfigStore:
         content: bytes,
         mode: int,
         chown: bool,
+        durable: bool = False,
     ) -> str:
+        """写 tmp → fsync → chmod → ``os.replace``。
+
+        ``durable=True``：目录项 fsync 是**前置条件**（备份必须先确认落盘，再去
+        替换正式文件）；``durable=False``：replace 已经完成，目录 fsync 只能
+        best-effort（失败只告警，绝不把“写成功”报成 502）。
+        """
         target = os.path.join(directory, name)
         tmp = os.path.join(directory, f".{name}.tmp-{os.getpid()}-{secrets.token_hex(6)}")
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -374,7 +398,9 @@ class ConfigStore:
                 os.unlink(tmp)
         # replace 已经成功：此后目录 fsync 失败最多只丢“目录项持久化”的保证，
         # 目标内容已经由上面的 fsync(fd) 落盘，绝不能再抛错让调用方回滚记账。
-        self._fsync_dir(directory, fatal=False)
+        # 备份路径（durable=True）是唯一例外：它跑在正式 replace **之前**，
+        # 落盘失败必须 fatal（QA P3）。
+        self._fsync_dir(directory, fatal=durable)
         return target
 
     def _chown(self, fd: int) -> None:
@@ -413,6 +439,10 @@ class ConfigStore:
         ``os.replace`` 之后磁盘上的目标已经是新内容。此时若抛错，``_apply_bytes``
         的失败清理会删掉刚记录的旧内容备份，把“写成功但报 502”变成“既没回滚又丢了
         回滚点”。所以这一步只能是尽力而为（EIO/文件系统不支持都只记日志）。
+
+        备份目录（``fatal=True``）是另一个方向：它发生在正式 replace **之前**，
+        目录项没落盘就意味着“正式文件换了、回滚点却可能不在”，必须让调用方中止。
+        此时 ``_apply_bytes`` 会删掉这次新建的备份并把错误变成 502，目标仍是旧内容。
         """
 
         try:
@@ -460,10 +490,16 @@ class ConfigStore:
                 content=content,
                 mode=_BACKUP_FILE_MODE,
                 chown=False,
+                # 备份必须在正式 replace 之前确认落盘：否则掉电可能同时失去旧内容
+                # 与回滚点（QA P3）。
+                durable=True,
             )
         except BaseException:
             if not directory_existed:
-                # 刚建的备份目录里什么都没有，别留一个空壳让 revisions 列表看着像有历史。
+                # 刚建的备份目录里只有本次的半成品（或什么都没有）：连文件一起清掉，
+                # 别让一次失败的 apply 留下“历史备份”，也别留空壳让列表看着像有历史。
+                with contextlib.suppress(OSError):
+                    os.unlink(target)
                 with contextlib.suppress(OSError):
                     os.rmdir(directory)
             raise
@@ -482,6 +518,7 @@ class ConfigStore:
         ]
 
     def _revision_entries(self) -> list[tuple[str, os.stat_result]]:
+        self._require_revisions_root()
         try:
             names = os.listdir(self._revisions_dir)
         except FileNotFoundError:
@@ -494,15 +531,48 @@ class ConfigStore:
         for name in sorted(names):
             if not is_revision(name):
                 continue
-            path = os.path.join(self._revisions_dir, name, REVISION_FILE)
+            directory = os.path.join(self._revisions_dir, name)
             try:
-                info = os.stat(path, follow_symlinks=False)
+                dir_info = os.lstat(directory)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(dir_info.st_mode):
+                # lstat 下符号链接是 S_IFLNK：`<sha256>` 必须是真目录，否则
+                # 列表/裁剪/回滚都会跟着别名跑到 .revisions 之外（QA P3）。
+                continue
+            path = os.path.join(directory, REVISION_FILE)
+            try:
+                info = os.lstat(path)
             except OSError:
                 continue
             if not stat.S_ISREG(info.st_mode):
                 continue
             entries.append((name, info))
         return entries
+
+    def _require_revisions_root(self) -> None:
+        """``.revisions`` 必须是真目录（或缺席）：符号链接/普通文件一律 502。
+
+        只对最后一段做 ``O_NOFOLLOW`` 是不够的：``.revisions`` 本身被换成指向
+        BFF 可写目录的符号链接时，列表与回滚都会读到攻击者选定的内容。
+        """
+
+        try:
+            info = os.lstat(self._revisions_dir)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise UpstreamFailedError(
+                f"cannot stat {self._revisions_dir}: {exc.strerror or exc}"
+            ) from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise UpstreamFailedError(
+                f"refusing to use a symlinked revisions directory: {self._revisions_dir}"
+            )
+        if not stat.S_ISDIR(info.st_mode):
+            raise UpstreamFailedError(
+                f"refusing to use a non directory path: {self._revisions_dir}"
+            )
 
     def _prune_revisions_best_effort(self, active_revision: str) -> None:
         """``replace`` 之后的裁剪：失败只告警，绝不改变 RPC 结果。
@@ -621,10 +691,28 @@ class ConfigStore:
     # ---- 文件系统原语 ---------------------------------------------------
 
     def _read_file(self, path: str) -> bytes | None:
-        """读普通文件；不存在 → ``None``；符号链接/非普通文件/超限 → 502。"""
+        """读普通文件；不存在 → ``None``；符号链接/非普通文件/超限 → 502。
+
+        先 ``lstat`` 再 ``os.open(O_NOFOLLOW|O_NONBLOCK)``：FIFO 必须**不阻塞**才能
+        拒绝——直接 ``open(FIFO)`` 会一直等写端，helper 就卡在单线程 accept 循环里
+        （一个 BFF 可写的目录就能做出 DoS，QA P3）。``O_NONBLOCK`` 也顺带关掉
+        ``lstat`` → ``open`` 之间被换成 FIFO 的 TOCTOU 窗口。
+        """
 
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            link_info = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise UpstreamFailedError(f"cannot read {path}: {exc.strerror or exc}") from exc
+        if stat.S_ISLNK(link_info.st_mode):
+            raise UpstreamFailedError(f"refusing to read a symlink: {path}")
+        if not stat.S_ISREG(link_info.st_mode):
+            raise UpstreamFailedError(f"refusing to read a non regular file: {path}")
+        try:
+            fd = os.open(
+                path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            )
         except FileNotFoundError:
             return None
         except OSError as exc:

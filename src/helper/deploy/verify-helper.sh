@@ -3,8 +3,15 @@
 #
 # 在部署机以 root 运行，逐项验证：
 #   0. helper --check 自检（socket 路径、probe 二进制、属组、动作清单、开关）；
-#   a. systemd 单元状态与加固项（User/Group/ProtectSystem/RestrictAddressFamilies/
-#      CapabilityBoundingSet/MemoryDenyWriteExecute/SystemCallFilter/ReadWritePaths）；
+#      默认**必须有**可执行的 helper（`--helper-bin` 或默认路径），否则 FAIL；
+#      只有显式 `--skip-helper-check` 才降为 SKIP（输出原因，不能当交付验收）；
+#   a. systemd 单元状态与加固项：读 `systemctl show` 的**合并后生效值**（主单元 +
+#      所有 drop-in），逐项判“缺失/放宽”为 FAIL；另扫 drop-in 的复位行。
+#      （User/Group/UMask/NoNewPrivileges/PrivateTmp/PrivateDevices/ProtectSystem/
+#      ProtectHome/ProtectKernel*/ProtectControlGroups/ProtectClock/ProtectHostname/
+#      RestrictAddressFamilies/RestrictNamespaces/RestrictRealtime/RestrictSUIDSGID/
+#      LockPersonality/MemoryDenyWriteExecute/CapabilityBoundingSet/SystemCallFilter/
+#      SystemCallErrorNumber/ReadWritePaths/ReadOnlyPaths）；
 #      ReadWritePaths 按归一化 token 集合比较（认 systemd 的 '-' 前缀/尾随斜杠/重复斜杠）；
 #   a1. 升级 drop-in：直接读 unit/drop-in 文件与 systemctl 生效值，**不依赖**
 #      helper --check。HELPER_ALLOW_UPGRADE=1（env 文件 / systemd Environment /
@@ -19,20 +26,26 @@
 #   d. config.validate：合法配置 exit 0，越界/不存在路径返回 path_not_allowed；
 #   e. config.validate_content：在 systemd 加固下跑通 probe --check-config；
 #   f. config.revisions：active 与 sha256sum 一致；
-#   g. --apply-test：备份 → 用同样内容 apply → 校验 revision/备份（可选）；
-#   h. --restart-test：经 helper 重启 probe（开关关闭时直连 systemctl）→ health（可选）；
+#   g. --apply-test：备份 → 用同样内容 apply → 校验 revision/备份（可选）。备份根必须是
+#      合法的绝对路径（默认 /var/tmp，realpath 后须在 /var/tmp|/tmp 内），备份目录由
+#      `mktemp -d` 创建并校验 0700/属主/非符号链接（防 /var/tmp 符号链接劫持）；
+#   h. --restart-test：经 helper 重启 probe → health（可选）。只有 helper 回 `ok=true`
+#      才算 PASS；开关关闭或 helper 报 `unsupported` 只 WARN/SKIP，**绝不**由脚本代跑
+#      `systemctl restart` 冒充验收；health 地址从配置推导失败时 FAIL（不回退 8787），
+#      `--api-url` 是唯一的显式覆盖入口且必须形如 http(s)://host:port；
 #   i. journalctl 最近 50 行的 traceback/EPERM（提示性，不判失败）；
 #   j. version / upgrade 骨架（T-41）：版本清单可读，upgrade.probe 本期固定 501
 #      （目录与 allowlist 权限见 a2：本期只检查，不下载、不读 allowlist）。
 #
-# `--self-test` 只跑纯函数（ReadWritePaths 归一化/匹配、双路径 drop-in、信任根边界），
+# `--self-test` 只跑纯函数（ReadWritePaths 归一化/匹配、双路径 drop-in、信任根边界、
+# 加固项判定、restart 结论、备份目录白名单/符号链接负例、API URL 形状），
 # 不需要 root、systemd 或 helper 二进制；CI 用它守住最容易退化的比较逻辑。
 #
 # 默认只读：不调用 config.apply / system.restart_probe。危险动作必须显式传
 # --apply-test / --restart-test，并在终端里二次输入确认词（--yes 跳过确认，
 # 只用于一次性验收机的自动化）。
 #
-# 依赖：bash、coreutils（stat/sha256sum/mktemp）、systemctl、python3
+# 依赖：bash、coreutils（stat/sha256sum/mktemp/realpath）、systemctl、python3
 # （优先 /opt/probe-helper/venv/bin/python，其次系统 python3）；restart 用 curl。
 # 不安装任何额外依赖；不 source 任何用户输入；不组合 shell 命令字符串
 # （所有外部命令都是 list argv，用户输入只作为 argv 元素或 JSON 值传递）。
@@ -59,6 +72,7 @@ TOKEN_FILE=""
 APPLY_TEST=0
 RESTART_TEST=0
 SELF_TEST=0
+SKIP_HELPER_CHECK=0
 ASSUME_YES=0
 VERBOSE=0
 SOCKET_SET=0
@@ -70,6 +84,13 @@ HELPER_BIN_SET=0
 PYTHON=""
 TMPDIR_RUN=""
 TMPDIR_READY=0
+# helper --check 是否真的跑过：没跑过时下游必须显式 SKIP 而不是拿空值猜。
+HELPER_CHECK_RAN=0
+# 备份根白名单（realpath 后必须落在其中之一）：/var/tmp 与 /tmp 是 sticky 公共目录，
+# 私有目录再用 mktemp -d 建在里面（0700 + 属主校验，挡 /var/tmp 符号链接劫持）。
+BACKUP_ALLOWED_ROOTS="/var/tmp /tmp"
+# 布尔型加固属性（drop-in 扫描用；空值/取反即视为放宽）。
+HARDENING_BOOL_KEYS="NoNewPrivileges PrivateTmp PrivateDevices ProtectHome ProtectKernelTunables ProtectKernelLogs ProtectKernelModules ProtectControlGroups ProtectClock ProtectHostname RestrictNamespaces RestrictRealtime RestrictSUIDSGID LockPersonality MemoryDenyWriteExecute"
 CLIENT_TIMEOUT=15
 CLIENT_RC=0
 CLIENT_ERR=""
@@ -125,19 +146,23 @@ usage() {
   --probe-bin PATH      probe 二进制期望路径（默认 /usr/local/bin/probe）
   --config PATH         被校验的配置路径（默认 /xbits/etc/probe.json）
   --config-group GROUP  配置文件的属组期望（默认取 helper --check 的 HELPER_CONFIG_GROUP）
-  --helper-bin PATH     probe-helper 可执行文件（默认 /opt/probe-helper/venv/bin/probe-helper）
+  --helper-bin PATH     probe-helper 可执行文件（默认 /opt/probe-helper/venv/bin/probe-helper；
+                        不可执行时 FAIL）
+  --skip-helper-check   显式跳过 helper --check（只验 socket/依赖；输出 SKIP 原因，
+                        不能作为交付验收，也不能替代 HA-01/HA-05）
   --env-file PATH       helper 的 EnvironmentFile（默认 /etc/probe-helper/env，可不存在）
   --unit-file PATH      与线上单元比对的仓库副本（默认探测
                         /opt/probe-helper/deploy/probe-helper.service）
-  --api-url URL         probe API 基地址（默认从配置的 api.host/api.port 推导）
+  --api-url URL         probe API 基地址（默认从配置的 api.host/api.port 推导；
+                        推导失败即 FAIL，不回退 8787；URL 必须是 http(s)://host:port）
   --token-file PATH     probe Bearer token 文件（默认读 PROBE_API_TOKEN /
                         env 文件里的 PROBE_API_TOKEN；token 不进 argv）
   --apply-test          执行 config.apply 写路径验收（会写配置，默认关闭）
   --restart-test        执行 system.restart_probe + /api/v1/health 验收（默认关闭）
   --yes                 跳过危险动作的交互确认（仅用于一次性验收机）
   --verbose             打印每个请求/响应的摘要
-  --self-test           只跑纯函数自检（ReadWritePaths 变体/双路径/信任根边界，
-                        不需要 root；CI 与本地都能跑）
+  --self-test           只跑纯函数自检（ReadWritePaths 变体/双路径/信任根边界/加固判定/
+                        restart 结论/备份目录/API URL，不需要 root；CI 与本地都能跑）
   -h, --help            显示本帮助
 
 退出码：0 无 FAIL；1 至少一个 FAIL；2 用法或前置条件错误。
@@ -279,6 +304,10 @@ while [ "$#" -gt 0 ]; do
             SELF_TEST=1
             shift
             ;;
+        --skip-helper-check)
+            SKIP_HELPER_CHECK=1
+            shift
+            ;;
         --restart-test)
             RESTART_TEST=1
             shift
@@ -316,7 +345,7 @@ case "$SOCKET_PATH" in
 esac
 
 if [ "$SELF_TEST" -eq 0 ]; then
-    for tool in systemctl stat sha256sum mktemp id date; do
+    for tool in systemctl stat sha256sum mktemp realpath id date; do
         command -v "$tool" >/dev/null 2>&1 || die "缺少命令：$tool"
     done
 fi
@@ -691,12 +720,17 @@ load_helper_env() {
 
 check_helper_selfcheck() {
     section "0. helper 自检（--check）"
+    if [ "$SKIP_HELPER_CHECK" -eq 1 ]; then
+        skip "helper --check（--skip-helper-check：只验 socket/依赖，不验二进制与动作清单）"
+        note "SKIP 原因：调用方显式要求跳过 helper 自检（$HELPER_BIN）。"
+        note "该模式不能作为交付验收：HA-01/HA-05/HA-27（动作清单、开关、期望值）未覆盖。"
+        return 0
+    fi
     if [ ! -x "$HELPER_BIN" ]; then
-        if [ "$HELPER_BIN_SET" -eq 1 ]; then
-            fail "helper 可执行文件不可执行：$HELPER_BIN"
-        else
-            warn "未找到 probe-helper（$HELPER_BIN）；跳过 --check 自检，使用回退期望值"
-        fi
+        # 旧实现只 warn 然后跳过：helper 不在也能“验收通过”，把部署错变成静默。
+        fail "helper 可执行文件不存在或不可执行：$HELPER_BIN"
+        note "helper 缺失时无法验收动作清单/开关/期望值；修好部署（或 --helper-bin）后再跑。"
+        note "确属'只验 socket'的排障场景：显式加 --skip-helper-check（会输出 SKIP 原因）。"
         return 0
     fi
     local output="" rc=0
@@ -708,6 +742,7 @@ check_helper_selfcheck() {
         note "HELPER_ALLOW_RESTART=1 但 /usr/bin/systemctl 不可执行（见 ACCEPTANCE.md）。"
         return 0
     fi
+    HELPER_CHECK_RAN=1
     CHECK_JSON="$output"
     pass "helper --check 退出 0"
     assert_json_eq "socket 路径与脚本一致" "$CHECK_JSON" "socket.path" "$SOCKET_PATH"
@@ -783,7 +818,12 @@ check_helper_selfcheck() {
 }
 
 # ---------------------------------------------------------------------------
-# a. systemd 单元与加固
+# a. systemd 单元与加固（**合并后的生效属性**）
+#
+# 旧实现只查 8 项，NoNewPrivileges 只 grep 主单元文件：drop-in 写
+# `NoNewPrivileges=`（空值 = 复位）或 `ProtectSystem=full` 时仍然全 PASS。
+# 现在统一读 `systemctl show` 的生效值（systemd 自己把主单元 + 所有 drop-in 叠加上），
+# 逐项区分“缺失（未设置）/放宽（比要求弱）/不一致”，前两者对每一行都算 FAIL。
 # ---------------------------------------------------------------------------
 
 show_prop() {
@@ -794,22 +834,240 @@ normalize_words() {
     printf '%s\n' "$1" | tr ' ' '\n' | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ $//'
 }
 
-assert_prop_eq() {
-    local label="$1" expected="$2" actual="$3"
-    if [ "$actual" = "$expected" ]; then
-        pass "systemd $label=$expected"
+# 纯函数：布尔型加固项的判定（ok/missing/relaxed）。
+hardening_bool_verdict() {  # $1=生效值（systemctl show --value）
+    local value
+    value=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+    case "$value" in
+        '') printf 'missing' ;;
+        yes|true|1|on) printf 'ok' ;;
+        *) printf 'relaxed' ;;
+    esac
+}
+
+# 纯函数：枚举型（ProtectSystem/SystemCallFilter/UMask/User...）的判定。
+hardening_enum_verdict() {  # $1=期望值 $2=生效值
+    local expected="$1" actual
+    actual=$(printf '%s' "$2" | tr -d '[:space:]')
+    if [ -z "$actual" ]; then
+        printf 'missing'
+    elif [ "$actual" = "$expected" ]; then
+        printf 'ok'
     else
-        fail "systemd $label：期望 '$expected'，实际 '${actual:-<空>}'"
+        printf 'relaxed'
     fi
 }
 
-assert_prop_set() {
-    local label="$1" expected="$2" actual="$3"
-    if [ "$(normalize_words "$expected")" = "$(normalize_words "$actual")" ]; then
-        pass "systemd $label=$expected"
-    else
-        fail "systemd $label：期望 '$expected'，实际 '${actual:-<空>}'"
+# 纯函数：token 集合型（CapabilityBoundingSet/RestrictAddressFamilies）的判定。
+#   生效集合多出项：多授权一份能力/地址族 → relaxed
+#   生效集合少项：功能可能坏（不一致）→ mismatch
+# 两者都是 FAIL，只是提示不同。
+hardening_set_verdict() {  # $1=期望集合 $2=生效集合
+    local want actual token extra="" missing=""
+    want=$(normalize_words "$1")
+    actual=$(normalize_words "$2")
+    if [ -z "$actual" ]; then
+        printf 'missing'
+        return 0
     fi
+    if [ "$want" = "$actual" ]; then
+        printf 'ok'
+        return 0
+    fi
+    for token in $actual; do
+        case " $want " in
+            *" $token "*) ;;
+            *) extra="$extra $token" ;;
+        esac
+    done
+    for token in $want; do
+        case " $actual " in
+            *" $token "*) ;;
+            *) missing="$missing $token" ;;
+        esac
+    done
+    if [ -n "$extra" ]; then
+        printf 'relaxed'
+        return 0
+    fi
+    printf 'mismatch'
+}
+
+# 纯函数：包含型（SystemCallFilter 允许 drop-in 追加更严的过滤规则）。
+hardening_contains_verdict() {  # $1=期望 token $2=生效值
+    local actual
+    actual=$(normalize_words "$2")
+    if [ -z "$actual" ]; then
+        printf 'missing'
+        return 0
+    fi
+    case " $actual " in
+        *" $1 "*) printf 'ok' ;;
+        *) printf 'mismatch' ;;
+    esac
+}
+
+# 生效属性断言：$1=属性名 $2=期望值 $3=类型(bool|enum|set|paths|contains) $4=说明
+assert_effective_hardening() {
+    local prop="$1" expected="$2" kind="$3" hint="${4:-$1}" actual verdict
+    actual=$(show_prop "$UNIT" "$prop")
+    case "$kind" in
+        bool) verdict=$(hardening_bool_verdict "$actual") ;;
+        enum) verdict=$(hardening_enum_verdict "$expected" "$actual") ;;
+        set) verdict=$(hardening_set_verdict "$expected" "$actual") ;;
+        contains) verdict=$(hardening_contains_verdict "$expected" "$actual") ;;
+        paths)
+            if [ -z "$(printf '%s' "$actual" | tr -d '[:space:]')" ]; then
+                verdict=missing
+            elif rw_has_path "$actual" "$expected"; then
+                verdict=ok
+            else
+                verdict=missing
+            fi
+            ;;
+        *)
+            verdict=missing
+            ;;
+    esac
+    case "$verdict" in
+        ok)
+            pass "systemd $prop=$expected（生效值）"
+            ;;
+        missing)
+            fail "systemd $prop 缺失/为空：期望 '$expected'（$hint；未设置就等于未加固）"
+            note "drop-in 里写成 $prop= （空值）会把它复位；用 systemctl cat $UNIT 确认。"
+            ;;
+        relaxed)
+            fail "systemd $prop 被放宽：期望 '$expected'，实际 '$actual'（$hint）"
+            note "生效值来自主单元 + 所有 drop-in；用一个把值改回来的 drop-in 覆盖，或修主单元。"
+            ;;
+        *)
+            fail "systemd $prop：期望 '$expected'，实际 '${actual:-<空>}'（$hint）"
+            ;;
+    esac
+}
+
+# 加固项的静态清单（主单元文件必须逐行写好；生效值另行断言）。
+hardening_expected_lines() {
+    cat <<'EOF'
+User=root
+Group=root
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ReadWritePaths=/xbits/etc /run
+ReadOnlyPaths=/opt/probe-helper
+EOF
+}
+
+# 生效属性表：类型|属性|期望值
+hardening_effective_table() {
+    cat <<'EOF'
+bool|NoNewPrivileges|yes
+bool|PrivateTmp|yes
+bool|PrivateDevices|yes
+bool|ProtectHome|yes
+bool|ProtectKernelTunables|yes
+bool|ProtectKernelLogs|yes
+bool|ProtectKernelModules|yes
+bool|ProtectControlGroups|yes
+bool|ProtectClock|yes
+bool|ProtectHostname|yes
+bool|RestrictNamespaces|yes
+bool|RestrictRealtime|yes
+bool|RestrictSUIDSGID|yes
+bool|LockPersonality|yes
+bool|MemoryDenyWriteExecute|yes
+enum|ProtectSystem|strict
+contains|SystemCallFilter|@system-service
+enum|SystemCallErrorNumber|EPERM
+enum|UMask|0077
+enum|User|root
+enum|Group|root
+set|RestrictAddressFamilies|AF_UNIX
+set|CapabilityBoundingSet|CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
+paths|ReadOnlyPaths|/opt/probe-helper
+EOF
+}
+
+# drop-in 是把加固项弄丢的最常见位置（systemd 允许空值 = 复位）。生效值已经能
+# 反映结果；这里额外把“哪一行”指出来，避免运维对着 `systemctl show` 盲猜。
+# ReadWritePaths/ReadOnlyPaths 不在此列：升级 drop-in **应该**追加写路径。
+check_dropin_hardening_resets() {
+    local dir file line key value hits=""
+    local bool_keys=" $HARDENING_BOOL_KEYS "
+    dir=$(dropin_dir)
+    if [ ! -d "$dir" ]; then
+        pass "没有 drop-in 目录（$dir）：主单元加固项不会被 drop-in 覆盖"
+        return 0
+    fi
+    for file in "$dir"/*.conf; do
+        [ -f "$file" ] || continue
+        if [ -L "$file" ]; then
+            warn "drop-in 是符号链接：$file（权限/属主需人工确认）"
+        fi
+        while IFS= read -r line || [ -n "$line" ]; do
+            line=${line#"${line%%[![:space:]]*}"}
+            case "$line" in
+                '#'*|';'*|''|'['*) continue ;;
+                *=*) ;;
+                *) continue ;;
+            esac
+            key=${line%%=*}
+            value=${line#*=}
+            value=${value#"${value%%[![:space:]]*}"}
+            case " $bool_keys " in
+                *" $key "*)
+                    if [ -z "$value" ]; then
+                        hits="$hits
+  $file: $key= （空值 = 复位/取消加固）"
+                    elif [ "$(hardening_bool_verdict "$value")" != "ok" ]; then
+                        hits="$hits
+  $file: $key=$value （放宽）"
+                    fi
+                    ;;
+            esac
+            case "$key" in
+                ProtectSystem)
+                    if [ -z "$value" ] || [ "$value" != "strict" ]; then
+                        hits="$hits
+  $file: ProtectSystem=${value:-<空>} （期望 strict）"
+                    fi
+                    ;;
+                SystemCallFilter|SystemCallErrorNumber|CapabilityBoundingSet|RestrictAddressFamilies)
+                    if [ -z "$value" ]; then
+                        hits="$hits
+  $file: $key= （空值 = 复位该加固项）"
+                    fi
+                    ;;
+            esac
+        done < "$file"
+    done
+    if [ -z "$hits" ]; then
+        pass "drop-in 没有复位/放宽加固项（$dir）"
+    else
+        fail "drop-in 复位或放宽了加固项：$hits"
+        note "正确做法：drop-in 只追加 ReadWritePaths（升级路径），不改安全属性。"
+    fi
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1231,7 +1489,7 @@ check_upgrade_state_dirs() {
 }
 
 check_unit() {
-    section "a. systemd 单元与加固"
+    section "a. systemd 单元与加固（生效值 / 合并 drop-in）"
     local state load
     state=$(systemctl is-active "$UNIT" 2>/dev/null || true)
     if [ "$state" = "active" ]; then
@@ -1245,18 +1503,18 @@ check_unit() {
     else
         fail "unit $UNIT LoadState=${load:-<空>}（期望 loaded）"
     fi
-    assert_prop_eq "User" "root" "$(show_prop "$UNIT" User)"
-    assert_prop_eq "Group" "root" "$(show_prop "$UNIT" Group)"
-    assert_prop_eq "ProtectSystem" "strict" "$(show_prop "$UNIT" ProtectSystem)"
-    assert_prop_eq "RestrictAddressFamilies" "AF_UNIX" "$(show_prop "$UNIT" RestrictAddressFamilies)"
-    assert_prop_eq "MemoryDenyWriteExecute" "yes" "$(show_prop "$UNIT" MemoryDenyWriteExecute)"
-    assert_prop_eq "SystemCallFilter" "@system-service" "$(show_prop "$UNIT" SystemCallFilter)"
-    assert_prop_set "CapabilityBoundingSet" "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER" \
-        "$(show_prop "$UNIT" CapabilityBoundingSet)"
+    note "以下加固项读自 systemctl show 的**合并后生效值**（主单元 + 所有 drop-in）"
+    local kind prop expected
+    while IFS='|' read -r kind prop expected; do
+        [ -n "$prop" ] || continue
+        assert_effective_hardening "$prop" "$expected" "$kind"
+    done < <(hardening_effective_table)
     # 路径比较走归一化 token 集合：允许 systemd 的 '-' 前缀/尾随斜杠写法（S3-1）。
     assert_readwrite_paths "$(expected_readwrite_paths)" "$(show_prop "$UNIT" ReadWritePaths)"
+    # drop-in 可以复位/放宽上面任何一项（空值 = 复位）：指出具体文件行。
+    check_dropin_hardening_resets
 
-    local fragment expected_line missing=""
+    local fragment expected_line missing="" total=0
     fragment=$(show_prop "$UNIT" FragmentPath)
     if [ -z "$fragment" ] || [ ! -f "$fragment" ]; then
         fail "unit 文件：FragmentPath 不存在（${fragment:-<空>}）"
@@ -1265,26 +1523,17 @@ check_unit() {
     pass "unit 文件：$fragment"
     while IFS= read -r expected_line; do
         [ -n "$expected_line" ] || continue
+        total=$((total + 1))
         if ! grep -qxF -- "$expected_line" "$fragment"; then
             missing="$missing
   $expected_line"
         fi
-    done <<'EOF'
-User=root
-Group=root
-ProtectSystem=strict
-RestrictAddressFamilies=AF_UNIX
-MemoryDenyWriteExecute=yes
-SystemCallFilter=@system-service
-CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER
-ReadWritePaths=/xbits/etc /run
-RuntimeDirectory=probe-helper
-NoNewPrivileges=yes
-EOF
+    done < <(hardening_expected_lines; printf 'RuntimeDirectory=probe-helper\n')
     if [ -z "$missing" ]; then
-        pass "unit 文件含 10/10 加固指令"
+        pass "unit 文件含 $total/$total 加固指令"
     else
         fail "unit 文件缺少加固指令：$missing"
+        note "生效值已单独断言：这里拦住'线上文件被手改、daemon-reload 后才发现'的情况。"
     fi
 
     local shipped=""
@@ -1377,8 +1626,12 @@ check_ownership() {
             fail "配置文件属主：期望 root(0)，实际 uid=$uid"
         fi
         if [ -z "$CONFIG_GID" ]; then
-            fail "配置文件属组：无法解析 HELPER_CONFIG_GROUP（${CONFIG_GROUP:-<未配置>}）"
-            note "组名不存在时 helper --check 会退出 2；apply 后 probe 读不到 0640 文件。"
+            if [ "$HELPER_CHECK_RAN" -eq 0 ]; then
+                skip "配置文件属组：无法得知 HELPER_CONFIG_GROUP（helper --check 未运行）"
+            else
+                fail "配置文件属组：无法解析 HELPER_CONFIG_GROUP（${CONFIG_GROUP:-<未配置>}）"
+                note "组名不存在时 helper --check 会退出 2；apply 后 probe 读不到 0640 文件。"
+            fi
         elif [ "$gid" = "$CONFIG_GID" ]; then
             pass "配置文件属组 gid=$gid（$(stat -c '%G' "$CONFIG_PATH" 2>/dev/null || true)）"
         else
@@ -1629,6 +1882,121 @@ confirm_action() {
     [ "$answer" = "$word" ]
 }
 
+# ---------------------------------------------------------------------------
+# 备份目录（QA P1：/var/tmp 备份根可被符号链接劫持）
+#
+# 旧实现直接 `mkdir -p /var/tmp/probe-helper-accept` 再 `mktemp -d` 到里面：
+# `/var/tmp` 是 1777 sticky 公共目录，尚未存在的固定名字可以被另一个本地用户
+# 预先做成指向任意目录的符号链接；`mkdir -p` 会跟随它，备份（含令牌/完整配置）
+# 就落到攻击者选定的位置。而且旧实现不校验属主/权限。
+#
+# 现在：
+#   1. 备份根必须**已存在**且是目录，realpath 后落在 BACKUP_ALLOWED_ROOTS（/var/tmp|/tmp）
+#      内，属主为 root 或当前用户（不跟随“尚未存在”的名字去创建）；
+#   2. 真正归档的目录一律用 `mktemp -d` 在已验证的根下现建（0700），
+#      建完再校验“真目录/非符号链接/属主=当前用户/组其他无任何权限”；
+#   3. 备份文件的 realpath 仍必须在该私有目录内（挡中途被换成符号链接）。
+# ---------------------------------------------------------------------------
+
+# 纯函数：$1 是否等于/位于 $2（空格分隔的允许根）之下。
+path_under_roots() {
+    local path="$1" roots="${2:-$BACKUP_ALLOWED_ROOTS}" root
+    [ -n "$path" ] || return 1
+    for root in $roots; do
+        case "$root" in
+            /*) ;;
+            *) continue ;;
+        esac
+        if [ "$root" = "/" ]; then
+            return 0
+        fi
+        case "$path" in
+            "$root"|"$root"/*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# 把允许根各自 realpath 化（例如 /var/tmp -> /private/var/tmp 这类挂载/软链接写法）：
+# 备份根已经 realpath 过，两边必须用同一套坐标系比较。
+resolve_backup_roots() {
+    local root real out=""
+    for root in $BACKUP_ALLOWED_ROOTS; do
+        real=$(realpath -e -- "$root" 2>/dev/null || true)
+        [ -n "$real" ] || real=$root
+        out="$out $real"
+    done
+    printf '%s' "${out# }"
+}
+
+# 纯函数：私有目录 = 真目录 + 非符号链接 + 属主=当前用户 + 组/其他无任何权限。
+private_dir_ok() {
+    local path="$1" mode
+    [ -d "$path" ] || return 1
+    if [ -L "$path" ]; then
+        return 1
+    fi
+    [ "$(stat -c '%u' "$path" 2>/dev/null || true)" = "$(id -u)" ] || return 1
+    mode=$(stat -c '%a' "$path" 2>/dev/null || true)
+    [ -n "$mode" ] || return 1
+    # 组/其他只要有任何权限位就拒绝（算术按八进制：mode 前补 0）。
+    if [ $(( 0$mode & 0077 )) -ne 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
+# 创建本次验收的私有备份目录；成功时打印目录路径（0700，属主=当前用户）。
+create_backup_dir() {
+    local base="${VERIFY_BACKUP_ROOT:-/var/tmp}" base_real dir owner
+    case "$base" in
+        /*) ;;
+        *)
+            printf '备份根必须是绝对路径：%s\n' "$base" >&2
+            return 1
+            ;;
+    esac
+    # 备份根必须**已存在**：同机其他用户可以在 1777 目录里预先用符号链接占住一个
+    # 尚未存在的名字，`mkdir -p` 会跟着它建到别的目录去。只接受已经存在且解析后
+    # 仍落在允许根内的目录（自定义根请预先 `install -d -m 0700 -o root -g root`）。
+    if [ ! -d "$base" ]; then
+        printf '备份根不存在或不是目录（需预先创建）：%s\n' "$base" >&2
+        return 1
+    fi
+    base_real=$(realpath -e -- "$base" 2>/dev/null) || {
+        printf '无法解析备份根：%s\n' "$base" >&2
+        return 1
+    }
+    if [ -L "$base" ]; then
+        printf '注意：备份根是符号链接，已按 realpath 校验落点：%s -> %s\n' \
+            "$base" "$base_real" >&2
+    fi
+    if ! path_under_roots "$base_real" "$(resolve_backup_roots)"; then
+        printf '备份根不在允许目录内（%s）：%s\n' "$BACKUP_ALLOWED_ROOTS" "$base_real" >&2
+        return 1
+    fi
+    owner=$(stat -c '%u' "$base_real" 2>/dev/null || true)
+    if [ "$owner" != "0" ] && [ "$owner" != "$(id -u)" ]; then
+        printf '备份根属主不是 root/当前用户（uid=%s）：%s\n' "${owner:-?}" "$base_real" >&2
+        return 1
+    fi
+    dir=$(mktemp -d "$base_real/probe-helper-accept.XXXXXX") || {
+        printf '无法在 %s 下创建备份目录\n' "$base_real" >&2
+        return 1
+    }
+    dir=$(realpath -e -- "$dir" 2>/dev/null) || {
+        printf '无法解析新建的备份目录\n' >&2
+        return 1
+    }
+    if ! path_under_roots "$dir" "$base_real" || ! private_dir_ok "$dir"; then
+        printf '备份目录不是私有真目录（0700/属主/非符号链接）：%s\n' "$dir" >&2
+        rm -rf -- "$dir" 2>/dev/null || true
+        return 1
+    fi
+    printf '%s' "$dir"
+    return 0
+}
+
 check_apply() {
     section "g. config.apply 写路径（--apply-test）"
     if [ "$APPLY_TEST" -eq 0 ]; then
@@ -1649,7 +2017,11 @@ check_apply() {
         return 0
     fi
     if [ -z "$APPLY_ENABLED" ]; then
-        fail "无法确认 config.apply 开关（helper --check 未提供 apply_enabled），拒绝写盘"
+        if [ "$HELPER_CHECK_RAN" -eq 0 ]; then
+            skip "无法确认 config.apply 开关（helper --check 未运行），拒绝写盘"
+        else
+            fail "无法确认 config.apply 开关（helper --check 未提供 apply_enabled），拒绝写盘"
+        fi
         return 0
     fi
     if [ "$APPLY_ENABLED" != "true" ]; then
@@ -1665,20 +2037,23 @@ check_apply() {
         return 0
     fi
 
-    local backup_root="${VERIFY_BACKUP_ROOT:-/var/tmp/probe-helper-accept}"
-    if ! mkdir -p "$backup_root" || ! chmod 700 "$backup_root"; then
-        fail "无法创建备份目录：$backup_root"
+    local backup_dir="" before
+    if ! backup_dir=$(create_backup_dir); then
+        fail "无法创建私有备份目录（根：${VERIFY_BACKUP_ROOT:-/var/tmp}；拒绝符号链接/非 root 属主/组其他可写）"
+        note "可用 VERIFY_BACKUP_ROOT 指定另一个根（限 $BACKUP_ALLOWED_ROOTS）；不要用可被他人预置的固定路径。"
         return 0
     fi
-    local stamp backup_dir before
-    stamp=$(date -u +%Y%m%dT%H%M%SZ)
-    backup_dir=$(mktemp -d "$backup_root/apply-$stamp.XXXXXX")
     if ! cp -a "$CONFIG_PATH" "$backup_dir/probe.json"; then
         fail "无法备份配置到 $backup_dir/probe.json"
         return 0
     fi
+    if [ -L "$backup_dir/probe.json" ] \
+        || ! path_under_roots "$(realpath -e -- "$backup_dir/probe.json" 2>/dev/null || true)" "$backup_dir"; then
+        fail "备份文件落点异常（可能是符号链接/被重定向）：$backup_dir/probe.json"
+        return 0
+    fi
     before=$(sha256_file "$CONFIG_PATH")
-    note "已备份当前配置：$backup_dir/probe.json（sha256=$before）"
+    note "已备份当前配置：$backup_dir/probe.json（sha256=$before，目录 0700）"
 
     local params
     params=$("$PYTHON" -c 'import json, sys
@@ -1761,10 +2136,14 @@ print(json.dumps({"expected_revision": sys.argv[1], "restart": False}))' "$befor
 # ---------------------------------------------------------------------------
 
 probe_api_url() {
+    # 显式 --api-url 是唯一覆盖入口；只接受 http(s)://host[:port][/path] 形状，
+    # 因为 URL 会进 curl 配置（空白/引号/控制字符 = 注入口）。
     if [ -n "$API_URL" ]; then
         printf '%s' "$API_URL"
         return 0
     fi
+    # 推导失败不得静默回退 8787：那会把“配置读不出来”伪装成“health 连不上”，
+    # 验收看着像跑过，其实没验到目标（QA）。
     local derived=""
     derived=$("$PYTHON" - "$CONFIG_PATH" <<'PY' 2>/dev/null || true
 import json
@@ -1777,14 +2156,34 @@ except Exception:
     raise SystemExit(1)
 api = config.get("api")
 if not isinstance(api, dict):
-    api = {}
-host = api.get("host") or "127.0.0.1"
-port = api.get("port") or 8787
+    raise SystemExit(1)
+host = api.get("host")
+port = api.get("port")
+if not isinstance(host, str) or not host:
+    raise SystemExit(1)
+if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+    raise SystemExit(1)
 print(f"http://{host}:{port}")
 PY
 )
-    if [ -z "$derived" ]; then derived="http://127.0.0.1:8787"; fi
+    if [ -z "$derived" ]; then
+        return 1
+    fi
     printf '%s' "$derived"
+    return 0
+}
+
+# 纯函数：URL 形状判定（--api-url 与推导值共用；拒绝空白/引号/控制字符）。
+api_url_valid() {
+    local url="$1"
+    case "$url" in
+        http://?*|https://?*) ;;
+        *) return 1 ;;
+    esac
+    case "$url" in
+        *[[:space:]]*|*'"'*|*"'"*|*'`'*|*'$'*|*'\\'*|*';'*|*'|'*|*'&'*) return 1 ;;
+    esac
+    return 0
 }
 
 check_health() {
@@ -1853,6 +2252,25 @@ PY
     return 0
 }
 
+# 纯函数：restart 验收结论（pass|skip|fail）。
+# 旧实现：helper 报 unsupported 或 HELPER_ALLOW_RESTART=0 时，脚本自己
+# `systemctl restart probe.service` 然后 PASS——那验的是“脚本能重启”，不是“helper
+# 能在 seccomp/capability 限制下重启”，而且“一路绕过 helper”本身就不该算验收。
+# 现在：只有 helper 真的回 `ok=true` 才算 PASS；其余一律 SKIP/WARN 或 FAIL。
+restart_verdict() {  # $1=开关(true/false/空) $2=ok(true/false/空) $3=error.code
+    case "$2" in
+        true) printf 'pass'; return 0 ;;
+    esac
+    case "$3" in
+        unsupported) printf 'skip'; return 0 ;;
+    esac
+    if [ "$1" != "true" ]; then
+        printf 'skip'
+        return 0
+    fi
+    printf 'fail'
+}
+
 check_restart() {
     section "h. restart 与 probe health（--restart-test）"
     if [ "$RESTART_TEST" -eq 0 ]; then
@@ -1861,6 +2279,17 @@ check_restart() {
     fi
     if [ "$ROOT_ALLOWED" -eq 0 ]; then
         skip "HELPER_ALLOW_ROOT=0：以 root 调用会被 peer_not_allowed 拒绝，跳过本节"
+        return 0
+    fi
+    # 开关没开就不发请求、也不代跑 systemctl：只输出 SKIP 原因（验收不完整）。
+    if [ "$RESTART_ENABLED" != "true" ]; then
+        skip "system.restart_probe 未启用（restart_enabled=${RESTART_ENABLED:-<未知>}）：不代跑 systemctl restart"
+        if [ "$HELPER_CHECK_RAN" -eq 0 ]; then
+            note "helper --check 未运行，无法得知开关；先修好 helper 或去掉 --skip-helper-check。"
+        else
+            note "要验收重启路径：HELPER_ALLOW_RESTART=1（且 /usr/bin/systemctl 可执行）重启 helper 后再跑一次。"
+        fi
+        note "跳过的是 HA-18/HA-19（helper 重启 + health）；未验证不等于通过。"
         return 0
     fi
 
@@ -1872,45 +2301,48 @@ check_restart() {
         skip "restart 测试已取消"
         return 0
     fi
-    if [ "$RESTART_ENABLED" = "true" ]; then
-        CLIENT_TIMEOUT=30
-        helper_call system.restart_probe '{}'
-        CLIENT_TIMEOUT=15
-        if [ "$CLIENT_RC" -ne 0 ]; then
-            fail "system.restart_probe（客户端失败：${CLIENT_ERR}）"
-            return 0
-        fi
-        if json_get "ok" "$RESP" && [ "$JV" = "true" ]; then
-            pass "system.restart_probe 成功（systemctl 在 seccomp/capability 限制下可用）"
-        else
-            local code message
-            code=$(get_field "error.code" "$RESP")
-            message=$(get_field "error.message" "$RESP")
-            if [ "$code" = "unsupported" ]; then
-                warn "helper 报 unsupported（HELPER_ALLOW_RESTART 未生效），改用 systemctl 直接重启"
-                if systemctl restart "$PROBE_UNIT"; then
-                    pass "systemctl restart $PROBE_UNIT 成功（绕过 helper）"
-                else
-                    fail "systemctl restart $PROBE_UNIT 失败"
-                    return 0
-                fi
-            else
-                fail "system.restart_probe 失败：code=${code:-<none>} message=$(printf '%s' "$message" | cut -c1-300)"
-                note "若含 EPERM：检查 SystemCallFilter=@system-service / RestrictAddressFamilies；"
-                note "见 ACCEPTANCE.md 的 restart 开关 / seccomp 排查。"
-                return 0
-            fi
-        fi
-    else
-        warn "HELPER_ALLOW_RESTART=0：helper 的重启动作关闭，改用 systemctl 直接重启"
-        if systemctl restart "$PROBE_UNIT"; then
-            pass "systemctl restart $PROBE_UNIT 成功（绕过 helper）"
-        else
-            fail "systemctl restart $PROBE_UNIT 失败"
-            return 0
-        fi
+
+    CLIENT_TIMEOUT=30
+    helper_call system.restart_probe '{}'
+    CLIENT_TIMEOUT=15
+    if [ "$CLIENT_RC" -ne 0 ]; then
+        fail "system.restart_probe（客户端失败：${CLIENT_ERR}）"
+        return 0
     fi
-    check_health "$(probe_api_url)"
+    local ok code message verdict
+    ok=$(get_field "ok" "$RESP")
+    code=$(get_field "error.code" "$RESP")
+    message=$(get_field "error.message" "$RESP")
+    verdict=$(restart_verdict "$RESTART_ENABLED" "$ok" "$code")
+    case "$verdict" in
+        pass)
+            pass "system.restart_probe 成功（systemctl 在 seccomp/capability 限制下可用）"
+            ;;
+        skip)
+            skip "system.restart_probe 未生效（code=${code:-<none>}）：不代跑 systemctl restart"
+            note "message：$(printf '%s' "$message" | cut -c1-300)"
+            note "HA-18/HA-19 未验证；启用 HELPER_ALLOW_RESTART=1 后重跑（不要靠脚本绕过 helper 凑 PASS）。"
+            return 0
+            ;;
+        *)
+            fail "system.restart_probe 失败：code=${code:-<none>} message=$(printf '%s' "$message" | cut -c1-300)"
+            note "若含 EPERM：检查 SystemCallFilter=@system-service / RestrictAddressFamilies；"
+            note "见 ACCEPTANCE.md 的 restart 开关 / seccomp 排查。"
+            return 0
+            ;;
+    esac
+
+    local url
+    if ! url=$(probe_api_url); then
+        fail "无法从 $CONFIG_PATH 的 api.host/api.port 推导 probe 地址（旧实现会静默回退 8787）"
+        note "用 --api-url http://127.0.0.1:<port> 显式指定（唯一覆盖入口，URL 会被校验）。"
+        return 0
+    fi
+    if ! api_url_valid "$url"; then
+        fail "probe API 地址不合法：$url（只接受 http(s)://host[:port]，不含空白/引号/$/&/|/;）"
+        return 0
+    fi
+    check_health "$url"
     return 0
 }
 
@@ -1979,21 +2411,21 @@ check_version() {
     fi
 
     # upgrade.probe 本期固定 501：开关关闭时“开关先于文件系统”（越界路径也回 501）。
-    local updates_dir state_dir sha_sentinel="" params=""
+    # 期望码由**独立开关判据**决定（env 文件 / systemd Environment / --check 任一为真）：
+    # 开关已开时，缺失 artifact 必须先撞 path_not_allowed，再谈 501。
+    local updates_dir state_dir sha_sentinel="" params="" expected_code=unsupported
     updates_dir=${UPDATES_DIR_CHECK:-$UPDATES_DIR_PROTOCOL}
     state_dir=$(dirname "$updates_dir")
+    if upgrade_checks_required; then
+        expected_code=path_not_allowed
+    fi
     printf -v sha_sentinel '%064d' 0
     params=$("$PYTHON" -c 'import json, sys
 print(json.dumps({"artifact_path": sys.argv[1], "sha256": sys.argv[2]}))' \
         "$updates_dir/verify-missing-artifact" "$sha_sentinel")
-    if [ "$UPGRADE_ENABLED" = "true" ]; then
-        assert_helper_error "upgrade.probe 缺失 artifact → path_not_allowed（开关已开，本期仍 501）" \
-            upgrade.probe "$params" path_not_allowed
-    else
-        assert_helper_error "upgrade.probe（HELPER_ALLOW_UPGRADE=0）→ unsupported" \
-            upgrade.probe "$params" unsupported
-    fi
-
+    assert_helper_error \
+        "upgrade.probe 缺失 artifact → $expected_code（开关：$(upgrade_switch_summary)；本期仍 501）" \
+        upgrade.probe "$params" "$expected_code"
     # 目录与信任根（父目录/releases/updates 0700 root、allowlist.json 0600 root）
     # 统一在 section a2 检查：那里用文件事实判断开关，helper 缺失也照样硬检查。
     if [ -d "$updates_dir" ]; then
@@ -2110,13 +2542,86 @@ EOF
         actual=no
     fi
     self_test_expect "坏 drop-in：整目录被判冲突" "$actual" "yes"
+
+    # ---- 加固项判定（P1：生效值缺失/放宽都必须 FAIL） ----
+    self_test_expect "加固：布尔 yes → ok" "$(hardening_bool_verdict yes)" "ok"
+    self_test_expect "加固：布尔空值 → missing" "$(hardening_bool_verdict '')" "missing"
+    self_test_expect "加固：布尔 no → relaxed" "$(hardening_bool_verdict no)" "relaxed"
+    self_test_expect "加固：枚举一致 → ok" "$(hardening_enum_verdict strict strict)" "ok"
+    self_test_expect "加固：枚举被换成 full → relaxed" \
+        "$(hardening_enum_verdict strict full)" "relaxed"
+    self_test_expect "加固：枚举缺失 → missing" "$(hardening_enum_verdict strict '')" "missing"
+    self_test_expect "加固：能力集合一致（顺序无关）→ ok" \
+        "$(hardening_set_verdict 'CAP_CHOWN CAP_FOWNER' 'CAP_FOWNER CAP_CHOWN')" "ok"
+    self_test_expect "加固：能力多授权 → relaxed" \
+        "$(hardening_set_verdict 'CAP_CHOWN' 'CAP_CHOWN CAP_SYS_ADMIN')" "relaxed"
+    self_test_expect "加固：能力少授权 → mismatch" \
+        "$(hardening_set_verdict 'CAP_CHOWN CAP_FOWNER' 'CAP_CHOWN')" "mismatch"
+    self_test_expect "加固：地址族多开 AF_INET → relaxed" \
+        "$(hardening_set_verdict AF_UNIX 'AF_UNIX AF_INET')" "relaxed"
+    self_test_expect "加固：SystemCallFilter 追加更严规则 → ok" \
+        "$(hardening_contains_verdict '@system-service' '@system-service ~@mount')" "ok"
+    self_test_expect "加固：SystemCallFilter 被替换 → mismatch" \
+        "$(hardening_contains_verdict '@system-service' '@clock')" "mismatch"
+    self_test_expect "加固：SystemCallFilter 为空 → missing" \
+        "$(hardening_contains_verdict '@system-service' '')" "missing"
+
+    # ---- restart 结论（P1：只有 helper ok=true 才算 PASS，绝不代跑 systemctl） ----
+    self_test_expect "restart：helper ok=true → pass" "$(restart_verdict true true '')" "pass"
+    self_test_expect "restart：开关关闭 → skip" "$(restart_verdict false false '')" "skip"
+    self_test_expect "restart：helper unsupported → skip" \
+        "$(restart_verdict true false unsupported)" "skip"
+    self_test_expect "restart：开关打开但失败 → fail" \
+        "$(restart_verdict true false upstream_failed)" "fail"
+
+    # ---- API URL（P2：不再静默回退 8787） ----
+    self_test_expect "api url：http 合法" \
+        "$(api_url_valid 'http://127.0.0.1:8787' && printf yes || printf no)" "yes"
+    self_test_expect "api url：https 带路径合法" \
+        "$(api_url_valid 'https://probe.example/api/v1/' && printf yes || printf no)" "yes"
+    self_test_expect "api url：ftp 被拒" \
+        "$(api_url_valid 'ftp://127.0.0.1:8787' && printf yes || printf no)" "no"
+    self_test_expect "api url：缺 host 被拒" \
+        "$(api_url_valid 'http://' && printf yes || printf no)" "no"
+    self_test_expect "api url：含空白被拒" \
+        "$(api_url_valid 'http://127.0.0.1:8787 x' && printf yes || printf no)" "no"
+    self_test_expect "api url：含 & 被拒" \
+        "$(api_url_valid 'http://127.0.0.1:8787/?a=1&b=2' && printf yes || printf no)" "no"
+
+    # ---- 备份目录（P1：/var/tmp 备份根的符号链接劫持） ----
+    # 目录属主/权限断言依赖 GNU stat（stat -c）；非 Linux 开发机跳过这一小段，
+    # 路径白名单的纯字符串断言仍然跑（CI/真机都是 Linux）。
+    if stat -c '%a' "$tmp" >/dev/null 2>&1; then
+        mkdir -p "$tmp/private"
+        chmod 700 "$tmp/private"
+        self_test_expect "备份目录：0700 真目录通过" \
+            "$(private_dir_ok "$tmp/private" && printf yes || printf no)" "yes"
+        chmod 755 "$tmp/private"
+        self_test_expect "备份目录：组/其他可读被拒" \
+            "$(private_dir_ok "$tmp/private" && printf yes || printf no)" "no"
+        ln -s "$tmp/private" "$tmp/private-link"
+        self_test_expect "备份目录：符号链接负例被拒" \
+            "$(private_dir_ok "$tmp/private-link" && printf yes || printf no)" "no"
+        self_test_expect "备份目录：mktemp 现建的目录通过" \
+            "$(private_dir_ok "$(mktemp -d "$tmp/accept.XXXXXX")" && printf yes || printf no)" "yes"
+    else
+        printf '[skip] 备份目录权限断言（本机 stat 不支持 -c，非 GNU coreutils）\n'
+    fi
+    self_test_expect "备份根白名单：/var/tmp 下允许" \
+        "$(path_under_roots /var/tmp/probe-helper-accept.abc && printf yes || printf no)" "yes"
+    self_test_expect "备份根白名单：/tmp 下允许" \
+        "$(path_under_roots /tmp/probe-helper-accept.abc && printf yes || printf no)" "yes"
+    self_test_expect "备份根白名单：/xbits 下被拒" \
+        "$(path_under_roots /xbits/backup && printf yes || printf no)" "no"
+    self_test_expect "备份根白名单：同前缀的兄弟目录不被认作子目录" \
+        "$(path_under_roots /var/tmpfoo/x && printf yes || printf no)" "no"
     rm -rf "$tmp"
 
     if [ "$SELF_TEST_FAILED" -ne 0 ]; then
-        printf '\n自检失败：ReadWritePaths 比较或信任根边界有问题\n'
+        printf '\n自检失败：ReadWritePaths 比较、信任根边界、加固判定、restart 结论、备份目录或 API URL 有问题\n'
         return 1
     fi
-    printf '\n自检通过：ReadWritePaths 变体/双路径/信任根边界\n'
+    printf '\n自检通过：ReadWritePaths 变体/双路径/信任根边界/加固判定/restart 结论/备份目录/API URL\n'
     return 0
 }
 
@@ -2143,6 +2648,11 @@ flag_state() {
 }
 printf '  apply    : %s   restart: %s   yes: %s\n' \
     "$(flag_state "$APPLY_TEST")" "$(flag_state "$RESTART_TEST")" "$(flag_state "$ASSUME_YES")"
+if [ "$SKIP_HELPER_CHECK" -eq 1 ]; then
+    printf '  hcheck   : skipped (--skip-helper-check)\n'
+else
+    printf '  hcheck   : on\n'
+fi
 
 load_helper_env
 # 升级开关的独立判据必须在 --check 之前/之后都能用：env 文件与 systemd Environment

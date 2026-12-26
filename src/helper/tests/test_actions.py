@@ -400,10 +400,19 @@ def test_redact_first_line_keeps_a_clean_first_line() -> None:
         "PROBE_API_TOKEN=abc",
         "client_secret: abc",
         "PASSWORD=hunter2",
+        "passwd=hunter2",
         "api_key=abc",
         "api-key=abc",
         "API-KEY=abc",
         "upstream said token expired",
+        # QA P3：凭证类关键词扩展到请求头/会话/身份。
+        "Authorization: Bearer abc",
+        "authorization: Basic dXNlcjpwYXNz",
+        "Bearer abc.def.ghi",
+        "Cookie: PROBE_SESSION=abc",
+        "Set-Cookie: session=abc",
+        "credential=abc",
+        "session_id=abc",
     ],
 )
 def test_redact_secrets_masks_matching_lines(line: str) -> None:
@@ -412,6 +421,11 @@ def test_redact_secrets_masks_matching_lines(line: str) -> None:
     assert redacted.endswith("after\n")
     assert line not in redacted
     assert "[redacted" in redacted
+
+
+def test_redact_secrets_keeps_plain_probe_output() -> None:
+    text = "probe: 12 packets dropped\nauth ok\ninterface eth0 up\n"
+    assert redact_secrets(text) == text
 
 
 def test_redact_secrets_keeps_line_count_and_empty_text() -> None:

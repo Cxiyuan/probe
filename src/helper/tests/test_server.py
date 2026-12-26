@@ -238,6 +238,35 @@ def test_read_timeout_returns_408(short_dir: Path) -> None:
 
 
 @needs_so_peercred
+def test_slow_fragmented_frame_is_cut_off_by_the_total_budget(short_dir: Path) -> None:
+    """慢速分片：每 < timeout 发 1 字节，也必须在总预算内 408 并断开（QA S4）。"""
+
+    with running_server(short_dir, timeout=0.5) as (_server, path, _runner):
+        conn = connect(path)
+        try:
+            started = time.monotonic()
+            # 每 0.2s 一个字节：每次都小于 0.5s 的单次 recv 超时，但整帧永远读不完。
+            while time.monotonic() - started < 3.0:
+                try:
+                    conn.sendall(b"{")
+                except OSError:
+                    # 预算耗尽后 helper 已关闭连接，后续写入收到 EPIPE/ECONNRESET。
+                    break
+                time.sleep(0.2)
+            response = read_line(conn)
+            elapsed = time.monotonic() - started
+        finally:
+            conn.close()
+
+    payload = json.loads(response)
+    assert payload["ok"] is False
+    assert payload["result"] is None
+    assert payload["error"]["code"] == "request_timeout"
+    # 总预算 0.5s：不允许一直拖到客户端放弃（否则就是无限半开连接）。
+    assert elapsed < 3.0
+
+
+@needs_so_peercred
 def test_unexpected_error_is_wrapped(short_dir: Path, config_dir: Path) -> None:
     runner = FakeRunner(raises=ValueError("boom"))
     with running_server(short_dir, config_dir=config_dir, runner=runner) as (_server, path, _runner):

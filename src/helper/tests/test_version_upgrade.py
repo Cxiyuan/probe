@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -332,6 +333,32 @@ def test_upgrade_restart_does_not_reach_systemctl(
     )
     with pytest.raises(UnsupportedError):
         actions.invoke("upgrade.probe", upgrade_params(artifact, restart=True))
+    assert runner.calls == []
+
+
+def test_upgrade_returns_501_for_a_legal_temporary_artifact(runner: FakeRunner) -> None:
+    """合法临时 artifact（真实 tempfile 目录/单链接/大小在限内）也必须止于 501。
+
+    QA P3：501 的**成功路径**也要有用例——否则“只有非法路径才被覆盖”，一旦
+    501 之前多出一步写盘/子进程没人能发现。
+    """
+
+    with tempfile.TemporaryDirectory() as raw_root:
+        root = Path(raw_root)
+        updates = root / "probe-helper" / "updates"
+        updates.mkdir(parents=True)
+        artifact = write_artifact(updates)
+        actions = make_actions(runner, allow_upgrade=True, updates_dir=updates)
+        with pytest.raises(UnsupportedError) as excinfo:
+            actions.invoke("upgrade.probe", upgrade_params(artifact))
+        real = os.path.realpath(artifact)
+
+    assert excinfo.value.status == 501
+    assert excinfo.value.code == "unsupported"
+    assert real in excinfo.value.message
+    assert f"{len(ARTIFACT_BYTES)} bytes" in excinfo.value.message
+    assert "restart=false" in excinfo.value.message
+    assert "nothing was written" in excinfo.value.message
     assert runner.calls == []
 
 
