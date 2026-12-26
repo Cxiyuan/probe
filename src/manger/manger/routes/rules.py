@@ -1,10 +1,13 @@
 """规则：透传 probe 的 /api/v1/filters，外加导出/导入。
 
 写操作必须经 probe（它串行化写库并原子替换内存快照），BFF 不碰 filters.db。
+probe 的响应用不清时（``rules`` 不是数组）一律 502 ``probe_invalid_response``：
+与 ``GET /rules`` 一样，导出也不得用 ``count=0`` 掩盖上游契约破裂（QA P1）。
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -75,6 +78,25 @@ def _validate_rule(item: Any, index: int) -> dict[str, Any]:
     return dict(item)
 
 
+def _probe_rules(payload: Mapping[str, Any]) -> list[Any]:
+    """取 probe 回传的 ``rules``；不是数组就 502，不得拿 ``[]`` 兜底。
+
+    QA P1：以前 ``rules`` 不是 list 时会静默变成空列表，导出文件看起来「成功导出了
+    0 条规则」，UI 也得到 ``count=0``——用户会以为规则被删了。上游把数组写成对象/
+    字符串是契约破裂，必须在 BFF 就暴露成 502。
+    """
+
+    rules = payload.get("rules")
+    if not isinstance(rules, list):
+        raise ApiError(
+            502,
+            "probe_invalid_response",
+            "probe GET /api/v1/filters returned a non-list 'rules' field",
+            detail={"upstream_field": "rules", "expected": "list"},
+        )
+    return rules
+
+
 @router.get("/rules", response_model=RulesResponse)
 async def list_rules(request: Request) -> dict[str, Any]:
     state = get_state(request)
@@ -83,7 +105,10 @@ async def list_rules(request: Request) -> dict[str, Any]:
         value = request.query_params.get(key)
         if value is not None and value != "":
             params[key] = value
-    return await forward(state.probe, "GET", "/api/v1/filters", params=params or None)
+    payload = await forward(state.probe, "GET", "/api/v1/filters", params=params or None)
+    # 透传但先验形状：``rules`` 不是数组就让客户端看到 502，而不是 count=0。
+    _probe_rules(payload)
+    return payload
 
 
 @router.post("/rules", status_code=201, response_model=RuleResponse)
@@ -100,9 +125,7 @@ async def create_rule(request: Request, body: dict[str, Any] = Body(...)) -> dic
 async def export_rules(request: Request) -> Response:
     state = get_state(request)
     payload = await forward(state.probe, "GET", "/api/v1/filters")
-    rules = payload.get("rules", [])
-    if not isinstance(rules, list):
-        rules = []
+    rules = _probe_rules(payload)
     document = ExportDocument.model_validate(
         {
             "schema": EXPORT_SCHEMA,
@@ -125,10 +148,18 @@ async def import_rules(request: Request, body: ImportBody) -> dict[str, Any]:
         raise ApiError(400, "invalid_import", "rules must not be empty")
     validated = [_validate_rule(item, index) for index, item in enumerate(body.rules)]
     if body.dry_run:
+        # ``dry_run`` **只**跑 BFF 的形状校验（字段白名单/类型），不调 probe，所以
+        # probe 的语义校验（proto 白名单、IP/端口合法性……）根本没发生。显式回
+        # ``validation=shape_only`` + 逐条 ``shape_ok``，UI 不得把这当成「能导入」的承诺。
+        # ``ok`` 保留原义（这里恒为 True）以兼容只用 ``ok`` 的现有 UI。
         return {
             "dry_run": True,
             "count": len(validated),
-            "results": [{"index": index, "ok": True} for index in range(len(validated))],
+            "validation": "shape_only",
+            "results": [
+                {"index": index, "ok": True, "shape_ok": True}
+                for index in range(len(validated))
+            ],
         }
 
     results: list[dict[str, Any]] = []

@@ -118,10 +118,14 @@ def sse_frame(entry: LogEntry) -> str:
     return f"data: {payload}\n\n"
 
 
-def error_frame(message: str) -> str:
-    """运行中失败的 SSE 错误帧：data 与 JSON 错误封套同构，前端一套解析即可。"""
+def error_frame(message: str, code: str = "logs_unavailable") -> str:
+    """运行中终止的 SSE 错误帧：data 与 JSON 错误封套同构，前端一套解析即可。
 
-    payload = json.dumps(error_body("logs_unavailable", message), ensure_ascii=False)
+    ``code`` 默认 ``logs_unavailable``（journalctl 中途失败）；会话失效与流到期也走
+    同一个帧格式，只是换成 ``unauthenticated`` / ``stream_expired``。
+    """
+
+    payload = json.dumps(error_body(code, message), ensure_ascii=False)
     return f"event: {ERROR_EVENT}\ndata: {payload}\n\n"
 
 

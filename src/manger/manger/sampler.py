@@ -2,6 +2,10 @@
 
 probe 的 /api/v1/stats 只有当前快照，UI 的趋势图由 BFF 自己采样。
 P0 只保留内存（默认 5s × 1h）；P1 再落 stats_samples。
+
+历史窗口超过 ``MAX_HISTORY_SAMPLES`` 条时按 ``stride = ceil(n / 5000)`` **等距降采样**，
+并在结果里带 ``sampled``/``stride``：QA P1 要求「不得无标识丢数据」，所以不再用
+``LIMIT 5000`` 把 24h/7d 窗口的尾部静默截掉。
 """
 
 from __future__ import annotations
@@ -11,14 +15,18 @@ import json
 import sqlite3
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
 from manger.probe_client import ProbeClient, ProbeError
-from manger.store import StateStore
+from manger.store import MAX_SAMPLE_QUERY_ROWS, StateStore
 
 MAX_SAMPLES = 20000
+
+# 单次历史查询返回的样本上限（与 ``store.MAX_SAMPLE_QUERY_ROWS`` 同口径）。
+# 24h @5s ≈ 17k 条、7d ≈ 121k 条，都会超；超了就按 stride 等距降采样而不是截断。
+MAX_HISTORY_SAMPLES = MAX_SAMPLE_QUERY_ROWS
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
@@ -121,6 +129,45 @@ def build_sample(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class HistoryPage:
+    """一次历史查询的结果：样本 + 来源 + 降采样标识（``sampled``/``stride``）。
+
+    ``stride > 1`` 时 ``samples`` 是窗口内 ``total`` 条样本的等距子集：第 0 条、每
+    ``stride`` 条一条、再加最后一条。调用方必须把这两个字段透给客户端，否则客户端
+    无法区分「窗口只有这么多点」和「BFF 降采样了」。
+    """
+
+    samples: list[StatsSample]
+    source: str
+    sampled: bool
+    stride: int
+
+
+def stride_for(total: int, max_samples: int | None = None) -> int:
+    """等距降采样的步长：``ceil(total / max_samples)``，不超上限时是 1。
+
+    ``max_samples`` 缺省读模块级 ``MAX_HISTORY_SAMPLES``（运行时读，测试可 monkeypatch）。
+    """
+
+    limit = max(1, MAX_HISTORY_SAMPLES if max_samples is None else max_samples)
+    if total <= limit:
+        return 1
+    return -(-total // limit)
+
+
+def downsample(samples: Sequence[StatsSample], stride: int) -> list[StatsSample]:
+    """等距取第 0 条起每 ``stride`` 条，并恒保留最后一条（窗口尾部不丢）。"""
+
+    total = len(samples)
+    if stride <= 1 or total <= 1:
+        return list(samples)
+    picked = list(samples[::stride])
+    if picked[-1] is not samples[-1]:
+        picked.append(samples[-1])
+    return picked
+
+
 class StatsSampler:
     def __init__(
         self,
@@ -192,17 +239,25 @@ class StatsSampler:
         except sqlite3.Error:
             self._persist_errors += 1
 
-    def history(self, window_s: int, now_ms: int | None = None) -> tuple[list[StatsSample], str]:
-        """历史窗口：优先落库（支持 > 内存保留期），库不可用/无数据回退内存。"""
+    def history(self, window_s: int, now_ms: int | None = None) -> HistoryPage:
+        """历史窗口：优先落库（支持 > 内存保留期），库不可用/无数据回退内存。
+
+        window 内样本超过 ``MAX_HISTORY_SAMPLES`` 时先算 ``stride = ceil(n / 5000)``
+        再让库做等距降采样：结果条数有界，但 ``sampled``/``stride`` 把「抽了多少」
+        写清楚，不再像以前的 ``LIMIT 5000`` 一样静默丢掉窗口尾部。
+        """
 
         now = int(self._clock() * 1000) if now_ms is None else now_ms
         if self._store is None:
-            return self._window_from(window_s, now), "memory"
+            return self._memory_page(window_s, now)
+        from_ms = now - window_s * 1000
         try:
-            rows = self._store.list_samples(now - window_s * 1000)
+            total = self._store.count_samples_since(from_ms)
+            stride = stride_for(total)
+            rows = self._store.list_samples(from_ms, stride=stride)
         except sqlite3.Error:
             self._persist_errors += 1
-            return self._window_from(window_s, now), "memory"
+            return self._memory_page(window_s, now)
         samples: list[StatsSample] = []
         for _ts_ms, payload in rows:
             try:
@@ -212,8 +267,23 @@ class StatsSampler:
             if isinstance(decoded, dict):
                 samples.append(StatsSample.from_dict(decoded))
         if not samples:
-            return self._window_from(window_s, now), "memory"
-        return samples, "sqlite"
+            return self._memory_page(window_s, now)
+        return HistoryPage(
+            samples=samples,
+            source="sqlite",
+            sampled=stride > 1,
+            stride=stride,
+        )
+
+    def _memory_page(self, window_s: int, now_ms: int) -> HistoryPage:
+        window = self._window_from(window_s, now_ms)
+        stride = stride_for(len(window))
+        return HistoryPage(
+            samples=downsample(window, stride),
+            source="memory",
+            sampled=stride > 1,
+            stride=stride,
+        )
 
     def _window_from(self, window_s: int, now_ms: int) -> list[StatsSample]:
         horizon = now_ms - window_s * 1000

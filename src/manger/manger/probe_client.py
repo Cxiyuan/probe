@@ -3,6 +3,11 @@
 只允许登记过的路径；不做通用反向代理，避免把 BFF 变成 open proxy。
 传输错误映射：超时 → 504 probe_timeout，连接失败 → 502 probe_unreachable。
 上游 4xx 不当成传输错误，交给路由按 probe 语义透传。
+
+响应体被 BFF 上限截断，或者声明了 ``content-type: application/json`` 却解析不出
+JSON：两者都是「probe 坏了/契约破了」，不是「probe 说了一个错误」，所以统一抛
+``ProbeError(502, "probe_invalid_response")``，而不是把它包成 ``{"raw": ...}`` 让
+上层当成功数据源（QA P1）。非 JSON 的 content-type 仍然保留 ``raw`` 摘要。
 """
 
 from __future__ import annotations
@@ -69,15 +74,34 @@ class ProbeResult:
 
 
 def _decode(content_type: str, raw: bytes, truncated: bool) -> Any:
+    """把上游响应体变成 JSON；截断/坏 JSON 是上游契约破，不降级成 ``raw``。
+
+    - ``truncated``：超过 ``max_body`` 被截断，下游拿到的是半截数据，不能当成功；
+    - JSON content-type 但解析失败：同样无法信任，也不得让 ``{"raw": ...}``
+      伪装成正常响应（UI/aggregate 会当它是 health/stats 数据）。
+
+    非 JSON 的 content-type（例如 ``text/plain``）保留 ``raw`` 摘要：那本来就是
+    非结构化内容，不声明 JSON 契约。
+    """
+
     text = raw.decode("utf-8", errors="replace")
     if truncated:
-        return {"raw": text, "truncated": True}
+        raise ProbeError(
+            502,
+            "probe_invalid_response",
+            "probe response was truncated by the BFF body limit; refusing to use a "
+            "partial body as a successful response",
+        )
     if "json" not in content_type.lower():
         return {"raw": text[:4096]}
     try:
         return json.loads(text)
-    except (json.JSONDecodeError, ValueError):
-        return {"raw": text[:4096]}
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise ProbeError(
+            502,
+            "probe_invalid_response",
+            f"probe declared a JSON content-type but the body is not valid JSON: {exc}",
+        ) from exc
 
 
 class ProbeClient:

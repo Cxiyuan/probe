@@ -22,6 +22,9 @@ ERROR_CODES = frozenset(
         "not_initialized",
         "probe_unreachable",
         "probe_timeout",
+        # probe 回了 200 但响应体不能当数据：被 BFF 上限截断，或声明 JSON 却解析不出
+        # JSON（QA P1）。属于「上游契约破了」，与 4xx 的 probe 语义错误分开。
+        "probe_invalid_response",
         "invalid_window",
         "invalid_limit",
         "invalid_since",
@@ -31,6 +34,8 @@ ERROR_CODES = frozenset(
         "logs_unavailable",
         # SSE 并发名额已满：可重试（关掉一个已有的流再来），不是服务故障。
         "too_many_streams",
+        # SSE 流到最大生命周期（默认 30min）：服务端主动收流，客户端重连即可续看。
+        "stream_expired",
         # 配置写路径（root helper v2）：BFF 只按 code 分支，message 只用于展示。
         "helper_unavailable",
         "helper_timeout",

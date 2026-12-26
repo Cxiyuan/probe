@@ -80,6 +80,10 @@ DEFAULT_KEEP_DRAFTS = 20
 # 少一个能调错的旋钮。
 AUDIT_RETENTION_S = 90 * 24 * 3600
 
+# 单次历史查询最多取回的样本行数（24h/5s ≈ 17k、7d ≈ 121k，所以真会超）。
+# 超出时按 stride 等距降采样并在响应里带 ``sampled``/``stride``，不做 LIMIT 静默截断。
+MAX_SAMPLE_QUERY_ROWS = 5000
+
 
 @dataclass(frozen=True, slots=True)
 class SessionRow:
@@ -226,6 +230,28 @@ class StateStore:
             cursor.execute("DELETE FROM sessions")
             return total
 
+    def rotate_password(self, encoded: str) -> int:
+        """口令轮换的**单事务**：更新 ``password_hash`` + 清空会话，返回吊销数。
+
+        QA P1：以前是「先 ``set_password_hash``、再 ``delete_all_sessions``」两次
+        独立提交，第二步失败就留下「口令已换、旧会话仍可用」的中间态，而路由已经把
+        ``sessions_revoked`` 当成成功返回。这里两条语句共享同一个事务（``_cursor``
+        正常结束才提交），任一步抛错整体回滚：库里要么是旧口令 + 旧会话，要么是
+        新口令 + 零会话，不存在半成品。
+        """
+
+        with self._cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS total FROM sessions")
+            row = cursor.fetchone()
+            total = int(row["total"]) if row is not None else 0
+            cursor.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                ("password_hash", encoded),
+            )
+            cursor.execute("DELETE FROM sessions")
+            return total
+
     def purge_expired(self, now_s: int) -> int:
         with self._cursor() as cursor:
             cursor.execute("DELETE FROM sessions WHERE expires_at <= ?", (now_s,))
@@ -246,13 +272,45 @@ class StateStore:
                 (ts_ms, payload),
             )
 
-    def list_samples(self, from_ms: int, limit: int = 5000) -> list[tuple[int, str]]:
+    def list_samples(
+        self,
+        from_ms: int,
+        limit: int = MAX_SAMPLE_QUERY_ROWS,
+        *,
+        stride: int = 1,
+    ) -> list[tuple[int, str]]:
+        """按 ``ts_ms`` 升序取窗口内的样本。
+
+        ``stride > 1`` 时做**有标识的等距降采样**：从第 0 条起每 ``stride`` 条取一条，
+        并恒保留最后一条（窗口尾部不能丢）。这是 QA P1 的修复点：以前直接
+        ``LIMIT 5000`` 会把 24h/7d 窗口的尾部悄悄截掉，调用方无从得知。
+
+        ``stride`` 由调用方按 ``count_samples_since()`` 算出（``ceil(n / 上限)``），
+        结果行数最多 ``上限 + 1``，所以这里的 ``limit`` 只是防御性上限。
+        """
+
+        step = max(1, stride)
+        cap = max(1, min(limit, 100000))
         with self._cursor() as cursor:
-            cursor.execute(
-                "SELECT ts_ms, payload FROM stats_samples WHERE ts_ms >= ? "
-                "ORDER BY ts_ms ASC LIMIT ?",
-                (from_ms, max(1, min(limit, 100000))),
-            )
+            if step == 1:
+                cursor.execute(
+                    "SELECT ts_ms, payload FROM stats_samples WHERE ts_ms >= ? "
+                    "ORDER BY ts_ms ASC LIMIT ?",
+                    (from_ms, cap),
+                )
+            else:
+                # 窗口函数取行号：rn % step = 0 是等距骨架，rn = total - 1 保证末条在。
+                cursor.execute(
+                    "WITH windowed AS ("
+                    "SELECT ts_ms, payload, "
+                    "ROW_NUMBER() OVER (ORDER BY ts_ms ASC) - 1 AS rn, "
+                    "COUNT(*) OVER () AS total "
+                    "FROM stats_samples WHERE ts_ms >= ?) "
+                    "SELECT ts_ms, payload FROM windowed "
+                    "WHERE rn % ? = 0 OR rn = total - 1 "
+                    "ORDER BY ts_ms ASC LIMIT ?",
+                    (from_ms, step, cap + 1),
+                )
             rows = cursor.fetchall()
         return [(int(row["ts_ms"]), str(row["payload"])) for row in rows]
 
@@ -264,6 +322,17 @@ class StateStore:
     def count_samples(self) -> int:
         with self._cursor() as cursor:
             cursor.execute("SELECT COUNT(*) AS total FROM stats_samples")
+            row = cursor.fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def count_samples_since(self, from_ms: int) -> int:
+        """窗口内的样本总数（降采样前的真实条数）。"""
+
+        with self._cursor() as cursor:
+            cursor.execute(
+                "SELECT COUNT(*) AS total FROM stats_samples WHERE ts_ms >= ?",
+                (from_ms,),
+            )
             row = cursor.fetchone()
         return int(row["total"]) if row is not None else 0
 
