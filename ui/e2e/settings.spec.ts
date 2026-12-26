@@ -16,14 +16,20 @@ test.describe("设置闭环", () => {
     // helper 的升级动作未开启（T-41 未落地），connector 版本未暴露。
     await expect(page.getByText("upgrade_enabled=false")).toBeVisible()
     await expect(page.getByText("未暴露", { exact: true })).toBeVisible()
+    // 版本卡在首屏下方：先滚到可视区域再截图（页面滚动的是 AppShell 内层容器）。
+    await page.getByText("组件版本", { exact: true }).scrollIntoViewIfNeeded()
     await captureScreen(page, "05b-settings-version")
 
+    await page
+      .getByRole("button", { name: "检查 zeek 引擎" })
+      .scrollIntoViewIfNeeded()
     await page.getByRole("button", { name: "检查 zeek 引擎" }).click()
     await expect(page.getByText("link up (mock check_once)")).toBeVisible()
     await expect(page.getByText("1,500")).toBeVisible()
     await expect(
       page.getByRole("button", { name: "检查 zeek 引擎" })
     ).toBeEnabled()
+    await page.getByText("link up (mock check_once)").scrollIntoViewIfNeeded()
     await captureScreen(page, "05c-settings-engine-check")
   })
 

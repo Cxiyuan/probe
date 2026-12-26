@@ -35,7 +35,7 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from "@/components/ui/empty"
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
+import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import {
   Select,
@@ -198,7 +198,7 @@ export function AuditPage() {
           <CardTitle>筛选</CardTitle>
           <CardDescription>
             结果分类由 BFF 判定：2xx/3xx=ok，401/403=denied，其余
-            4xx=failed，5xx=error；动作为精确匹配。
+            4xx=failed，5xx=error；动作为精确匹配，留空表示全部动作。
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -221,7 +221,6 @@ export function AuditPage() {
                   maxLength={64}
                   spellCheck={false}
                 />
-                <FieldDescription>留空表示全部动作。</FieldDescription>
               </Field>
               <Field className="w-44">
                 <FieldLabel>结果</FieldLabel>
