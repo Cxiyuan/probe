@@ -8,6 +8,7 @@ import json
 import pytest
 
 from manger.helper_client import (
+    ACTIONS,
     HelperClient,
     HelperError,
     HelperProtocolError,
@@ -152,3 +153,15 @@ def test_call_rejects_unregistered_action(fake_helper: FakeHelper) -> None:
 def test_client_rejects_relative_socket_path() -> None:
     with pytest.raises(ValueError):
         HelperClient("run/probe-helper.sock")
+
+
+def test_version_action_is_registered_and_round_trips(fake_helper: FakeHelper) -> None:
+    """版本动作在冻结白名单里，`version()` 就是无参 ``call("version", {})``。"""
+
+    assert "version" in ACTIONS
+    client = HelperClient(fake_helper.path, timeout_s=2.0)
+    result = asyncio.run(client.version())
+    assert result["helper_version"] == "0.1.0"
+    assert result["probe_version"] == "probe 0.2.1 (contract-v1.5.0)"
+    assert result["upgrade_enabled"] is False
+    assert fake_helper.params_of("version") == [{}]

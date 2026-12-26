@@ -43,8 +43,13 @@ EXPECTED_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
         ("get", "/api/ui/v1/settings"),
         ("post", "/api/ui/v1/settings/password"),
         ("get", "/api/ui/v1/audit"),
+        ("get", "/api/ui/v1/version"),
     }
 )
+
+# AC-36 把操作数写成固定数字（当前 33）：新增/删除端点时必须同批改文档，
+# 所以这里也把数字锁住，而不是只比集合（集合相等时数字仍然可能被误写成 31）。
+EXPECTED_OPERATION_COUNT = 33
 
 HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
 
@@ -73,3 +78,16 @@ def test_openapi_has_p0_endpoints(client: TestClient) -> None:
     assert not missing, f"missing endpoints: {sorted(missing)}"
     unexpected = operations - EXPECTED_OPERATIONS
     assert not unexpected, f"endpoints not covered by FEATURES.md: {sorted(unexpected)}"
+
+
+def test_operation_count_matches_acceptance_doc(client: TestClient) -> None:
+    """AC-36 的「33 个操作」按 ``EXPECTED_OPERATIONS`` 实计（文档数字也被门禁）。"""
+
+    document = client.get(OPENAPI_PATHS).json()
+    operations = {
+        (method, path)
+        for path, item in document["paths"].items()
+        for method in item
+        if method in HTTP_METHODS
+    }
+    assert len(operations) == len(EXPECTED_OPERATIONS) == EXPECTED_OPERATION_COUNT

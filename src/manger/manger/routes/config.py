@@ -61,6 +61,14 @@ router = APIRouter(
 MAX_DRAFT_BYTES = 48 * 1024
 # revision 只接受 64 位小写 sha256 hex（与 helper 的 is_revision 一致）。
 _REVISION_RE = re.compile(r"^[0-9a-f]{64}$")
+# probe 的 config/effective 把凭据脱敏成这个占位符；原样回写就等于把一个假 token
+# 当成真凭据保存/校验/应用（probe 会拒，更坏的情况是把它当真实值写到磁盘）。
+REDACTED_TOKEN = "<redacted>"
+REDACTED_TOKEN_MESSAGE = (
+    'config.api.token is the redacted placeholder "<redacted>" returned by '
+    "GET /config/effective; a redacted token cannot be saved, validated or applied "
+    "as-is — re-enter the real token or remove the api.token field"
+)
 # helper 在「配置已落盘、仅 restart 失败」时返回 502 且 message 以这句开头
 # （src/helper/probe_helper/actions.py::_maybe_restart）；BFF 据此标出 applied。
 _APPLIED_MESSAGE_PREFIX = "config applied as revision "
@@ -101,6 +109,33 @@ class ApplyBody(BaseModel):
 
 class RollbackBody(BaseModel):
     restart: bool = Field(strict=True)
+
+
+def _reject_redacted_token(parsed: Any) -> None:
+    """正文里 ``api.token == "<redacted>"`` 一律拒绝：占位符不是凭据。
+
+    probe 的 ``GET /config/effective`` 把 ``api.token`` 脱敏成 ``"<redacted>"``；
+    把这份配置原样回存/校验/应用，等于用占位符覆盖真实 token。这三条路径都要在
+    **落库与调 helper 之前** 拒，并给出一条能指引用户重填的消息。
+    """
+
+    if not isinstance(parsed, dict):
+        return
+    api = parsed.get("api")
+    if not isinstance(api, dict):
+        return
+    if api.get("token") == REDACTED_TOKEN:
+        raise ApiError(400, "invalid_draft", REDACTED_TOKEN_MESSAGE)
+
+
+def reject_redacted_token(content: str) -> None:
+    """解析正文并拒绝脱敏占位符；不是合法 JSON 时不动（内容合法性归 probe 判）。"""
+
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        return
+    _reject_redacted_token(parsed)
 
 
 def _size_error(size: int) -> ApiError:
@@ -160,6 +195,8 @@ def normalize_draft(content: str) -> tuple[str, str, int]:
         ) from exc
     if not isinstance(parsed, dict):
         raise ApiError(400, "invalid_draft", "draft content must be a JSON object")
+    # 脱敏占位符必须在写库前就拒：草稿落库后再 apply 就已经是「假 token」。
+    _reject_redacted_token(parsed)
 
     normalized = json.dumps(parsed, indent=2, ensure_ascii=False)
     # 原文是 ASCII 的 \ud800 转义时，上面的 json.loads 会解出孤立代理项，
@@ -289,9 +326,12 @@ async def validate_config(request: Request, body: ValidateBody) -> dict[str, Any
             )
         content = row.content
         revision = row.revision
+        # 旧草稿可能是升级前存下的脱敏正文：校验也要拒，不能送到 probe。
+        reject_redacted_token(content)
     else:
         content = body.content or ""
         check_content_size(content)
+        reject_redacted_token(content)
         revision = hashlib.sha256(_content_bytes(content)).hexdigest()
 
     result = await _call_helper(state, "config.validate_content", {"content": content})
@@ -313,6 +353,8 @@ async def apply_config(request: Request, body: ApplyBody) -> dict[str, Any]:
         raise ApiError(
             404, "draft_not_found", f"config draft {body.revision} does not exist"
         )
+    # 升级前存下的脱敏草稿同样不能应用：先在落盘前拒，不动 helper。
+    reject_redacted_token(row.content)
     params: dict[str, Any] = {"content": row.content, "restart": body.restart}
     # 空串表示「没有基线」：冻结的 BFF 契约（AC-76 / UI 用 revisions.active）把
     # expected_revision="" 当「不加乐观锁」，UI 的 mock 也是这个口径。

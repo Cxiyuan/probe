@@ -80,11 +80,31 @@
 | F-1H | 有效配置只读透传（脱敏由 probe 保证） | BFF 透传 | `GET /api/ui/v1/config` → `GET /api/v1/config/effective` | 已实现 |
 | F-1I | 引擎安全 `check` 透传（同步 check_once） | BFF 透传 | `POST /api/ui/v1/engines/zeek/check` | 已实现 |
 | F-1J | probe Bearer token 统一注入 | BFF | 所有 probe 调用（`MANGER_PROBE_TOKEN`） | 已实现 |
+| F-1K | 三方版本清单（BFF/probe/helper；任一侧不可用仍 200） | BFF | `GET /api/ui/v1/version` | 已实现 |
 
 > 2026-12-25：probe PR #58 交付 F-20/F-23/F-26；BFF 已接入上述三项。
 > root helper v2（PR #87）交付配置写路径：`config.validate_content` / `config.apply` /
 > `config.revisions` / `config.rollback` 已可用，`system.restart_probe` 仍受
 > `HELPER_ALLOW_RESTART` 控制（默认关闭 → BFF 501 `helper_unsupported`）。
+
+### P1 版本清单与脱敏 token 防护（W25）
+
+- `GET /api/ui/v1/version`（会话必需，GET 免 CSRF）：并行取 probe `/api/v1/health`
+  与 root helper 的 `version` 动作，回 `{bff{version,phase,contract},
+  probe{reachable,version,contract,error},
+  helper{available,version,probe_version,upgrade_enabled,error},
+  connector{version:null,reason}}`。**任一侧失败都仍是 200**：probe 不可达 →
+  `probe.reachable=false` + `probe.error.code=probe_unreachable`；helper 不在线/超时/
+  helper 报错/非法帧 → `helper.available=false` + 对应 `error.code`。
+  `probe_version` 只是 helper 跑 `probe --version` 的结果，查不到是 `null` 而不是降级。
+  connector 的版本 probe/helper 都还没暴露，固定 `null` + `reason`。
+- `GET /settings` 的 `capabilities` 新增 `version`（`available=true`）与 `upgrade`
+  （`available=false`，`requires="release artifacts + helper upgrade.probe (T-41)"`），
+  UI 不要渲染可点击的升级按钮。
+- 脱敏 token（P1 #8 的后端部分）：probe `config/effective` 的 `api.token="<redacted>"`
+  不能原样回存/校验/应用——`PUT /config/draft`、`POST /config/validate`、
+  `POST /config/apply` 都回 `400 invalid_draft`，message 提示重新输入真 token 或删除该字段，
+  且不落库、不调 helper。
 
 ### P1 操作审计日志（BFF 自足，已接入）
 
@@ -203,8 +223,10 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
   请求体必须是 `application/json`（否则 415）；`Content-Length` 非 `0` 或
   `Transfer-Encoding: chunked` 都算「有正文」，chunked 写请求同样必须带 JSON 头。
 - 离线态：探针不可达时 `GET /overview` 仍是 200，`probe.available=false`、
-  `probe.error.code` 为 `probe_unreachable` / `probe_timeout`。UI **保留上次成功数据**、
-  打「离线/数据过期」标记，不得清空页面或跳错误页；恢复后下一次轮询自动回在线。
+  `probe.error.code` 为 `probe_unreachable` / `probe_timeout`。UI **保留上次成功数据**，
+  打「离线/过期标记」（不清空页面、不跳错误页）；恢复后下一次轮询自动回在线。
+  同一条规则适用于 `/version`：probe/helper 任一侧掉线仍 200，按 `probe.reachable`
+  与 `helper.available` 显示降级，不要把整个页面当错误页。
 - 增量轮询：把上次响应的 `generated_at_ms` 作为 `since_ms`；返回 `cached=true` 时
   直接复用上次渲染，不要用新的时间戳覆盖基准。
 - 历史图：`GET /stats/history?window=15m` 的 `source` 指出数据来自 `sqlite` 还是
@@ -246,6 +268,7 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
 | `GET /api/ui/v1/rules/export` | `GET /api/v1/filters` | 全量包装 |
 | `POST /api/ui/v1/rules/import` | `POST /api/v1/filters` × N | 逐条，返回每条结果 |
 | `GET /api/ui/v1/overview` | health + engines + stats | 聚合 |
+| `GET /api/ui/v1/version` | `GET /api/v1/health` + helper `version` 动作 | 并行取，任一侧失败仍 200 |
 | `GET /api/ui/v1/config` | `GET /api/v1/config/effective` | 只读透传（脱敏） |
 | `POST /api/ui/v1/engines/zeek/check` | `POST /api/v1/engines/zeek/check` | 同步 check_once |
 

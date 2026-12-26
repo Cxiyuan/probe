@@ -86,7 +86,7 @@ MANGER_UI_DIR=/opt/probe-ui/ui
 
 `python -m manger --check` 会回显 `ui_dir`（只回显配置值，不要求目录存在、也不创建目录）。
 
-## 五个闭环状态
+## 六个闭环状态
 
 | 页面            | 路由        | 状态                                                 |
 | --------------- | ----------- | ---------------------------------------------------- |
@@ -170,7 +170,13 @@ MANGER_UI_DIR=/opt/probe-ui/ui
   journalctl）。`GET /settings` 的 `logs.stream_max` / `logs.active_streams` 给出上限与当前
   占用：EventSource 对非 200 只会静默重试，所以重连前先看这两个值，或直接退回轮询；
   同一页面重开流之前先 `EventSource.close()`，否则旧流还占着名额。
-- 离线态：`probe.available=false` 时保留页面结构、显示错误码，不跳错误页。
+- 版本页（BFF 已就绪，UI 待接）：`GET /api/ui/v1/version`（session 必需）回
+  `bff/probe/helper/connector` 四段；probe 或 helper 任一侧不可用**仍是 200**，按
+  `probe.reachable`/`helper.available` + `error.code` 显示降级（保留已渲染内容），
+  `connector.version` 固定 `null`（probe/helper 都还没暴露该版本）。`capabilities` 里
+  `version` 可点、`upgrade` 不可点（只展示 `requires` 文案）。
+- 离线态：`probe.available=false` 时**保留上次成功数据** + 打「离线/过期标记」
+  （显示错误码），不清空页面、不跳错误页；恢复后下一次轮询自动回在线。
 - 操作审计（BFF 已就绪，UI 页面待接）：`GET /api/ui/v1/audit?limit=&since_ms=&action=&result=`
   （session 必需，GET 免 CSRF）返回 `{count, events:[{id, ts_ms, actor, method, path,
   status, result, action, client_ip}]}`，按 `ts_ms` 倒序。`limit` 1..500（默认 100），
@@ -183,7 +189,7 @@ MANGER_UI_DIR=/opt/probe-ui/ui
 ## CI
 
 `.github/workflows/ui.yml`（path filter `ui/**`）：repo hygiene → `npm ci` →
-lint → typecheck → vitest（jsdom 组件）→ Playwright e2e（五闭环，MSW）→ build →
+lint → typecheck → vitest（jsdom 组件）→ Playwright e2e（六闭环，MSW）→ build →
 上传 `ui-dist` 与 `playwright-report`。另有 `openapi-contract` job：临时启动 BFF，
 `npm run sync:openapi` 重新生成 `src/api/schema.d.ts` 后 `git diff --exit-code`。
 与 `ci.yml`、`manger.yml`、`helper.yml` 相互独立。
