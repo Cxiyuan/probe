@@ -283,6 +283,48 @@
       `ui` workflow：`ui-ci`/`ui-real-bff` 绿，`openapi-contract` 因新增 `/version`
       已知红（本 PR 不改 `ui/`，`schema.d.ts` 由下一个 UI PR 同批
       `npm run sync:openapi` 同步；与 W24 的漂移处理方式一致）。
+- [x] T-46（W28 BFF QA 第四轮，PR #126）BFF QA P1 4 项 + 关键 P2/P3 5 项；只改
+      `src/manger/**`（`ui/`、helper、probe 未动），基于 `main ffcfcc0`：
+      1. 历史窗口不再 `LIMIT 5000` 静默截断：`n > 5000` 时 `stride = ceil(n/5000)`
+         等距降采样（第 0 条 + 每 stride 条 + **恒保留末条**），响应新增
+         `sampled`/`stride`（`count` 仍是返回条数）；`store.count_samples_since()` 给真实
+         条数、`store.list_samples(..., stride=k)` 用 `ROW_NUMBER() … WHERE rn % k = 0
+         OR rn = total-1`；落库与内存回退同口径（`sampler.HistoryPage`）。24h（17280 →
+         stride 4）与 7d（120960 → stride 25）都有用例。
+      2. `ProbeClient.call()`：响应被 BFF 上限**截断**，或声明 `application/json` 却解析
+         不出（含超长整数 `ValueError`）→ `ProbeError(502, "probe_invalid_response")`
+         （新冻结码，message 不带正文），不再降级成 `{"raw": …}` 当成功；非 JSON
+         content-type 仍保留 raw。透传端点回 502、overview 回 `available=false` +
+         该 code、`/version` 的 `probe.reachable=false` 同理。
+      3. `GET /rules` 与 `/rules/export` 要求 probe 的 `rules` 是数组，否则
+         `502 probe_invalid_response`（`detail={upstream_field,expected}`），导出不再
+         `count=0` 兜底。
+      4. `store.rotate_password()` 单事务「换 password_hash + 清 sessions」，
+         `POST /settings/password` 只走它；任一步失败整体回滚、异常上抛 500，不返回
+         `sessions_revoked`、不下发新会话（SQLite trigger 失败注入用例）。
+      5. 审计动态正则按真实参数形状收紧：`/rules/[0-9]+`、
+         `/config/revisions/[0-9a-f]{64}/rollback`；`/rules/foo`、`/rules/7abc`、
+         `/revisions/foo/rollback`、63/65 位、大写 hex 不落库（纯函数 + 端到端）。
+      6. 导入 `dry_run` 明确 `validation="shape_only"` + 逐条 `shape_ok`（只做形状校验，
+         不暗示 probe 语义校验），`ok` 保持原义兼容 UI；真导入不带这两字段。
+      7. `POST /settings/password` 补 `response_model=ChangePasswordResponse`
+         （`SessionResponse` + `sessions_revoked`），进 `OWN_ENDPOINTS` 门禁。
+      8. `routes/config.py` 捕获 `ValueError`：`NaN`/`Infinity`/`-Infinity`
+         （`parse_constant` 拒绝）、超长整数、`1e400` 溢出成 inf（`allow_nan=False`）
+         在 draft/validate/apply 统一 `400 invalid_draft`，不落库不调 helper。
+      9. SSE 流内生命周期（`routes/logs.py::StreamWatchdog`）：按 `SESSION_RECHECK_S=60s`
+         复查会话（失效发 `event: error` + `unauthenticated` 后收流，查库失败
+         fail-closed）；单条流最长 `MAX_STREAM_LIFETIME_S=30min`（到期
+         `event: error` + `stream_expired`，新冻结码）；提前结束用 `aclosing` 立即回收
+         journalctl。时钟/会话判定可注入，短 TTL 用例不等待。
+      460 passed / 94.58%（基线 413 @ `ffcfcc0`，本轮 +47），ruff/mypy/compileall/`--check`
+      全过，run 51917867132（push）/ 51917871997（PR），head `2aa948a`，PR #126。
+      `ui` workflow：`ui-ci`/`ui-real-bff` 绿，`openapi-contract` 因
+      `ChangePasswordResponse`/`HistoryResponse`（`sampled`/`stride`）/`ImportResult`
+      的 `validation`/`shape_ok`/SSE 描述漂移**已知红**（本 PR 不改 `ui/`，由下一个 UI
+      PR 随 `npm run sync:openapi` 同步；与 W24/W25 同口径）。文档：AC-97..AC-105 新增、
+      AC-64 口径更新、T-51 错误码与 T-25 截断口径同步、FEATURES/UI.md 的 history 抽样与
+      SSE 断流语义。
 - [ ] T-42 单规则命中统计（先由 probe 加计数）。
 - [x] T-43 审计日志表与查询端点（W18，AC-93）：
       1. `store.py` schema v4 新增 `audit_events(id AUTOINCREMENT, ts_ms, actor, method,
