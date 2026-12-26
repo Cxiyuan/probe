@@ -71,7 +71,7 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 | `--unit NAME` | `probe-helper.service` | helper 的 systemd 单元 |
 | `--probe-unit NAME` | `probe.service` | probe 的 systemd 单元 |
 | `--user NAME\|UID` | `probe-ui`（未显式给出时取 env 文件 `HELPER_ALLOWED_UID`） | 被允许调用 helper 的用户 |
-| `--probe-bin PATH` | `/usr/local/bin/probe` | probe 二进制期望路径 |
+| `--probe-bin PATH` | `/usr/local/bin/probe` | probe 二进制期望路径；必须由 root 拥有、单链接、组/其他不可写（HA-36 / 脚本 `0b`） |
 | `--config PATH` | `/xbits/etc/probe.json` | `config.validate*` 的目标 |
 | `--config-group GROUP` | env 文件 `HELPER_CONFIG_GROUP` / `probe` | 配置文件的属组期望 |
 | `--helper-bin PATH` | `/opt/probe-helper/venv/bin/probe-helper` | helper 可执行文件（不可执行即 FAIL） |
@@ -105,7 +105,7 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
-| HA-01 | helper 二进制存在且可执行（缺失/不可执行 → FAIL，不再 warn 后跳过）；`helper --check` 退出 0：socket 路径、`config.target=/xbits/etc/probe.json`、`probe.bin` 可执行、`HELPER_CONFIG_GROUP` 与 `HELPER_ALLOWED_UID/GID` 可解析、9 个动作全部登记（含 `version`/`upgrade.probe`）、`apply_enabled`/`restart_enabled`/`upgrade_enabled` 与 `upgrade.updates_dir` 有值。显式 `--skip-helper-check` 时整段 SKIP（打印原因），不得据此判“验收通过” | 脚本 section `0` |
+| HA-01 | helper 二进制存在且可执行（缺失/不可执行 → FAIL，不再 warn 后跳过）；`helper --check` 退出 0：socket 路径、`config.target=/xbits/etc/probe.json`、`probe.bin` 可执行且通过 lstat 判据（HA-36）、`HELPER_CONFIG_GROUP` 与 `HELPER_ALLOWED_UID/GID` 可解析、9 个动作全部登记（含 `version`/`upgrade.probe`）、`apply_enabled`/`restart_enabled`/`upgrade_enabled` 与 `upgrade.updates_dir` 有值。显式 `--skip-helper-check` 时整段 SKIP（打印原因），不得据此判“验收通过” | 脚本 section `0` |
 | HA-02 | 非法部署参数必须让 `--check` 退出 2（组名不存在、probe 不存在、相对 socket、restart=1 但无 systemctl） | 既有 `tests/test_check.py` + CI `Config smoke` |
 | HA-03 | 危险动作默认关闭：不带 `--apply-test`/`--restart-test` 时脚本不发出 `config.apply` / `system.restart_probe` | 人工审查脚本代码（默认分支） |
 
@@ -187,6 +187,15 @@ P1/P2/P3 的加固项：脚本“假通过”与本地临时目录/回滚完整�
 | HA-34 | 默认必须有可执行的 helper：`--helper-bin`/默认路径不可执行 → FAIL（旧实现只是 warn 后跳过节 0）。`--skip-helper-check` 是唯一的降级入口，输出 SKIP 原因，且明确不能替代 HA-01/HA-05/HA-27 | 脚本 section `0` |
 | HA-35 | 备份/回滚的完整性（P3）：`.revisions` 根与 `<sha256>` 子目录必须 `lstat` 为**真目录**（符号链接不算条目、根是符号链接直接 502）；`config.rollback` 读到内容后校验 `sha256(content) == revision`，不符回 `502 upstream_failed` 并拒绝回滚；`_read_file` 先 `lstat` 再用 `O_NONBLOCK` 打开——FIFO 不会把单线程 helper 挂住；备份目录的 `fsync` 在正式 replace **之前**失败是致命的（502 + 目标不动），正式 replace 之后的目录 `fsync` 仍只告警 | `tests/test_config_store.py` + `tests/test_protocol.py` |
 
+### I. QA 收口（W33）：`probe_bin` 的文件安全
+
+helper 以 root 执行 `probe_bin`，只查 `-x` 会把“符号链接/硬链接指向别处”“组/其他可写”
+的二进制放进生产。判据与实现见 DESIGN §8.1。
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| HA-36 | `probe_bin` 必须通过 **lstat** 判据：`S_ISREG`（符号链接/悬空链接/FIFO/目录/设备一律拒绝）、`st_nlink == 1`（拒硬链接）、`st_uid == 0`（root 所有）、`st_mode & 0o022 == 0`（组/其他不可写）、有可执行位且当前进程可执行。`probe-helper --check` 与真实启动共用这套判据（`settings.check_probe_binary`）；`verify-helper.sh` section `0b` 用 `stat -c '%f/%u/%h'` 独立再判一次（**`--skip-helper-check` 时也判**），并把部署里出现 `HELPER_PROBE_BIN_ALLOW_NONROOT=1`（env 文件或 systemd `Environment`）判成 FAIL——它只是 CI/开发机在**非 root 运行**时的放宽（root 运行时是空操作，生产无法借它执行别人拥有的二进制）。CI 的 `--check` 冒烟跑四条负例（非 root 属主 / 组可写 / symlink / hardlink） | `tests/test_probe_bin.py` + 脚本 `0b` + `helper.yml` `Config smoke` |
+
 ## 3. 预期输出（摘要）
 
 只读验收成功时大致如下（顺序可变）：
@@ -204,6 +213,9 @@ probe-helper 真机验收（T-38）
 [PASS] upgrade 开关（HELPER_ALLOW_UPGRADE）=false
 [PASS] upgrade.updates_dir=/var/lib/probe-helper/updates
 ...
+== 0b. probe_bin 文件安全（lstat/属主/权限/链接数） ==
+[PASS] probe_bin lstat：普通文件 0755 root:root nlink=1（/usr/local/bin/probe）
+[PASS] 生产未开启 HELPER_PROBE_BIN_ALLOW_NONROOT（测试用放宽）
 == a. systemd 单元与加固 ==
 [PASS] unit probe-helper.service is-active=active
 [PASS] systemd ProtectSystem=strict
@@ -372,6 +384,10 @@ stderr 一行 `error: ...`，逐项对照：
 | `socket directory does not exist` | 部署先建 `/run` 或自定义父目录；`RuntimeDirectory` 只提供 `/run/probe-helper` |
 | `unknown user/group` / `HELPER_CONFIG_GROUP` | 建用户/组或改 env |
 | `probe binary not found` / `not executable` | 装 probe 或用 `HELPER_PROBE_BIN` 指向真实路径 |
+| `probe binary must not be a symlink` / `must be a regular file` | `HELPER_PROBE_BIN` 必须指向**真文件**（不能是符号链接/FIFO/目录） |
+| `probe binary must not be a hard link` | 去掉多余的硬链接（`st_nlink` 必须是 1）；二进制应由部署 `install` 落盘 |
+| `probe binary must be owned by uid 0` | `chown root:root /usr/local/bin/probe`；CI/开发机才用 `HELPER_PROBE_BIN_ALLOW_NONROOT=1`（且只在非 root 运行时有效） |
+| `probe binary must not be group/other writable` | `chmod 0755`（或 DESIGN §14.4 的 `0750`）：组/其他写位等于让本地用户改写 root 要执行的二进制 |
 | `HELPER_ALLOW_RESTART=1 but /usr/bin/systemctl is not executable` | 装 systemd 工具链或关掉重启开关 |
 | `max_frame_bytes` / `request_timeout_s` / `subprocess_timeout_s` | 取值范围见 DESIGN §9 |
 
@@ -493,6 +509,7 @@ curl -fsS -X POST -b cookie.txt -H 'X-CSRF-Token: ...' \
 | `upgrade.probe` 参数校验与 501 | 不跑 | ✅ pytest（临时目录，不写盘） | ✅ 脚本 j（开关关闭时 501） |
 | 升级 drop-in / `ReadWritePaths` 双路径（probe 同目录 + `releases`） | 不跑 | ✅ `--self-test`（归一化/双路径/信任根边界） | ✅ 脚本 a/a1（`HELPER_ALLOW_UPGRADE=1` 时硬检查，helper 缺失也检查） |
 | 父目录/`releases/`/`updates/` 0700 root:root 与 `allowlist.json` 0600 root:root | 不跑 | 不跑（需真实 root） | ✅ 脚本 a2（只检查，不下载/不读内容） |
+| `probe_bin` 的 lstat 判据（单链接普通文件 / root 属主 / 组其他不可写） | 不跑 | ✅ pytest（构造 `stat` + 真实 symlink/hardlink/FIFO）+ `--check` 四条负例 | ✅ 脚本 `0b`（`stat -c`，`--skip-helper-check` 也判） |
 | 真实替换 `/usr/local/bin/probe` | 不跑 | 不跑（未实现） | 不跑（未实现） |
 
 说明：`.github/workflows/helper.yml` 只做脚本语法（`bash -n`）、纯函数自检
@@ -513,6 +530,7 @@ HA-04..HA-15：____
 HA-16..HA-19（一次性机）：____（restart/health 必须是 helper 完成的；SKIP 要写明原因）
 HA-20：____（journal 摘要）
 HA-31..HA-35（QA 加固项）：____
+HA-36（probe_bin lstat/属主/权限/链接数，脚本 0b）：____（stat：____；HELPER_PROBE_BIN_ALLOW_NONROOT 未设置 __）
 劫持/放宽类自查：drop-in 是否有复位行 __；revisions 根是否符号链接 __
 备份路径 / revision：____
 异常与处理：____
