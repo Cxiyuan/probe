@@ -20,6 +20,7 @@ import {
   configFailureDetail,
   configQueryKey,
   draftByteSize,
+  isApplyBusy,
   isHelperUnavailable,
   isHelperUnsupported,
   isRevisionConflict,
@@ -155,10 +156,12 @@ function DraftCard({
   draft,
   templateAvailable,
   dirty,
+  loadFailed,
 }: {
   draft: Pick<ConfigDraft, "revision" | "size" | "created_at"> | null
   templateAvailable: boolean
   dirty: boolean
+  loadFailed: boolean
 }) {
   return (
     <Card>
@@ -191,6 +194,10 @@ function DraftCard({
               </Badge>
             ) : null}
           </dl>
+        ) : loadFailed ? (
+          <p className="text-sm text-muted-foreground">
+            草稿状态未知（加载失败）。重试成功前，不会用有效配置模板顶替草稿。
+          </p>
         ) : (
           <p className="text-sm text-muted-foreground">
             {templateAvailable
@@ -357,7 +364,11 @@ export function ConfigPage() {
   const settings = settingsQuery.data
   const draft = draftQuery.data ?? null
   const revisions = sortRevisions(revisionsQuery.data?.revisions)
-  const activeRevision = revisionsQuery.data?.active ?? null
+  // revisions 加载成功后 active 一定已知（契约里是 string，可能为空串）：
+  // 空串也要原样交给 BFF，由 BFF 决定「无基线就省略」，不能当成“没加载到”。
+  const activeRevision: string | null = revisionsQuery.data
+    ? revisionsQuery.data.active
+    : null
 
   const editGate = gateFor(settings, "edit_config")
   const applyGate = gateFor(settings, "apply_config")
@@ -386,19 +397,60 @@ export function ConfigPage() {
   const template = effectiveQuery.data
     ? JSON.stringify(effectiveQuery.data.config ?? {}, null, 2)
     : null
+  // 只有 404 draft_not_found 被 useConfigDraftQuery 归一成 null；这里再出现的
+  // 失败就是网络/5xx/非预期 404——草稿状态未知。
+  const draftLoadError: unknown = draftQuery.isError ? draftQuery.error : null
+  const draftUnavailable = draftLoadError !== null
   // 等草稿查询落定：有草稿用草稿，没有才退回有效配置模板（模板不是草稿）。
-  const draftReady = !draftQuery.isPending
-  const initialContent = draftReady ? (draft?.content ?? template) : null
+  // 草稿查询失败时不能回退：模板是脱敏后的 effective config，存回去等于用
+  // "<redacted>" 覆盖真凭据。此时编辑器留空，保存/校验/应用全部禁用。
+  const initialContent =
+    draftQuery.isPending || draftUnavailable
+      ? null
+      : (draft?.content ?? template)
   const content = editedContent ?? initialContent
 
   const baseline = draft?.content ?? template
   const dirty = content !== null && baseline !== null && content !== baseline
   const byteSize = content === null ? 0 : draftByteSize(content)
   const tooLarge = byteSize > MAX_DRAFT_BYTES
-  const canSaveDraft = canEdit && content !== null && byteSize > 0 && !tooLarge
-  const canValidate = canEdit && content !== null && byteSize > 0 && !tooLarge
+  const revisionsReady = revisionsQuery.isSuccess
+  const canSaveDraft =
+    canEdit && !draftUnavailable && content !== null && byteSize > 0 && !tooLarge
+  const canValidate =
+    canEdit && !draftUnavailable && content !== null && byteSize > 0 && !tooLarge
+  // expected_revision 只能来自已成功加载的 revisions.active：没加载成功就
+  // 不知道活动版本，此时 apply 必须禁用，而不是默默地不加乐观锁。
   const canApplyDraft =
-    canApply && draft !== null && content !== null && !dirty && !tooLarge
+    canApply &&
+    !draftUnavailable &&
+    revisionsReady &&
+    draft !== null &&
+    content !== null &&
+    !dirty &&
+    !tooLarge
+
+  const applyBlockedReason = (() => {
+    if (applyGate) {
+      return applyGate.requires
+    }
+    if (draftUnavailable) {
+      return "草稿加载失败，重试成功后才能应用"
+    }
+    if (draft === null || dirty) {
+      return "请先保存草稿"
+    }
+    if (revisionsQuery.isPending) {
+      return "正在加载历史版本（active revision）…"
+    }
+    if (revisionsQuery.isError) {
+      return "历史版本加载失败，重试后再应用"
+    }
+    if (tooLarge) {
+      return "草稿超过 48 KiB"
+    }
+    return undefined
+  })()
 
   const saveMutation = useMutation({
     mutationFn: (text: string) => saveConfigDraft(text),
@@ -493,6 +545,16 @@ export function ConfigPage() {
         })
         return
       }
+      if (isApplyBusy(error)) {
+        // apply_busy 也是 409，但它不是版本冲突：helper 同一时间只接一个
+        // apply/rollback，语义是“稍后重试”，不能叫用户去重新确认版本。
+        setFeedback({
+          tone: "error",
+          title: "helper 忙，可重试",
+          detail: `${configFailureDetail(error)}；另一个 apply/rollback 正在跑，稍后重试即可。`,
+        })
+        return
+      }
       if (isRevisionConflict(error)) {
         setFeedback({
           tone: "error",
@@ -514,25 +576,46 @@ export function ConfigPage() {
   const rollbackMutation = useMutation({
     mutationFn: (input: { revision: string; restart: boolean }) =>
       rollbackConfig(input.revision, input.restart),
-    onSuccess: (result) => {
+    onSuccess: (result, input) => {
       setRollbackOpen(false)
       setValidation(null)
       void queryClient.invalidateQueries({ queryKey: configQueryKey })
-      toast.success("配置已回滚", {
+      if (input.restart && !result.restarted) {
+        // 请求了重启但 helper 没执行（HELPER_ALLOW_RESTART 关闭）：文件已回滚，
+        // 探针仍在跑旧配置。不能笼统说“已回滚”让用户以为已生效。
+        setFeedback({
+          tone: "warning",
+          title: "已回滚，但未重启",
+          detail: `配置已回滚到 ${shortRevision(
+            result.revision
+          )}，但 helper 没有重启探针（HELPER_ALLOW_RESTART 关闭），正在跑的进程还是旧配置。在 /etc/probe-helper/env 设 HELPER_ALLOW_RESTART=1 并重启 probe-helper.service，或手动重启 probe.service。`,
+        })
+        return
+      }
+      setFeedback(null)
+      toast.success(input.restart ? "已回滚且已重启" : "配置已回滚", {
         description: `revision ${shortRevision(result.revision)}${
           result.restarted ? " · 已重启探针" : ""
         }`,
       })
-      setFeedback(null)
     },
     onError: (error) => {
       setRollbackOpen(false)
       void queryClient.invalidateQueries({ queryKey: configQueryKey })
       if (appliedButRestartFailed(error)) {
+        // 回滚已落盘、只是 restart 失败（detail.applied=true）：警告而非失败。
         setFeedback({
           tone: "warning",
-          title: "已应用，重启失败",
+          title: "已回滚，重启失败",
           detail: configFailureDetail(error),
+        })
+        return
+      }
+      if (isApplyBusy(error)) {
+        setFeedback({
+          tone: "error",
+          title: "helper 忙，可重试",
+          detail: `${configFailureDetail(error)}；另一个 apply/rollback 正在跑，稍后重试即可。`,
         })
         return
       }
@@ -654,7 +737,7 @@ export function ConfigPage() {
           <Button
             size="sm"
             disabled={!canApplyDraft || applyMutation.isPending}
-            title={applyGate?.requires ?? (dirty ? "请先保存草稿" : undefined)}
+            title={applyBlockedReason}
             onClick={() => {
               setApplyRestart(false)
               setApplyUseExpected(true)
@@ -725,12 +808,22 @@ export function ConfigPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
-            {draftQuery.isError ? (
+            {draftUnavailable ? (
               <Alert variant="destructive">
                 <CircleAlertIcon />
-                <AlertTitle>草稿加载失败</AlertTitle>
-                <AlertDescription>
-                  {configFailureDetail(draftQuery.error)}
+                <AlertTitle>草稿加载失败，已暂停保存/校验/应用</AlertTitle>
+                <AlertDescription className="flex flex-col gap-2">
+                  <span>{configFailureDetail(draftLoadError)}</span>
+                  <span>
+                    重试成功前不会用有效配置（凭据已脱敏）顶替草稿，避免把占位符写进正本。
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void draftQuery.refetch()}
+                  >
+                    重试
+                  </Button>
                 </AlertDescription>
               </Alert>
             ) : null}
@@ -753,7 +846,7 @@ export function ConfigPage() {
                     setEditedContent(event.target.value)
                     setValidation(null)
                   }}
-                  readOnly={!canEdit}
+                  readOnly={!canEdit || draftUnavailable}
                   aria-invalid={tooLarge ? true : undefined}
                   spellCheck={false}
                   rows={18}
@@ -769,22 +862,28 @@ export function ConfigPage() {
                   <FieldDescription>
                     {formatNumber(byteSize)} / {formatNumber(MAX_DRAFT_BYTES)}{" "}
                     字节（48 KiB）
-                    {dirty
-                      ? " · 有未保存改动"
-                      : draft
-                        ? " · 已保存为草稿"
-                        : " · 来自有效配置模板，尚未成为草稿"}
+                    {draftUnavailable
+                      ? " · 草稿状态未知（加载失败）"
+                      : dirty
+                        ? " · 有未保存改动"
+                        : draft
+                          ? " · 已保存为草稿"
+                          : " · 来自有效配置模板，尚未成为草稿"}
                   </FieldDescription>
                 )}
               </Field>
             </FieldGroup>
             {canApplyDraft ? null : (
               <p className="text-xs text-muted-foreground">
-                {draft === null
-                  ? "应用前请先保存草稿。"
-                  : dirty
-                    ? "编辑器有未保存改动；应用只会使用已保存的草稿。"
-                    : "当前能力或草稿状态不允许应用。"}
+                {draftUnavailable
+                  ? "草稿加载失败；重试成功前不能应用。"
+                  : draft === null
+                    ? "应用前请先保存草稿。"
+                    : dirty
+                      ? "编辑器有未保存改动；应用只会使用已保存的草稿。"
+                      : revisionsReady
+                        ? "当前能力或草稿状态不允许应用。"
+                        : "历史版本未就绪；确认不了 active revision 前不应用。"}
               </p>
             )}
           </CardContent>
@@ -795,6 +894,7 @@ export function ConfigPage() {
             draft={draft}
             templateAvailable={template !== null}
             dirty={dirty}
+            loadFailed={draftUnavailable}
           />
           <ValidationCard view={validation} />
           <RevisionsCard

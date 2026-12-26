@@ -93,8 +93,6 @@ const PROTO_ITEMS = [
   { label: "UDP", value: "udp" },
 ]
 
-const RULE_PROTO_ITEMS = PROTO_ITEMS.slice(1)
-
 const EMPTY_FILTERS: RuleFilters = { src_ip: "", dst_ip: "", proto: "any" }
 
 function RuleForm({ initial, onDone }: { initial?: Rule; onDone: () => void }) {
@@ -102,9 +100,9 @@ function RuleForm({ initial, onDone }: { initial?: Rule; onDone: () => void }) {
   const [srcIp, setSrcIp] = useState(initial?.src_ip ?? "any")
   const [dstIp, setDstIp] = useState(initial?.dst_ip ?? "any")
   const [dstPort, setDstPort] = useState(String(initial?.dst_port ?? "any"))
-  const [proto, setProto] = useState(
-    initial?.proto && initial.proto !== "any" ? initial.proto : "tcp"
-  )
+  // 初始值必须原样保留 `any`：以前把 any 当成 tcp，编辑“不限制协议”的规则
+  // 一保存就静默变成 TCP 规则。
+  const [proto, setProto] = useState(initial?.proto ?? "any")
 
   const mutation = useMutation({
     mutationFn: () => {
@@ -174,7 +172,7 @@ function RuleForm({ initial, onDone }: { initial?: Rule; onDone: () => void }) {
           <Field>
             <FieldLabel>协议</FieldLabel>
             <Select
-              items={RULE_PROTO_ITEMS}
+              items={PROTO_ITEMS}
               value={proto}
               onValueChange={(value) => setProto(String(value))}
             >
@@ -183,7 +181,7 @@ function RuleForm({ initial, onDone }: { initial?: Rule; onDone: () => void }) {
               </SelectTrigger>
               <SelectContent>
                 <SelectGroup>
-                  {RULE_PROTO_ITEMS.map((item) => (
+                  {PROTO_ITEMS.map((item) => (
                     <SelectItem key={item.value} value={item.value}>
                       {item.label}
                     </SelectItem>

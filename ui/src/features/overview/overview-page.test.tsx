@@ -247,4 +247,74 @@ describe("OverviewPage contract-v1.5.0", () => {
     )
     expect(screen.getByText("业务 运行中")).toBeInTheDocument()
   })
+
+  it("采样历史请求失败时显示错误与重试，而不是“暂无采样”", async () => {
+    // W27 P2 #6：以前 `data?.samples ?? []` 把失败吞成空态。
+    let calls = 0
+    mockFetch({
+      "/api/ui/v1/overview": { body: overviewFixture() },
+      "/api/ui/v1/stats/history": () => {
+        calls += 1
+        // useHistoryQuery 带 retry: 1：首次 + 一次重试都失败。
+        if (calls <= 2) {
+          return {
+            status: 502,
+            body: {
+              error: { code: "upstream_error", message: "sampler 不可用" },
+            },
+          }
+        }
+        return { body: historyFixture() }
+      },
+    })
+
+    renderWithProviders(<OverviewPage />)
+
+    expect(
+      await screen.findByText("采样趋势加载失败", {}, { timeout: 4000 })
+    ).toBeInTheDocument()
+    expect(screen.getByText(/sampler 不可用/)).toBeInTheDocument()
+    expect(screen.queryByText("暂无采样")).not.toBeInTheDocument()
+
+    await userEvent.setup().click(screen.getByRole("button", { name: "重试" }))
+    await waitFor(
+      () => expect(document.querySelector("[data-chart]")).not.toBeNull(),
+      { timeout: 4000 }
+    )
+    expect(screen.queryByText("采样趋势加载失败")).not.toBeInTheDocument()
+  })
+
+  it("采样历史刷新失败时保留旧曲线并标注过期", async () => {
+    let calls = 0
+    mockFetch({
+      "/api/ui/v1/overview": { body: overviewFixture() },
+      "/api/ui/v1/stats/history": () => {
+        calls += 1
+        return calls === 1
+          ? { body: historyFixture() }
+          : {
+              status: 502,
+              body: {
+                error: { code: "upstream_error", message: "sampler 不可用" },
+              },
+            }
+      },
+    })
+
+    renderWithProviders(<OverviewPage />)
+    await screen.findByText("业务 运行中")
+    await waitFor(() =>
+      expect(document.querySelector("[data-chart]")).not.toBeNull()
+    )
+
+    await userEvent.setup().click(screen.getByRole("button", { name: "刷新" }))
+
+    expect(
+      await screen.findByText("采样趋势可能已过期", {}, { timeout: 4000 })
+    ).toBeInTheDocument()
+    expect(screen.getByText(/上一次成功的数据/)).toBeInTheDocument()
+    // 旧数据继续展示，而不是被清空成“暂无采样”。
+    expect(document.querySelector("[data-chart]")).not.toBeNull()
+    expect(screen.queryByText("暂无采样")).not.toBeInTheDocument()
+  })
 })
