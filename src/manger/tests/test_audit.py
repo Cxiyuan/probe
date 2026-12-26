@@ -230,12 +230,15 @@ def test_unregistered_write_subpaths_are_not_audited(
     assert wrong_restart.status_code == 405
 
     # QA P2：参数形状不对的动态族也不落库（rule id 必须数字、revision 必须 64 位小写 hex）。
+    # 非数字 rule id 会先撞上路径参数校验（400 invalid_argument），一样不是可审计对象。
     bad_rule_id = client.put(
         f"{API}/rules/foo", json=RULE_BODY, headers={CSRF_HEADER: csrf}
     )
-    assert bad_rule_id.status_code == 404
+    assert bad_rule_id.status_code == 400
+    assert bad_rule_id.json()["error"]["code"] == "invalid_argument"
     bad_rule_delete = client.delete(f"{API}/rules/foo", headers={CSRF_HEADER: csrf})
-    assert bad_rule_delete.status_code == 404
+    assert bad_rule_delete.status_code == 400
+    assert bad_rule_delete.json()["error"]["code"] == "invalid_argument"
     bad_revision = client.post(
         f"{API}/config/revisions/foo/rollback",
         json={"restart": False},
