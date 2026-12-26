@@ -7,6 +7,7 @@ import {
   InboxIcon,
   RefreshCwIcon,
   SendIcon,
+  TriangleAlertIcon,
 } from "lucide-react"
 import { CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts"
 
@@ -234,11 +235,16 @@ export function OverviewPage() {
   const modules = resolveModules(health, stats)
   const engineStats = stats?.engines?.[0]
   const state = probeState(stale, overview)
-  const samples = historyQuery.data?.samples ?? []
+  const history = historyQuery.data ?? null
+  const samples = history?.samples ?? []
   const chartData = samples.map((sample) => ({
     ts_ms: sample.ts_ms,
     pps: sample.captured_pps_1s,
   }))
+  // 采样趋势单独一套 pending/error/empty：以前 `?? []` 把请求失败当成
+  // “没有采样”，用户看不到错误也无法重试。旧数据在 error 时标过期。
+  const historyError: unknown = historyQuery.isError ? historyQuery.error : null
+  const historyStale = historyError !== null && history !== null
   const lastRate = stats?.rates?.captured?.last_1s
   const liveError = overviewQuery.isError
     ? errorMessage(overviewQuery.error)
@@ -357,64 +363,107 @@ export function OverviewPage() {
         <CardHeader>
           <CardTitle>抓包速率</CardTitle>
           <CardDescription>
-            最近 {historyQuery.data?.requested ?? "15m"} · 来源{" "}
-            {historyQuery.data?.source === "sqlite" ? "落库采样" : "内存采样"}
+            {history
+              ? `最近 ${history.requested} · 来源 ${
+                  history.source === "sqlite" ? "落库采样" : "内存采样"
+                }`
+              : "采样趋势按 15 分钟窗口加载"}
           </CardDescription>
         </CardHeader>
         <CardContent>
           {historyQuery.isPending ? (
             <Skeleton className="h-60 w-full" />
-          ) : chartData.length === 0 ? (
-            <Empty className="border-0">
-              <EmptyHeader>
-                <EmptyTitle>暂无采样</EmptyTitle>
-                <EmptyDescription>
-                  采样器启动后每 5 秒记录一次；等待一个周期后再看。
-                </EmptyDescription>
-              </EmptyHeader>
-            </Empty>
+          ) : history === null && historyError !== null ? (
+            <Alert variant="destructive">
+              <CircleAlertIcon />
+              <AlertTitle>采样趋势加载失败</AlertTitle>
+              <AlertDescription className="flex flex-col gap-2">
+                <span>{errorMessage(historyError)}</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void historyQuery.refetch()}
+                >
+                  重试
+                </Button>
+              </AlertDescription>
+            </Alert>
           ) : (
-            <ChartContainer config={chartConfig} className="h-60 w-full">
-              <LineChart data={chartData} margin={{ left: 0, right: 12 }}>
-                <CartesianGrid vertical={false} />
-                <XAxis
-                  dataKey="ts_ms"
-                  type="number"
-                  domain={["dataMin", "dataMax"]}
-                  tickLine={false}
-                  axisLine={false}
-                  tickMargin={8}
-                  minTickGap={32}
-                  tickFormatter={(value: unknown) => formatClock(Number(value))}
-                />
-                <YAxis
-                  width={48}
-                  tickLine={false}
-                  axisLine={false}
-                  tickFormatter={(value: unknown) =>
-                    formatNumber(Number(value))
-                  }
-                />
-                <ChartTooltip
-                  cursor={false}
-                  content={
-                    <ChartTooltipContent
-                      labelFormatter={(value: unknown) =>
-                        formatTime(Number(value))
+            <div className="flex flex-col gap-3">
+              {historyStale ? (
+                <Alert>
+                  <TriangleAlertIcon />
+                  <AlertTitle>采样趋势可能已过期</AlertTitle>
+                  <AlertDescription className="flex flex-col gap-2">
+                    <span>
+                      最近一次采样请求失败：{errorMessage(historyError)}
+                      ；下图仍是上一次成功的数据。
+                    </span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void historyQuery.refetch()}
+                    >
+                      重试
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              ) : null}
+              {chartData.length === 0 ? (
+                <Empty className="border-0">
+                  <EmptyHeader>
+                    <EmptyTitle>暂无采样</EmptyTitle>
+                    <EmptyDescription>
+                      采样器启动后每 5 秒记录一次；等待一个周期后再看。
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              ) : (
+                <ChartContainer config={chartConfig} className="h-60 w-full">
+                  <LineChart data={chartData} margin={{ left: 0, right: 12 }}>
+                    <CartesianGrid vertical={false} />
+                    <XAxis
+                      dataKey="ts_ms"
+                      type="number"
+                      domain={["dataMin", "dataMax"]}
+                      tickLine={false}
+                      axisLine={false}
+                      tickMargin={8}
+                      minTickGap={32}
+                      tickFormatter={(value: unknown) =>
+                        formatClock(Number(value))
                       }
                     />
-                  }
-                />
-                <Line
-                  dataKey="pps"
-                  type="monotone"
-                  stroke="var(--color-pps)"
-                  strokeWidth={2}
-                  dot={false}
-                  isAnimationActive={false}
-                />
-              </LineChart>
-            </ChartContainer>
+                    <YAxis
+                      width={48}
+                      tickLine={false}
+                      axisLine={false}
+                      tickFormatter={(value: unknown) =>
+                        formatNumber(Number(value))
+                      }
+                    />
+                    <ChartTooltip
+                      cursor={false}
+                      content={
+                        <ChartTooltipContent
+                          labelFormatter={(value: unknown) =>
+                            formatTime(Number(value))
+                          }
+                        />
+                      }
+                    />
+                    <Line
+                      dataKey="pps"
+                      type="monotone"
+                      stroke="var(--color-pps)"
+                      strokeWidth={2}
+                      dot={false}
+                      isAnimationActive={false}
+                    />
+                  </LineChart>
+                </ChartContainer>
+              )}
+            </div>
           )}
         </CardContent>
       </Card>

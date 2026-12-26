@@ -44,7 +44,13 @@ export function useConfigDraftQuery() {
       try {
         return await apiFetch<ConfigDraft>("/config/draft")
       } catch (error) {
-        if (error instanceof ApiError && error.code === "draft_not_found") {
+        // 只有「BFF 明确回 404 draft_not_found」才是正常态（还没有草稿）。
+        // 网络错误/5xx/其它 404 必须往上抛，页面不能拿有效配置顶替草稿。
+        if (
+          error instanceof ApiError &&
+          error.status === 404 &&
+          error.code === "draft_not_found"
+        ) {
           return null
         }
         throw error
@@ -136,6 +142,15 @@ function detailRecord(error: ApiError): Record<string, unknown> | null {
   return error.detail as Record<string, unknown>
 }
 
+/** helper 的原始错误码；BFF 内部的 `error.code` 可能已被映射过。 */
+function helperCode(error: unknown): string | null {
+  if (!(error instanceof ApiError)) {
+    return null
+  }
+  const value = detailRecord(error)?.helper_code
+  return typeof value === "string" ? value : null
+}
+
 /** 契约里校验失败把 probe 的 stderr 尾巴放在 error.detail.stderr_tail。 */
 export function configStderrTail(error: unknown): string | null {
   if (!(error instanceof ApiError)) {
@@ -176,9 +191,24 @@ export function isHelperUnsupported(error: unknown): boolean {
 }
 
 export function isRevisionConflict(error: unknown): boolean {
+  // 只认这两个信号：以前按 status===409 判断，会把 helper 的 apply_busy
+  // （同样映射成 409）误报成“活动版本已变化”。
   return (
     error instanceof ApiError &&
-    (error.code === "revision_conflict" || error.status === 409)
+    (error.code === "revision_conflict" ||
+      helperCode(error) === "revision_conflict")
+  )
+}
+
+/**
+ * helper 同一时间只允许一个 apply/rollback：BFF 把它映射成
+ * `409 helper_error` + `detail.helper_code="apply_busy"`。语义是可重试，
+ * 不是版本冲突，页面要给单独的提示。
+ */
+export function isApplyBusy(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.code === "apply_busy" || helperCode(error) === "apply_busy")
   )
 }
 

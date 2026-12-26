@@ -2,7 +2,14 @@ import { vi } from "vitest"
 
 export interface MockRoute {
   status?: number
-  body: unknown
+  body?: unknown
+  /**
+   * 原样返回的响应正文（测非 JSON / 畸形 JSON 时用）：给了就不再 JSON.stringify。
+   * 不传 `body` 也不传 `rawBody` 时返回空正文，用来测 2xx 空响应。
+   */
+  rawBody?: string
+  /** 覆盖响应头的 Content-Type；`null` 表示不带这个头。 */
+  contentType?: string | null
 }
 
 type MockRouteValue =
@@ -33,10 +40,18 @@ export function mockFetch(routes: Record<string, MockRouteValue>) {
       }
 
       const result = typeof route === "function" ? route(path, init) : route
-      return new Response(JSON.stringify(result.body), {
-        status: result.status ?? 200,
-        headers: { "Content-Type": "application/json" },
-      })
+      const headers = new Headers()
+      // 默认与真实 BFF（FastAPI JSONResponse）一致；`null` 用来模拟网关丢了头。
+      const contentType =
+        result.contentType === undefined ? "application/json" : result.contentType
+      if (contentType !== null) {
+        headers.set("Content-Type", contentType)
+      }
+
+      return new Response(
+        result.rawBody === undefined ? JSON.stringify(result.body) : result.rawBody,
+        { status: result.status ?? 200, headers }
+      )
     }
   )
 

@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/card"
 import {
   Empty,
+  EmptyContent,
   EmptyDescription,
   EmptyHeader,
   EmptyTitle,
@@ -256,17 +257,6 @@ export function LogsPage() {
         </CardContent>
       </Card>
 
-      {unavailable ? (
-        <Alert variant="destructive">
-          <ScrollTextIcon />
-          <AlertTitle>journald 不可用</AlertTitle>
-          <AlertDescription>
-            {errorMessage(logsQuery.error)}。确认 probe-ui 已加入
-            systemd-journal 组，且宿主使用 systemd。
-          </AlertDescription>
-        </Alert>
-      ) : null}
-
       <Card>
         <CardHeader>
           <CardTitle>日志条目</CardTitle>
@@ -284,7 +274,17 @@ export function LogsPage() {
                 <Skeleton key={index} className="h-9 w-full" />
               ))}
             </div>
-          ) : logsQuery.isError && !unavailable ? (
+          ) : unavailable ? (
+            // journald 不可用是独立状态：不能再落到“没有匹配的日志”空态。
+            <Alert variant="destructive">
+              <ScrollTextIcon />
+              <AlertTitle>journald 不可用</AlertTitle>
+              <AlertDescription>
+                {errorMessage(logsQuery.error)}。确认 probe-ui 已加入
+                systemd-journal 组，且宿主使用 systemd。
+              </AlertDescription>
+            </Alert>
+          ) : logsQuery.isError ? (
             <Empty className="border-0">
               <EmptyHeader>
                 <EmptyTitle>日志加载失败</EmptyTitle>
@@ -292,6 +292,14 @@ export function LogsPage() {
                   {errorMessage(logsQuery.error)}
                 </EmptyDescription>
               </EmptyHeader>
+              <EmptyContent>
+                <Button
+                  variant="outline"
+                  onClick={() => void logsQuery.refetch()}
+                >
+                  重试
+                </Button>
+              </EmptyContent>
             </Empty>
           ) : entries.length === 0 ? (
             <Empty className="border-0">

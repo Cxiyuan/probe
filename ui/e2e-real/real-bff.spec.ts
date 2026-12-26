@@ -2,7 +2,8 @@ import { expect, test } from "@playwright/test"
 import type { Page, Response } from "@playwright/test"
 
 // 真实 BFF 覆盖：真实口令登录（HttpOnly Cookie + CSRF）、概览离线态、
-// 配置草稿真实写入、apply 在无 root helper 时 503、登出后会话失效。
+// 配置草稿真实写入、apply 在 revisions（active）不可得时被前端拦住且 BFF 仍回 503、
+// 登出后会话失效。
 // 全程不装 MSW、不 mock fetch —— 断言的是 BFF 的 Cookie/CSRF/错误封套契约。
 
 // 口令与 .github/workflows/ui.yml 的 MANGER_ADMIN_PASSWORD 同源；
@@ -73,10 +74,11 @@ test.describe("真实 BFF（无 probe / 无 helper）", () => {
     await captureScreen(page, "real-01-overview-offline")
   })
 
-  test("配置页保存草稿走真实 CSRF 写，apply 在无 helper 时回 503 helper_unavailable", async ({
+  test("配置页保存草稿走真实 CSRF 写，apply 在 revisions 不可得时被前端拦住、BFF 仍回 503", async ({
     page,
   }) => {
-    await login(page)
+    const loginResponse = await login(page)
+    const session = await loginResponse.json()
 
     // 每次尝试都换正文：真实 BFF 的草稿是持久化在 SQLite 的，CI 重试时库里
     // 可能已经有上一轮的草稿，内容必须变才能证明这次真的写进去了。
@@ -138,28 +140,26 @@ test.describe("真实 BFF（无 probe / 无 helper）", () => {
     await expect(page.getByText(/已保存为草稿/)).toBeVisible()
     await captureScreen(page, "real-02-config-draft-saved")
 
-    // 没有 root helper：应用草稿是真实请求 → 503 helper_unavailable → 页面提示。
-    await page.getByRole("button", { name: "应用" }).click()
-    const dialog = page.getByRole("alertdialog")
-    await expect(dialog.getByText("应用草稿？")).toBeVisible()
-    const applyResponse = page.waitForResponse(
-      (response) =>
-        response.url().endsWith(`${API}/config/apply`) &&
-        response.request().method() === "POST"
+    // 没有 root helper：GET /config/revisions 也是 503 helper_unavailable。
+    // W27 P1 #4 之后 active revision 未知时「应用」必须禁用（宁可不应用，也不
+    // 省略 expected_revision 裸跑），页面给出重试入口。
+    const applyButton = page.getByRole("button", { name: "应用" })
+    await expect(applyButton).toBeDisabled()
+    await expect(applyButton).toHaveAttribute(
+      "title",
+      "历史版本加载失败，重试后再应用"
     )
-    await dialog.getByRole("button", { name: "应用配置" }).click()
-    const applied = await applyResponse
+    await expect(page.getByText("历史版本加载失败")).toBeVisible()
+
+    // UI 门槛之外再接一次真实请求：BFF 的错误封套仍是 503 helper_unavailable。
+    const applied = await page.request.post(`${API}/config/apply`, {
+      headers: { "X-CSRF-Token": session.csrf_token },
+      data: { revision: draft.revision, restart: false },
+    })
     expect(applied.status()).toBe(503)
     const failure = await applied.json()
     expect(failure.error.code).toBe("helper_unavailable")
-
-    const feedback = page
-      .getByRole("alert")
-      .filter({ hasText: "特权 helper 未就绪" })
-    await expect(feedback).toBeVisible()
-    await expect(
-      feedback.getByText(/privileged helper is not available/)
-    ).toBeVisible()
+    expect(failure.error.message).toContain("privileged helper is not available")
     await captureScreen(page, "real-03-config-apply-503")
   })
 
