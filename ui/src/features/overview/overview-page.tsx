@@ -13,6 +13,7 @@ import { CartesianGrid, Line, LineChart, XAxis, YAxis } from "recharts"
 import { useHistoryQuery, useOverviewQuery } from "@/api/overview"
 import { errorMessage } from "@/api/client"
 import type {
+  BusinessPayload,
   EnginesPayload,
   HealthPayload,
   OverviewResponse,
@@ -53,6 +54,16 @@ import {
   formatTime,
 } from "@/lib/format"
 
+import { OverviewModules } from "./module-cards"
+import {
+  businessLabel,
+  businessNotice,
+  businessVariant,
+  normalizeBusinessState,
+  resolveBusiness,
+  resolveModules,
+} from "./overview-health"
+
 const chartConfig = {
   pps: {
     label: "包/秒",
@@ -63,6 +74,7 @@ const chartConfig = {
 /**
  * `probe.health/engines/stats/error` 在契约里还是自由 dict（`ProbeOverview` 未给这几块
  * 建模），概览页按 UI 视图读取已知字段；字段缺失仍是 undefined，展示逻辑不变。
+ * health 的 v1.5.0 子结构（business/modules）见 `api/types.ts` 的 `HealthPayload`。
  */
 function probeView<T>(value: { [key: string]: unknown } | null | undefined) {
   return (value ?? null) as T | null
@@ -80,7 +92,7 @@ function StatCard({
   icon: ComponentType<{ className?: string }>
 }) {
   return (
-    <Card>
+    <Card data-stat={label}>
       <CardHeader>
         <CardDescription className="flex items-center gap-1.5">
           <Icon className="size-3.5" />
@@ -122,7 +134,12 @@ function OverviewSkeleton() {
   )
 }
 
-function probeState(overview: OverviewResponse) {
+function probeState(stale: boolean, overview: OverviewResponse) {
+  if (stale) {
+    // 在线数据和 offline 响应不可得，但上一次成功的数据还在：徽标直接标快照，
+    // 避免把“上次成功时可达”说成现在可达。
+    return { variant: "secondary" as const, label: "离线（快照）" }
+  }
   if (!overview.probe.available) {
     return {
       variant: "destructive" as const,
@@ -133,7 +150,37 @@ function probeState(overview: OverviewResponse) {
   if (engine?.state && engine.state !== "available") {
     return { variant: "secondary" as const, label: `引擎 ${engine.state}` }
   }
-  return { variant: "outline" as const, label: "运行中" }
+  // 只表达「探针 API 可达」；业务是否在跑由顶层 business 徽标负责（Kafka C 时
+  // probe 进程仍可达，但业务是 stopped，不能在这里显示“运行中”）。
+  return { variant: "outline" as const, label: "探针可达" }
+}
+
+/** 时间 + 相对时间：「12-24 20:00:00（3 分钟前）」；两者相同时不重复。 */
+function timeWithRelative(ms: number | undefined | null): string {
+  if (ms === undefined || ms === null) {
+    return "—"
+  }
+  const absolute = formatTime(ms)
+  // formatRelative 超过 1 分钟就回落成绝对时间，重复时只显示一次。
+  const relative = formatRelative(ms)
+  return relative === absolute ? absolute : `${absolute}（${relative}）`
+}
+
+function BusinessAlert({ business }: { business: BusinessPayload }) {
+  const notice = businessNotice(business)
+  if (!notice) {
+    return null
+  }
+  return (
+    <Alert variant={notice.tone}>
+      <CircleAlertIcon />
+      <AlertTitle>{notice.title}</AlertTitle>
+      <AlertDescription>
+        {notice.detail ? `${notice.detail} · ` : ""}
+        状态自 {timeWithRelative(business.since_ms)}
+      </AlertDescription>
+    </Alert>
+  )
 }
 
 export function OverviewPage() {
@@ -151,7 +198,9 @@ export function OverviewPage() {
     )
   }
 
-  if (overviewQuery.isError) {
+  const overview = overviewQuery.data
+  // 从来没有成功拿到过 payload（首次就 5xx/网络错误）：只能给空态。
+  if (!overview) {
     return (
       <Empty className="border">
         <EmptyHeader>
@@ -172,18 +221,30 @@ export function OverviewPage() {
     )
   }
 
-  const overview = overviewQuery.data
+  // 离线保留（W26）：`retained` 由 useOverviewQuery 在 probe 不可达时打上，数据本身
+  // 是上一次成功快照；查询失败时 react-query 也会保留上一次的 data，同样算过期。
+  const stale =
+    overview.retained === true ||
+    (overviewQuery.isError && overview.probe.available)
   const health = probeView<HealthPayload>(overview.probe.health)
   const stats = probeView<StatsPayload>(overview.probe.stats)
   const probeError = probeView<ProbeErrorInfo>(overview.probe.error)
+  const business = resolveBusiness(health, stats)
+  const businessState = business ? normalizeBusinessState(business.state) : null
+  const modules = resolveModules(health, stats)
   const engineStats = stats?.engines?.[0]
-  const state = probeState(overview)
+  const state = probeState(stale, overview)
   const samples = historyQuery.data?.samples ?? []
   const chartData = samples.map((sample) => ({
     ts_ms: sample.ts_ms,
     pps: sample.captured_pps_1s,
   }))
   const lastRate = stats?.rates?.captured?.last_1s
+  const liveError = overviewQuery.isError
+    ? errorMessage(overviewQuery.error)
+    : `${probeError?.code ?? "probe_unreachable"} · ${
+        probeError?.message ?? "无法连接 probe"
+      }`
 
   return (
     <div className="flex flex-col gap-4">
@@ -194,9 +255,24 @@ export function OverviewPage() {
             探针实时状态与采样趋势 · 每 5 秒刷新
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {businessState ? (
+            <Badge
+              variant={businessVariant(businessState)}
+              title={`business.state=${businessState}${
+                business?.control_enabled === false ? " · 仅观测/未接管" : ""
+              }`}
+            >
+              {`业务 ${businessLabel(businessState)}`}
+            </Badge>
+          ) : null}
+          {business?.control_enabled === false ? (
+            <Badge variant="outline">仅观测/未接管</Badge>
+          ) : null}
           <Badge variant={state.variant}>{state.label}</Badge>
-          {overview.cached ? <Badge variant="secondary">缓存</Badge> : null}
+          {overview.cached && !stale ? (
+            <Badge variant="secondary">缓存</Badge>
+          ) : null}
           <Button
             variant="outline"
             size="sm"
@@ -211,7 +287,19 @@ export function OverviewPage() {
         </div>
       </div>
 
-      {!overview.probe.available ? (
+      {business ? <BusinessAlert business={business} /> : null}
+
+      {stale ? (
+        <Alert>
+          <CircleAlertIcon />
+          <AlertTitle>探针离线，展示上次成功数据</AlertTitle>
+          <AlertDescription>
+            {`数据过期 · 生成于 ${timeWithRelative(
+              overview.generated_at_ms
+            )} · ${liveError}。恢复后自动刷新，业务/模块/统计在恢复前保持这一份快照。`}
+          </AlertDescription>
+        </Alert>
+      ) : !overview.probe.available ? (
         <Alert variant="destructive">
           <CircleAlertIcon />
           <AlertTitle>探针 API 不可达</AlertTitle>
@@ -253,6 +341,17 @@ export function OverviewPage() {
           icon={ActivityIcon}
         />
       </div>
+
+      <section className="flex flex-col gap-3">
+        <div>
+          <h2 className="text-base font-semibold tracking-tight">模块健康</h2>
+          <p className="text-sm text-muted-foreground">
+            contract-v1.5.0 modules · 状态取自 probe 上报
+            {stale ? "（离线快照）" : ""}
+          </p>
+        </div>
+        <OverviewModules modules={modules} />
+      </section>
 
       <Card>
         <CardHeader>

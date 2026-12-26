@@ -4,6 +4,7 @@ import { setupWorker } from "msw/browser"
 import { API_PREFIX } from "@/api/contract"
 import type { MockApiPath } from "@/api/contract"
 import type {
+  BusinessPayload,
   ConfigApplyResult,
   ConfigDraft,
   ConfigRevision,
@@ -14,6 +15,7 @@ import type {
   HistoryResponse,
   LogEntry,
   LogsResponse,
+  ModulesPayload,
   OverviewResponse,
   Rule,
   RuleInput,
@@ -78,7 +80,10 @@ function sessionPayload(authenticated: boolean): SessionResponse {
   }
 }
 
-// `?mock=offline` 用来断言概览的离线态；页面 URL 在 mock 所在的浏览器上下文里可读。
+// `?mock=offline` 断言「从来没有成功数据」的离线空态；本批还新增两种模式：
+// - `?mock=business-stopped`：connector 上报 Kafka C，probe 业务已停止（业务/模块卡都要变）；
+// - `?mock=offline-after-good`：先返回成功态，置 `probe-ui-mock-probe-down=1` 后不可达，
+//   用来断言「离线保留上次成功数据 + 过期标记」。
 function pageMockMode(): string {
   if (typeof window === "undefined") {
     return ""
@@ -86,9 +91,147 @@ function pageMockMode(): string {
   return new URLSearchParams(window.location.search).get("mock") ?? ""
 }
 
-function overview(): OverviewResponse {
+// 与 `AUTH_STORAGE_KEY` 同样放 localStorage：e2e 可以在页面加载后把 mock 切成不可达，
+// 不需要刷新 URL（刷新会卸载概览页，丢掉“上次成功数据”的组件内快照）。
+const PROBE_DOWN_KEY = "probe-ui-mock-probe-down"
+
+function probeDownRequested(): boolean {
+  try {
+    return window.localStorage.getItem(PROBE_DOWN_KEY) === "1"
+  } catch {
+    return false
+  }
+}
+
+const MOCK_CONTRACT = "contract-v1.5.0"
+const MOCK_UPTIME_MS = 42_300_000
+
+/** v1.5.0 顶层 `business`：Kafka C 时 probe 业务是 stopped（不是 running）。 */
+function healthBusiness(kafkaStopped: boolean, now: number): BusinessPayload {
+  if (kafkaStopped) {
+    return {
+      state: "stopped",
+      reason: "kafka_unavailable",
+      since_ms: now - 90_000,
+      control_enabled: true,
+      last_error: null,
+    }
+  }
+  return {
+    state: "running",
+    reason: null,
+    since_ms: now - 3_600_000,
+    control_enabled: true,
+    last_error: null,
+  }
+}
+
+/**
+ * v1.5.0 顶层 `modules`：Kafka C 时 capture/flow/spool/suricata 都停，connector 报 C，
+ * kafka 派生为 unavailable（期望态），legacy `capture.state`/`flow.state` 仍固定 running。
+ */
+function healthModules(kafkaStopped: boolean, now: number): ModulesPayload {
+  const runtime = kafkaStopped ? "stopped" : "running"
+  const handoff = {
+    enabled: true,
+    dir: "/var/lib/probe/spool/handoff",
+    linked_segments: kafkaStopped ? 10 : 12,
+    pending_links: kafkaStopped ? 0 : 1,
+    errors: 0,
+    last_error: null,
+  }
+  return {
+    capture: {
+      state: "running",
+      runtime_state: runtime,
+      interface: "eth1",
+      captured: counter(12_884_901, 8_120_445_120),
+      matched: counter(11_902_441, 7_540_223_001),
+      filtered_out: counter(982_460, 580_222_119),
+      accepted: counter(11_902_441, 7_540_223_001),
+      queue_drops: counter(128, 81_920),
+      all_down_drops: counter(12, 7_680),
+    },
+    flow: {
+      state: "running",
+      runtime_state: runtime,
+      active_flows: kafkaStopped ? 0 : 4_127,
+      deny_cache_entries: kafkaStopped ? 0 : 63,
+      buffered_fragments: 0,
+      buffered_fragment_bytes: 0,
+      fragments: {
+        buffered: 0,
+        released: 1_201,
+        dropped: 4,
+        overflows: 2,
+        timeouts: 11,
+      },
+    },
+    spool: {
+      enabled: true,
+      running: !kafkaStopped,
+      state: kafkaStopped ? "stopped" : "normal",
+      degraded: false,
+      used_bytes: kafkaStopped ? 734_003_200 : 812_000_000,
+      max_bytes: 4_294_967_296,
+      segment_bytes: 67_108_864,
+      segment_count: kafkaStopped ? 10 : 12,
+      current_segment_bytes: kafkaStopped ? 0 : 12_845_056,
+      queue_depth: kafkaStopped ? 0 : 3,
+      queue_bytes: kafkaStopped ? 0 : 196_608,
+      queue_drops: 128,
+      write_errors: 0,
+      fsync_errors: 0,
+      handoff,
+    },
+    zeek: {
+      state: "available",
+      local_veth: "zeek-out",
+      peer_veth: "zeek-in",
+      available: true,
+      detail: "link up",
+      checked_at_ms: now - 1_200,
+      sent: counter(11_902_441, 7_540_223_001),
+      send_errors: counter(3, 1_920),
+      mtu_errors: counter(0, 0),
+      unavailable_drops: counter(0, 0),
+    },
+    connector: {
+      enabled: true,
+      state: kafkaStopped ? "C" : "A",
+      stale: false,
+      last_state: kafkaStopped ? "C" : "A",
+      epoch: kafkaStopped ? 8 : 7,
+      pid: 12_345,
+      updated_at_ms: now - 900,
+      age_ms: 900,
+      reason: kafkaStopped ? "kafka unavailable: metadata timeout" : null,
+      detail: kafkaStopped
+        ? "connector 状态文件 fresh=C"
+        : "connector 状态文件 fresh=A",
+    },
+    kafka: {
+      state: kafkaStopped ? "unavailable" : "available",
+      business: kafkaStopped ? "stopped" : "running",
+      derived: true,
+      source: "connector_control_state",
+      detail: "connector 期望业务态，非真实 Kafka broker 探活",
+    },
+    suricata: {
+      enabled: true,
+      state: kafkaStopped ? "stopped" : "active",
+      handoff,
+      container: "not_observed",
+      detail: kafkaStopped
+        ? "业务已停止，feed 暂停；容器不受 probe 管理"
+        : "handoff 正常，feed 活跃；容器未观测",
+    },
+  }
+}
+
+function overview(kafkaStopped = false): OverviewResponse {
   const now = Date.now()
-  const uptime = 42_300_000
+  const uptime = MOCK_UPTIME_MS
   return {
     generated_at_ms: now,
     cached: false,
@@ -105,8 +248,10 @@ function overview(): OverviewResponse {
       health: {
         status: "ok",
         version: "v1.1.2-mock",
-        contract: "contract-v1.4.0",
+        contract: MOCK_CONTRACT,
         uptime_ms: uptime,
+        business: healthBusiness(kafkaStopped, now),
+        modules: healthModules(kafkaStopped, now),
       },
       engines: {
         checked_at_ms: now,
@@ -184,6 +329,35 @@ function overview(): OverviewResponse {
   }
 }
 
+// 与 BFF 的 `_cache_is_fresh` 同语义：since 之后没有新采样、且缓存还新，就回缓存
+// （`cached=true`，`generated_at_ms` 不变）。按 mock 模式分开缓存，避免切模式串味。
+const overviewCache = new Map<string, OverviewResponse>()
+
+function overviewForRequest(request: Request): OverviewResponse {
+  const mode = pageMockMode()
+  if (mode === "offline") {
+    return offlineOverview()
+  }
+  if (mode === "offline-after-good" && probeDownRequested()) {
+    return offlineOverview()
+  }
+  const payload = overview(mode === "business-stopped")
+  const raw = new URL(request.url).searchParams.get("since_ms")
+  const since = raw === null ? null : Number(raw)
+  const cached = overviewCache.get(mode)
+  if (
+    cached &&
+    since !== null &&
+    Number.isFinite(since) &&
+    since >= cached.generated_at_ms &&
+    Date.now() - cached.generated_at_ms <= 10_000
+  ) {
+    return { ...cached, cached: true }
+  }
+  overviewCache.set(mode, payload)
+  return payload
+}
+
 function history(): HistoryResponse {
   const now = Date.now()
   const samples: StatsSample[] = []
@@ -253,7 +427,7 @@ const rules: Rule[] = [
 ]
 
 const LOG_ENTRIES: LogEntry[] = [
-  ["info", "probe.service", "probe started (contract-v1.4.0)"],
+  ["info", "probe.service", "probe started (contract-v1.5.0)"],
   ["info", "probe.service", "capture interface eth1 up, promisc on"],
   ["notice", "probe.service", "rule snapshot loaded: 3 rules"],
   ["info", "probe.service", "engine zeek available, veth zeek-out/zeek-in"],
@@ -526,10 +700,8 @@ export const worker = setupWorker(
     setAuthenticated(false)
     return HttpResponse.json(sessionPayload(false))
   }),
-  http.get(apiRoute("/overview"), () =>
-    HttpResponse.json(
-      pageMockMode() === "offline" ? offlineOverview() : overview()
-    )
+  http.get(apiRoute("/overview"), ({ request }) =>
+    HttpResponse.json(overviewForRequest(request))
   ),
   http.get(apiRoute("/stats/history"), () => {
     if (pageMockMode() === "offline") {

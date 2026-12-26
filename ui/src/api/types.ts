@@ -133,13 +133,166 @@ export interface StatsPayload {
   all_down_drops?: Counter
   rates?: { captured?: RateBucket }
   engines?: StatsEngine[]
+  /** contract-v1.5.0：与 `health.business` 同形状（旧 probe 没有这块）。 */
+  business?: BusinessPayload | null
+  /** contract-v1.5.0：与 `health.modules.connector` 同形状的控制态摘要。 */
+  connector?: ConnectorModule | null
+  /** contract-v1.5.0：与 `health.modules.kafka` 同形状的派生摘要。 */
+  kafka?: KafkaModule | null
 }
 
+// ——— probe health v1.5.0（business / modules） ———
+//
+// 契约见 `src/framework/CONTRACT-v1.5.0.md` §3。probe 是独立进程、BFF 只透传原始
+// JSON，所以这里全部按「可选 + 防御式」建模：v1.4 的 payload 没有 `business`/
+// `modules`，页面必须继续可用；缺字段一律降级为 UI 的 “—”，不伪造状态。
+
+/** 业务状态机（与 `/api/v1/stats.business` 同形状）。 */
+export type BusinessState =
+  "running" | "stopping" | "stopped" | "starting" | "unknown"
+
+/**
+ * probe 业务态（contract-v1.5.0 §3 顶层 `business`）。
+ *
+ * `state` 是业务状态机（Kafka C 时 probe 会停 capture/spool），**不是** Kafka 探活；
+ * `reason` 目前只可能是 `kafka_unavailable`；`control_enabled=false` 表示只观测、
+ * 不执行停/恢复动作。
+ */
+export interface BusinessPayload {
+  state?: BusinessState
+  reason?: string | null
+  since_ms?: number
+  control_enabled?: boolean
+  last_error?: string | null
+}
+
+/** `modules.capture`：`state` 是 legacy 固定 `running`，真实状态看 `runtime_state`。 */
+export interface CaptureModule {
+  state?: string
+  runtime_state?: string
+  interface?: string
+  captured?: Counter
+  matched?: Counter
+  filtered_out?: Counter
+  accepted?: Counter
+  queue_drops?: Counter
+  all_down_drops?: Counter
+}
+
+/** `modules.flow.fragments`：分片审计计数。 */
+export interface FlowFragments {
+  buffered?: number
+  released?: number
+  dropped?: number
+  overflows?: number
+  timeouts?: number
+}
+
+/** `modules.flow`：`state` 是 legacy 固定 `running`，真实状态看 `runtime_state`。 */
+export interface FlowModule {
+  state?: string
+  runtime_state?: string
+  active_flows?: number
+  deny_cache_entries?: number
+  buffered_fragments?: number
+  buffered_fragment_bytes?: number
+  fragments?: FlowFragments | null
+}
+
+/** spool 的 sidecar 交接计数（`modules.spool.handoff` / `modules.suricata.handoff`）。 */
+export interface SpoolHandoff {
+  enabled?: boolean
+  dir?: string
+  linked_segments?: number
+  pending_links?: number
+  errors?: number
+  last_error?: string | null
+}
+
+/** `modules.spool`：与 `/api/v1/stats.spool` 同形状（这里只取 UI 展示用的字段）。 */
+export interface SpoolModule {
+  enabled?: boolean
+  running?: boolean
+  state?: string
+  degraded?: boolean
+  used_bytes?: number
+  max_bytes?: number
+  segment_bytes?: number
+  segment_count?: number
+  current_segment_bytes?: number
+  queue_depth?: number
+  queue_bytes?: number
+  queue_drops?: number
+  write_errors?: number
+  fsync_errors?: number
+  handoff?: SpoolHandoff | null
+}
+
+/** `modules.zeek`：veth/peer 链路状态，不代表 Zeek 进程存活。 */
+export interface ZeekModule {
+  state?: string
+  local_veth?: string
+  peer_veth?: string
+  available?: boolean
+  detail?: string
+  checked_at_ms?: number
+  sent?: Counter
+  send_errors?: Counter
+  mtu_errors?: Counter
+  unavailable_drops?: Counter
+}
+
+/** `modules.suricata`：只报告 probe 可观测的数据通路事实（不管理容器、不读 EVE）。 */
+export interface SuricataModule {
+  enabled?: boolean
+  state?: string
+  handoff?: SpoolHandoff | null
+  container?: string
+  detail?: string
+}
+
+/** `modules.connector`：connector 状态文件的观测结果（`A`/`C`/`unknown`/`unavailable`）。 */
+export interface ConnectorModule {
+  enabled?: boolean
+  state?: string
+  stale?: boolean
+  last_state?: string | null
+  epoch?: number | null
+  pid?: number | null
+  updated_at_ms?: number | null
+  age_ms?: number | null
+  reason?: string | null
+  detail?: string
+}
+
+/** `modules.kafka`：connector 控制状态的**派生**值，不是真实 broker 探活。 */
+export interface KafkaModule {
+  state?: string
+  business?: string
+  derived?: boolean
+  source?: string
+  detail?: string
+}
+
+/** contract-v1.5.0 顶层 `modules`（v1.4 payload 里整块缺失）。 */
+export interface ModulesPayload {
+  capture?: CaptureModule | null
+  flow?: FlowModule | null
+  spool?: SpoolModule | null
+  zeek?: ZeekModule | null
+  suricata?: SuricataModule | null
+  connector?: ConnectorModule | null
+  kafka?: KafkaModule | null
+}
+
+/** `GET /api/v1/health`（v1.5.0 保留字段 + 新增 `business`/`modules`）。 */
 export interface HealthPayload {
   status?: string
   version?: string
   contract?: string
   uptime_ms?: number
+  business?: BusinessPayload | null
+  modules?: ModulesPayload | null
 }
 
 export interface ProbeErrorInfo {
