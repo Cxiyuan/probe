@@ -1128,7 +1128,7 @@ void test_ndpi_health_file_states() {
     const Json engines_body = parse_body(request(fixture, "GET", "/api/v1/engines"));
     CHECK_EQ(engines_body["engines"].size(), static_cast<std::size_t>(1));
     CHECK_EQ(engines_body["engines"][0]["engine"].get<std::string>(), std::string("zeek"));
-    CHECK_TRUE(engines_body["engines"][0].contains("local_veth"));
+    CHECK_TRUE(engines_body["engines"][0].contains("veth"));
     CHECK_TRUE(engines_body["engines"][0].contains("ndpi"));
     CHECK_EQ(engines_body["engines"][0]["ndpi"]["state"].get<std::string>(),
              std::string("loaded"));

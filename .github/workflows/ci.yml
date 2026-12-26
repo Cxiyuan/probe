@@ -1428,8 +1428,12 @@ jobs:
           }
           write_ndpi_health() {
             local updated_ms="$1"
-            printf '{"schema":1,"loaded":true,"plugin":"NDPI::Zeek","plugin_version":"0.2.0","ndpi_api_version":600,"ndpi_revision":"ci-rev","license_tier":"not_for_profit_lgpl","pid":12345,"boot_id":"%s","updated_monotonic_ms":%s}\n' \
-              "${boot_id}" "${updated_ms}" | install_ndpi_health
+            jq -cn --arg boot_id "${boot_id}" --argjson updated_ms "${updated_ms}" '
+              {schema: 1, loaded: true, plugin: "NDPI::Zeek",
+               plugin_version: "0.2.0", ndpi_api_version: 600,
+               ndpi_revision: "ci-rev", license_tier: "not_for_profit_lgpl",
+               pid: 12345, boot_id: $boot_id,
+               updated_monotonic_ms: $updated_ms}' | install_ndpi_health
           }
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
           jq -e '

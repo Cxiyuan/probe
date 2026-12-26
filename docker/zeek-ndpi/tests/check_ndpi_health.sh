@@ -25,7 +25,7 @@ rm -f "${health_file}"
 python3 "${script_dir}/make_m1_pcap.py" "${out}"
 
 run_zeek() {
-    zeek -C -r "${out}/m1.pcap" /opt/zeek-ndpi/scripts/main.zeek "$@"
+    zeek -C -r "${out}/m1.pcap" /opt/zeek-ndpi/scripts/main.zeek
 }
 
 assert_health_fields() {
@@ -70,20 +70,18 @@ fi
 # PROBE_NDPI_HEALTH_FILE 覆盖路径。
 mkdir -p "${out}/override"
 cd "${out}/override"
-(
-    export PROBE_NDPI_HEALTH_FILE="${out}/custom-health.json"
-    run_zeek >zeek.log 2>&1
-)
+export PROBE_NDPI_HEALTH_FILE="${out}/custom-health.json"
+run_zeek >zeek.log 2>&1
+unset PROBE_NDPI_HEALTH_FILE
 assert_health_fields "${out}/custom-health.json"
 
 # 显式空值关闭写出：默认路径不得被重新创建。
 rm -f "${health_file}"
 mkdir -p "${out}/disabled"
 cd "${out}/disabled"
-(
-    export PROBE_NDPI_HEALTH_FILE=
-    run_zeek >zeek.log 2>&1
-)
+export PROBE_NDPI_HEALTH_FILE=
+run_zeek >zeek.log 2>&1
+unset PROBE_NDPI_HEALTH_FILE
 if [ -e "${health_file}" ]; then
     echo "empty PROBE_NDPI_HEALTH_FILE must disable health writes" >&2
     exit 1

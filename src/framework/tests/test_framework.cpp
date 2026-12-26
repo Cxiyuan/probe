@@ -1383,6 +1383,18 @@ void test_ndpi_health_config() {
     probe::AppConfig config;
     std::string error;
 
+    // --check-config 不读取健康文件、不创建 store 目录（无副作用）。
+    // 必须在任何 load() 之前断言：load_config 会创建 db_path 所在目录。
+    const auto check_path = write_temp_config(
+        "probe-ndpi-check.json",
+        R"json({"capture":{"interface":"any"},"ndpi":{"health_file":"/nonexistent/ndpi-health.json"}})json");
+    error.clear();
+    CHECK(probe::check_config_file(check_path.string(), error));
+    CHECK(error.empty());
+    CHECK(!std::filesystem::exists("/nonexistent/ndpi-health.json"));
+    CHECK(!std::filesystem::exists(data_dir));
+    std::filesystem::remove(check_path);
+
     // 旧配置（没有 ndpi 段）必须能启动：默认开启观测，缺失文件只让健康降级。
     CHECK(load("probe-ndpi-defaults.json",
                R"json({"capture":{"interface":"any"}})json", config, error));
@@ -1449,17 +1461,6 @@ void test_ndpi_health_config() {
     CHECK(!load("probe-ndpi-empty.json",
                 R"json({"ndpi":{"enabled":true,"health_file":""}})json", config, error));
     CHECK(!error.empty());
-
-    // --check-config 不读取健康文件、不创建 store 目录（无副作用）。
-    const auto check_path = write_temp_config(
-        "probe-ndpi-check.json",
-        R"json({"capture":{"interface":"any"},"ndpi":{"health_file":"/nonexistent/ndpi-health.json"}})json");
-    error.clear();
-    CHECK(probe::check_config_file(check_path.string(), error));
-    CHECK(error.empty());
-    CHECK(!std::filesystem::exists("/nonexistent/ndpi-health.json"));
-    CHECK(!std::filesystem::exists(data_dir));
-    std::filesystem::remove(check_path);
 
     // 序列化包含新段（默认值与覆盖值都要出现）。
     probe::AppConfig serialized;
