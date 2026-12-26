@@ -1117,3 +1117,22 @@ def test_non_redacted_token_is_still_accepted(
     assert fake_helper.params_of("config.apply") == [
         {"content": draft["content"], "restart": False}
     ]
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["not json at all", "[1, 2]", '"plain text"'],
+    ids=["not-json", "json-list", "json-string"],
+)
+def test_validate_leaves_non_object_json_to_probe(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper, content: str
+) -> None:
+    """脱敏检查只针对 JSON 对象：非对象/非 JSON 原样送 probe，由 probe 判内容。"""
+
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"content": content},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 200, response.text
+    assert fake_helper.params_of("config.validate_content") == [{"content": content}]
