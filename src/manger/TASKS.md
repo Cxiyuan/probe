@@ -75,7 +75,8 @@
 - [x] T-24 登录/改口令失败记录落 `login_failures`，重启后仍在滑窗内的失败继续生效；
       登录成功或改口令验证通过会同时清掉内存桶与库记录。
 - [x] T-25 `ProbeClient` 并发上限（默认 4，`MANGER_PROBE_MAX_CONCURRENCY`）+ 响应体上限
-      （`MANGER_MAX_UPSTREAM_BODY`，超出标记 `truncated`）；白名单改为逐条
+      （`MANGER_MAX_UPSTREAM_BODY`；超出被截断，或声明 JSON 却解析不出 →
+      `502 probe_invalid_response`，W28 QA 改为不再降级成 `raw`）；白名单改为逐条
       `(method, path)` 登记并拒绝 `..`、`//`、`?`、`#`、`%`。
 - [x] T-26 覆盖率：新增 probe 客户端、持久化、维护、写请求门禁用例；
       146 个测试、总覆盖率 89.77%（门禁 65%），run 51606170874。
@@ -389,6 +390,9 @@
       `draft_not_found`(404)、`invalid_draft`(400)；helper 的 `invalid_params` 映射到现有
       `invalid_argument`(400)，detail 保留 `helper_code`/`helper_message`。
       `invalid_since` 同时覆盖 `/logs?since=` 字符串与 `/overview?since_ms=` 整数。
+      W28 QA 新增：`probe_invalid_response`（502，probe 回 200 但正文被 BFF 上限截断，
+      或声明 `application/json` 却解析不出 JSON）、`stream_expired`（SSE 流到最大
+      生命周期 30min，作为 `event: error` 帧的 code 后关闭，重连即可）。
 - [x] T-52 离线态约定：`overview.probe.available=false` 时 UI 保留上次成功数据并打标记
       （见 FEATURES「UI 消费约定」）。
 

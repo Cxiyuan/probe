@@ -42,9 +42,9 @@
 | F-06 | 登录失败限速（5 次 / 300s） | BFF | `POST /auth/login` | 内存滑窗 | 已实现 |
 | F-07 | 探针状态透传 | BFF | `GET /stats`、`GET /engines` | probe `/api/v1/stats`、`/engines` | 已实现 |
 | F-08 | 概览聚合与探针离线降级 | BFF | `GET /overview` | probe health/engines/stats + `/proc` + `systemctl show` | 已实现 |
-| F-09 | stats 采样环形缓冲与历史查询 | BFF | `GET /stats/history?window=` | 采样协程（默认 5s） | 已实现 |
+| F-09 | stats 采样环形缓冲与历史查询（超 5000 条等距降采样并回 `sampled`/`stride`） | BFF | `GET /stats/history?window=` | 采样协程（默认 5s） | 已实现 |
 | F-10 | 规则列表/单条/新增/更新/删除/批量删除 | BFF 透传 | `/api/ui/v1/rules*` | probe `/api/v1/filters*` | 已实现 |
-| F-11 | 规则导出 / 导入（含 `dry_run`） | BFF | `GET /rules/export`、`POST /rules/import` | 逐条调用 probe | 已实现 |
+| F-11 | 规则导出 / 导入（含 `dry_run`；试运行只验形状 → `validation="shape_only"`） | BFF | `GET /rules/export`、`POST /rules/import` | 逐条调用 probe | 已实现 |
 | F-12 | 运行日志读取（journald） | BFF | `GET /logs` | `journalctl --output=json` | 已实现 |
 | F-13 | 进程 / 服务状态只读 | BFF | `GET /system` | `/proc/<pid>/stat`、`systemctl show` | 已实现 |
 | F-14 | 统一错误封套与上游错误透传 | BFF | 所有端点 | — | 已实现 |
@@ -56,7 +56,7 @@
 | F-1A | 管理口令修改 + 全量吊销旧会话 | BFF | `POST /settings/password` | scrypt 哈希 + `sessions` 表 | 已实现 |
 | F-1B | 日志关键字过滤（纯子串，大小写不敏感，1..128 字符） | BFF | `GET /logs?q=` | journald | 已实现 |
 | F-1C | 概览增量轮询（`since_ms` 后无新采样则回缓存，不敲 probe） | BFF | `GET /overview?since_ms=` | 进程内聚合缓存 | 已实现 |
-| F-1D | stats 采样落库与 24h 保留（历史查询优先读库） | BFF | `GET /stats/history` | `stats_samples` 表 | 已实现 |
+| F-1D | stats 采样落库与 24h 保留（历史查询优先读库；窗口超上限时明确降采样） | BFF | `GET /stats/history` | `stats_samples` 表 | 已实现 |
 | F-1E | 登录/改口令失败记录持久化（重启不清零，成功即清） | BFF | `POST /auth/login`、`POST /settings/password` | `login_failures` 表 | 已实现 |
 | F-1F | probe 调用并发上限 + 响应体上限 + 逐条路径白名单 | BFF | 所有 probe 调用 | 配置 | 已实现 |
 | F-1G | 写请求 JSON/Origin 门禁、未预期异常统一封套 | BFF | 所有写端点 | — | 已实现 |
@@ -123,9 +123,10 @@
 - `actor`：请求进入时已有会话 → 管理员用户名；否则 `anonymous`；登录/bootstrap 在本请求里
   才建立会话，成功时按刚认证成功的管理员记；logout 在删会话行之前取 actor。
 - `result`：2xx/3xx → `ok`；401/403 → `denied`；其余 4xx → `failed`；5xx → `error`。
-- 动作名（按 方法+路径 映射）：固定路径要求 **方法 + 路径全等**；`/rules/{id}` 与
-  `/config/revisions/{rev}/rollback` 用 `[^/]+` 的受限正则 `fullmatch` 整段匹配
-  （只吃一段）。**其它一律不审计**，没有 `http.<method>` 兜底：
+- 动作名（按 方法+路径 映射）：固定路径要求 **方法 + 路径全等**；`/rules/{id}`（只吃
+  `[0-9]+`，与路由的 `rule_id: int` 对齐）与 `/config/revisions/{rev}/rollback`（只吃
+  `[0-9a-f]{64}`，与路由的 revision 校验对齐）用受限正则 `fullmatch` 整段匹配。
+  **其它一律不审计**，没有 `http.<method>` 兜底：
 
   | 方法 | 路径 | action |
   | --- | --- | --- |
@@ -144,9 +145,10 @@
   | POST | `/settings/password` | `settings.password` |
   | POST | `/engines/zeek/check` | `engines.check` |
 
-  未登记写路径**不落库**：`PUT /rules/7/extra`、`POST /config/revisions/x`（缺
-  `/rollback`）、`POST /config/revisions/x/rollback/extra`、方法不对的 `DELETE /rules`
-  等 404/405 都不写审计（否则本机进程可用 404/415 请求灌满 90 天表）。
+  未登记写路径**不落库**：`PUT /rules/7/extra`、`PUT /rules/foo`（非数字 id）、
+  `POST /config/revisions/foo/rollback`（非 64 位小写 hex）、`POST /config/revisions/x`
+  （缺 `/rollback`）、`POST /config/revisions/x/rollback/extra`、方法不对的 `DELETE /rules`
+  等 400/404/405 都不写审计（否则本机进程可用 400/404/415 请求灌满 90 天表）。
 
 - **写失败不影响原请求**：actor 解析与落库都有兜底，`append_audit` 抛错只记 `warning`，
   响应状态码与响应体保持原样（不能因为审计把 200 变 500、把 403 吞掉）。
@@ -178,6 +180,15 @@
 会话反复刷新日志页也不会把跟随进程堆起来。名额在启动失败/意外异常/流结束/客户端断开
 时都会归还；`GET /settings` 的 `logs.stream_max` 与 `logs.active_streams` 是同一份口径
 （配置上限 + 当前占用），UI 可据此决定是否还允许再开一条流。
+
+会话生命周期（QA P2）：建流时的鉴权只管一次不够，流内还有两道闸门：
+
+- **按心跳周期复查会话**（`SESSION_RECHECK_S = 60s`）：改口令会吊销全部会话，旧流
+  最迟 60s 内发 `event: error`（`code="unauthenticated"`）并关闭，不再继续向已登出的
+  浏览器推日志；会话查库失败按失效处理（fail-closed）。
+- **最大生命周期**（`MAX_STREAM_LIFETIME_S = 30min`）：到期发 `event: error`
+  （`code="stream_expired"`）再关闭，客户端重连即续看（`EventSource` 默认就会重连，
+  未登录时重连拿到 `401`）。
 
 ### P1 配置写路径（root helper v2，BFF 已接入）
 
@@ -223,14 +234,17 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
   请求体必须是 `application/json`（否则 415）；`Content-Length` 非 `0` 或
   `Transfer-Encoding: chunked` 都算「有正文」，chunked 写请求同样必须带 JSON 头。
 - 离线态：探针不可达时 `GET /overview` 仍是 200，`probe.available=false`、
-  `probe.error.code` 为 `probe_unreachable` / `probe_timeout`。UI **保留上次成功数据**，
+  `probe.error.code` 为 `probe_unreachable` / `probe_timeout` / `probe_invalid_response`
+  （后者= probe 回了 200 但正文被截断或不是合法 JSON：**不可信**，不是「数据为空」）。
+  UI **保留上次成功数据**，
   打「离线/过期标记」（不清空页面、不跳错误页）；恢复后下一次轮询自动回在线。
   同一条规则适用于 `/version`：probe/helper 任一侧掉线仍 200，按 `probe.reachable`
   与 `helper.available` 显示降级，不要把整个页面当错误页。
 - 增量轮询：把上次响应的 `generated_at_ms` 作为 `since_ms`；返回 `cached=true` 时
   直接复用上次渲染，不要用新的时间戳覆盖基准。
 - 历史图：`GET /stats/history?window=15m` 的 `source` 指出数据来自 `sqlite` 还是
-  `memory`；`limit`/`window` 不得当作分页游标。
+  `memory`；`count` 是**返回条数**，`sampled=true` 时 `stride=ceil(n/5000)` 表示这是窗口内
+  `n` 条样本的等距子集（含首尾），UI 要画「抽样」标记；`limit`/`window` 不得当作分页游标。
 - 日志：`limit` 是过滤前的抓取上限，带 `q` 时返回条数可以更少；
   `limit` 也有上限（默认 500）。
 - 设置页：只按 `capabilities` 渲染；`available=false` 的项显示 `requires` 文案，
@@ -246,6 +260,17 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
     只有「省略字段」两代都接受（详见 `ACCEPTANCE.md` AC-84）。
   - `502 helper_error` 且 `error.detail.applied=true` 表示**配置已落盘、仅重启失败**，
     不要提示“未写入”；`501 helper_unsupported` 表示 helper 的 apply/restart 开关关闭。
+
+## 规则导入 / 导出口径（W28 QA）
+
+- `GET /rules` 与 `GET /rules/export` 都要求 probe 的 `rules` 是**数组**：不是数组
+  （对象/字符串/null/缺字段）一律 `502 probe_invalid_response`，
+  `error.detail={"upstream_field":"rules","expected":"list"}`。导出不再用 `count=0`
+  兜底——那会让用户以为规则被清空了。
+- `POST /rules/import` 的 `dry_run=true` **只**跑 BFF 的形状校验（字段白名单/`dst_port`
+  类型），不调 probe：响应带 `validation="shape_only"`，逐条 `{"index","ok","shape_ok"}`。
+  `ok` 保持原义以兼容现有 UI，但它**不**代表 probe 的语义校验会放行（`proto` 白名单等
+  只有真导入时由 probe 判定）。真导入响应不带 `validation`/`shape_ok`。
 
 ## 与 probe 主线的顺序关系
 
