@@ -42,8 +42,15 @@ test.describe("审计闭环", () => {
     ).toBeVisible()
     await captureScreen(page, "09-audit-filtered")
 
-    // 重置回到全部结果。
+    // 重置回到默认筛选：同一 queryKey 上已经加载过 3 页（120 条），
+    // react-query 直接复用缓存，因此回到全部结果而不是只剩 denied。
     await page.getByRole("button", { name: "重置" }).click()
-    await expect(rows).toHaveCount(50)
+    await expect(rows).toHaveCount(120)
+    await expect(
+      page.locator("tbody").getByText("denied", { exact: true }).first()
+    ).toBeVisible()
+    await expect(
+      page.locator("tbody").getByText("ok", { exact: true }).first()
+    ).toBeVisible()
   })
 })
