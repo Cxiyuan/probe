@@ -136,6 +136,64 @@ def test_read_frame_accepts_exact_limit() -> None:
     assert read_frame(recv, max_bytes=8) == body
 
 
+def test_read_frame_budget_is_per_frame_not_per_chunk() -> None:
+    """慢速分片（每个字节都在“单次超时”内）也必须在总预算内失败（QA S4）。"""
+
+    clock = {"now": 0.0}
+
+    def mono() -> float:
+        return clock["now"]
+
+    chunks = [bytes([byte]) for byte in b'{"id":"a","action":"ping"}\n']
+
+    def recv(_size: int) -> bytes:
+        # 每次 recv 只花 0.3s：单次看都小于 1.0s 的预算，但整帧永远读不完。
+        clock["now"] += 0.3
+        return chunks.pop(0)
+
+    with pytest.raises(TimeoutError):
+        read_frame(recv, timeout_s=1.0, mono=mono)
+
+    # 预算是 1.0s：4 次 recv（1.2s）之内必须已经放弃，而不是一直读下去。
+    assert clock["now"] <= 1.5
+    assert chunks, "the deadline must fire before the frame is complete"
+
+
+def test_read_frame_hands_the_remaining_budget_to_the_socket() -> None:
+    clock = {"now": 0.0}
+    observed: list[float] = []
+    chunks = [b'{"id":"a"', b',"action":"ping"}', b"\n"]
+
+    def mono() -> float:
+        return clock["now"]
+
+    def prepare(remaining: float) -> None:
+        observed.append(remaining)
+        # 每次 recv 实际用了 0.25s（prepare → recv 之间）。
+        clock["now"] += 0.25
+
+    def recv(_size: int) -> bytes:
+        return chunks.pop(0)
+
+    frame_bytes = read_frame(recv, timeout_s=2.0, prepare=prepare, mono=mono)
+    assert frame_bytes == b'{"id":"a","action":"ping"}'
+    assert observed == pytest.approx([2.0, 1.75, 1.5])
+
+
+def test_read_frame_without_a_timeout_never_prepares_the_socket() -> None:
+    calls: list[float] = []
+    chunks = [b"abc", b"\n"]
+
+    def prepare(remaining: float) -> None:
+        calls.append(remaining)
+
+    def recv(_size: int) -> bytes:
+        return chunks.pop(0)
+
+    assert read_frame(recv, prepare=prepare) == b"abc"
+    assert calls == []
+
+
 def test_ok_response_envelope() -> None:
     response = ok_response("a1", {"pong": True})
     payload = json.loads(encode_response(response))

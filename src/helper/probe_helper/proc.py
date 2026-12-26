@@ -18,10 +18,17 @@ from .errors import UpstreamFailedError, UpstreamTimeoutError
 # 子进程输出的回传上限：只回尾部，避免把整份配置/日志塞进 64 KiB 帧。
 STDERR_TAIL_CHARS: Final = 4096
 # stderr 里只要出现这些词，整行都不回传：probe 经常把配置值原样打出来。
+# 凭证类关键词覆盖 HTTP 头/会话/身份：`Authorization: Bearer ...`、`Cookie: ...`、
+# `credential`、`session`（QA P3：token/secret/password 不够，probe 也会回显整个请求头）。
 _SECRET_LINE_PATTERN: Final = re.compile(
-    r"token|secret|password|api[_-]?key", re.IGNORECASE
+    r"token|secret|password|passwd|api[_-]?key|authorization|bearer|cookie"
+    r"|credential|session",
+    re.IGNORECASE,
 )
-_REDACTED_LINE: Final = "[redacted: line matched token/secret/password/api_key]"
+_REDACTED_LINE: Final = (
+    "[redacted: line matched token/secret/password/api_key/authorization/bearer"
+    "/cookie/credential/session]"
+)
 # 单进程环境白名单；helper 是 root，不能把整套环境透给子进程。
 _SUBPROCESS_PATH: Final = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _ENV_ALLOWLIST: Final = ("PROBE_API_TOKEN",)

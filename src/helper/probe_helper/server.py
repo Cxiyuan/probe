@@ -2,6 +2,10 @@
 
 刻意不用线程池/多进程：helper 只服务本机的 BFF 和运维，串行处理让“同时只
 有一个特权动作在跑”成为结构事实，也避免为并发引入锁和竞态。
+
+读帧用**整帧总预算**（``settings.request_timeout_s``），不是每次 ``recv`` 的
+单次超时：慢速分片（每 < timeout 发 1 字节）无法把连接拖成永久半开，超时后回
+408 并关闭连接（QA S4）。
 """
 
 from __future__ import annotations
@@ -205,8 +209,14 @@ class Server:
 
         request: Request | None = None
         try:
-            conn.settimeout(self._settings.request_timeout_s)
-            frame = read_frame(conn.recv, max_bytes=self._settings.max_frame_bytes)
+            # 整帧总预算（不是每次 recv 的单次超时）：read_frame 在每次读之前把
+            # 剩余预算交给 socket，慢速分片无法把连接拖成“永久半开”（QA S4）。
+            frame = read_frame(
+                conn.recv,
+                max_bytes=self._settings.max_frame_bytes,
+                timeout_s=self._settings.request_timeout_s,
+                prepare=conn.settimeout,
+            )
             request = parse_request(frame, max_bytes=self._settings.max_frame_bytes)
             result = self._actions.invoke(request.action, request.params)
             response = ok_response(request.id, result)
@@ -227,6 +237,7 @@ class Server:
             )
             response = error_response(request.id if request else None, exc.code, exc.message)
         except TimeoutError:
+            # 预算耗尽（或单次 recv 超时）：回 408 后由 with 块关闭连接，不留半开。
             LOG.warning("peer_uid=%d status=408 code=%s", credentials.uid, REQUEST_TIMEOUT)
             response = error_response(None, REQUEST_TIMEOUT, "timed out while reading the frame")
         except OSError as exc:

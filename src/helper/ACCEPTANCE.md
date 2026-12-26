@@ -10,6 +10,14 @@
 > 安全前提：`verify-helper.sh` 只以 root 在验收机本地运行。默认**只读**；
 > `config.apply` 与 `system.restart_probe` 必须显式传 `--apply-test` /
 > `--restart-test`，并在终端二次输入确认词（`--yes` 仅用于一次性验收机）。
+>
+> helper 二进制默认**必须**存在且可执行（`--helper-bin` 或
+> `/opt/probe-helper/venv/bin/probe-helper`）：缺失直接 FAIL，不再“warn 后跳过”。
+> 只验 socket 的排障场景用显式 `--skip-helper-check`，它会输出 SKIP 原因，且
+> **不能**作为交付验收（HA-01/HA-05/HA-27 未覆盖）。
+>
+> 只有 helper 回 `ok=true` 才算通过；脚本**绝不**绕过 helper 直接
+> `systemctl restart probe.service` 来凑一个 PASS。
 
 ## 1. 一键执行
 
@@ -19,10 +27,13 @@
 sudo /opt/probe-helper/deploy/verify-helper.sh
 ```
 
-覆盖：systemd 单元与加固、socket 文件与权限、配置/备份目录 chown、
+覆盖：`helper --check`（缺失即 FAIL）、systemd 单元与**合并后的生效加固属性**
+（`systemctl show`：`NoNewPrivileges`/`ProtectSystem`/`PrivateTmp`/`ProtectHome`/
+`RestrictAddressFamilies`/`CapabilityBoundingSet`/`SystemCallFilter`/`ReadWritePaths` 等，
+含 drop-in 覆盖；缺失/放宽都 FAIL）、socket 文件与权限、配置/备份目录 chown、
 `ping`（probe-ui 与未授权身份）、`config.validate`（合法与越界路径）、
 `config.validate_content`（加固下的 `probe --check-config`）、`config.revisions`
-（active 与 `sha256sum`）、`helper --check`、journal 提示性扫描。
+（active 与 `sha256sum`）、journal 提示性扫描。
 **不调用** `config.apply` / `system.restart_probe`。
 
 ### 1.2 完整验收（仅一次性验收机）
@@ -33,15 +44,18 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test
 
 脚本会：
 
-1. 把当前配置备份到 `/var/tmp/probe-helper-accept/apply-<UTC 时间>.xxxx/probe.json`
-   （目录 0700，`cp -a` 保留属主/权限），并打印回滚命令；
+1. 把当前配置备份到 `/var/tmp/probe-helper-accept.<随机>/probe.json`：目录由
+   `mktemp -d` 在已验证的根（默认 `/var/tmp`，或 `VERIFY_BACKUP_ROOT`，realpath 必须
+   落在 `/var/tmp|/tmp` 内）下现建，随后校验 **0700 / 属主=root / 非符号链接**；
+   备份文件 realpath 必须仍在该私有目录内（`cp -a` 保留属主/权限），并打印回滚命令；
 2. 用**同样的内容**调 `config.apply`（`restart=false`），校验返回的
    `revision` / `previous_revision` / `backup`、磁盘字节与 `revisions` 列表
    ——语义不变，只新增一条内容相同的 revision；
 3. 经 `system.restart_probe` 重启 `probe.service`，然后本机 curl
-   `http://127.0.0.1:<api.port>/api/v1/health` 直到 200 且 `status=ok`；
-   helper 返回 `unsupported`（`HELPER_ALLOW_RESTART=0`）时改用
-   `systemctl restart probe.service` 并给出 WARN。
+   `http://<api.host>:<api.port>/api/v1/health` 直到 200 且 `status=ok`；
+   **只有 helper 回 `ok=true` 才算 PASS**。`HELPER_ALLOW_RESTART=0` 或 helper 返回
+   `unsupported` 时输出 **SKIP**（不代跑 `systemctl restart`，那不是 helper 的验收）；
+   地址从配置推导失败时直接 FAIL（不再静默回退 `:8787`），显式 `--api-url` 可覆盖且会被校验。
 
 非交互自动化（一次性机）加 `--yes`：
 
@@ -60,10 +74,11 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 | `--probe-bin PATH` | `/usr/local/bin/probe` | probe 二进制期望路径 |
 | `--config PATH` | `/xbits/etc/probe.json` | `config.validate*` 的目标 |
 | `--config-group GROUP` | env 文件 `HELPER_CONFIG_GROUP` / `probe` | 配置文件的属组期望 |
-| `--helper-bin PATH` | `/opt/probe-helper/venv/bin/probe-helper` | helper 可执行文件 |
+| `--helper-bin PATH` | `/opt/probe-helper/venv/bin/probe-helper` | helper 可执行文件（不可执行即 FAIL） |
+| `--skip-helper-check` | 关 | 显式跳过 `helper --check`（只验 socket/依赖，输出 SKIP 原因；不能当交付验收） |
 | `--env-file PATH` | `/etc/probe-helper/env` | systemd EnvironmentFile（可不存在） |
 | `--unit-file PATH` | 自动探测 `/opt/probe-helper/deploy/probe-helper.service` | 与线上单元比对的副本 |
-| `--api-url URL` | 从配置的 `api.host`/`api.port` 推导 | health 基地址 |
+| `--api-url URL` | 从配置的 `api.host`/`api.port` 推导（推导失败即 FAIL） | health 基地址，唯一显式覆盖入口，必须是 `http(s)://host[:port]` |
 | `--token-file PATH` | `PROBE_API_TOKEN` / env 文件 | probe Bearer token（不进 argv） |
 | `--apply-test` | 关 | 执行写路径验收（会写配置） |
 | `--restart-test` | 关 | 执行重启 + health 验收 |
@@ -73,7 +88,9 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 ### 1.4 输出与退出码
 
 - `[PASS]`：通过；`[FAIL]`：硬失败；`[WARN]`：需人工复核但不判失败；
-  `[SKIP]`：未启用/环境不满足（例如未传 `--apply-test`、没有 `nobody` 用户）。
+  `[SKIP]`：未启用/环境不满足（例如未传 `--apply-test`、没有 `nobody` 用户、
+  `HELPER_ALLOW_RESTART=0`、或传了 `--skip-helper-check`）——**SKIP 不等于通过**，
+  验收记录里必须写清跳过了哪一条。
 - 退出码：`0` 无 FAIL；`1` 至少一个 FAIL（末尾汇总失败项）；`2` 用法/前置条件错误
   （非 root、缺命令、socket 路径非绝对路径等）。
 - 脚本只读 `/etc/probe-helper/env`（按 `KEY=VALUE` 解析，不 `source`），
@@ -88,7 +105,7 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
-| HA-01 | `helper --check` 退出 0：socket 路径、`config.target=/xbits/etc/probe.json`、`probe.bin` 可执行、`HELPER_CONFIG_GROUP` 与 `HELPER_ALLOWED_UID/GID` 可解析、9 个动作全部登记（含 `version`/`upgrade.probe`）、`apply_enabled`/`restart_enabled`/`upgrade_enabled` 与 `upgrade.updates_dir` 有值 | 脚本 section `0` |
+| HA-01 | helper 二进制存在且可执行（缺失/不可执行 → FAIL，不再 warn 后跳过）；`helper --check` 退出 0：socket 路径、`config.target=/xbits/etc/probe.json`、`probe.bin` 可执行、`HELPER_CONFIG_GROUP` 与 `HELPER_ALLOWED_UID/GID` 可解析、9 个动作全部登记（含 `version`/`upgrade.probe`）、`apply_enabled`/`restart_enabled`/`upgrade_enabled` 与 `upgrade.updates_dir` 有值。显式 `--skip-helper-check` 时整段 SKIP（打印原因），不得据此判“验收通过” | 脚本 section `0` |
 | HA-02 | 非法部署参数必须让 `--check` 退出 2（组名不存在、probe 不存在、相对 socket、restart=1 但无 systemctl） | 既有 `tests/test_check.py` + CI `Config smoke` |
 | HA-03 | 危险动作默认关闭：不带 `--apply-test`/`--restart-test` 时脚本不发出 `config.apply` / `system.restart_probe` | 人工审查脚本代码（默认分支） |
 
@@ -97,8 +114,8 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
 | HA-04 | `systemctl is-active probe-helper.service` = `active`，`LoadState=loaded` | 脚本 a |
-| HA-05 | `systemctl show` 的 `User=root`、`Group=root`、`ProtectSystem=strict`、`RestrictAddressFamilies=AF_UNIX`、`MemoryDenyWriteExecute=yes`、`SystemCallFilter=@system-service`、`CapabilityBoundingSet={CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER}`、`ReadWritePaths={/xbits/etc,/run}`（默认部署；按归一化 token 比较，认 systemd 的 `-` 前缀/尾随 `/`/`//`，缺一个或多一个都 FAIL）；`HELPER_ALLOW_UPGRADE=1` 时额外要求：升级 drop-in `/etc/systemd/system/probe-helper.service.d/10-probe-helper-upgrade.conf` 存在、其 `ReadWritePaths=` **同时**含 `dirname(probe_bin)` 与 `/var/lib/probe-helper/releases`、生效值也同时含两者、主单元文件没自行放开这些目录，且 drop-in/生效值都**没有**放开 `/var/lib/probe-helper`（整目录或其上级，否则 `updates/allowlist.json` 会变成 helper 可写）。开关由文件事实判定（env 文件 / `systemctl show Environment` / `--check` 任一为真，**helper 缺失也硬检查**）；默认 501 时 drop-in 相关项 SKIP，但“主单元/信任根不得被放开”仍检查 | 脚本 a/a1（`assert_readwrite_paths` / `check_upgrade_dropin`） |
-| HA-06 | 线上单元文件（`FragmentPath`）含 10 条加固指令；与仓库副本逐字节一致（不一致为 WARN，需说明差异） | 脚本 a + `src/helper/deploy/probe-helper.service` |
+| HA-05 | `systemctl show` 的**合并后生效值**（主单元 + 所有 drop-in）逐项断言：`User=root`、`Group=root`、`UMask=0077`、`NoNewPrivileges=yes`、`PrivateTmp=yes`、`PrivateDevices=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`ProtectKernel{Tunables,Logs,Modules}=yes`、`ProtectControlGroups=yes`、`ProtectClock=yes`、`ProtectHostname=yes`、`RestrictAddressFamilies={AF_UNIX}`（集合比较，多开地址族 FAIL）、`RestrictNamespaces=yes`、`RestrictRealtime=yes`、`RestrictSUIDSGID=yes`、`LockPersonality=yes`、`MemoryDenyWriteExecute=yes`、`SystemCallFilter` 含 `@system-service`、`SystemCallErrorNumber=EPERM`、`CapabilityBoundingSet={CAP_CHOWN,CAP_DAC_OVERRIDE,CAP_FOWNER}`（多授权 capability FAIL）、`ReadOnlyPaths` 含 `/opt/probe-helper`、`ReadWritePaths={/xbits/etc,/run}`（默认部署；按归一化 token 比较，认 systemd 的 `-` 前缀/尾随 `/`/`//`，缺一个或多一个都 FAIL）；**生效值为空（缺失）或比要求宽（放宽）都是 FAIL**，另外单扫 `<unit>.d/*.conf` 里把加固项写成空值/取反的行；`HELPER_ALLOW_UPGRADE=1` 时额外要求：升级 drop-in `/etc/systemd/system/probe-helper.service.d/10-probe-helper-upgrade.conf` 存在、其 `ReadWritePaths=` **同时**含 `dirname(probe_bin)` 与 `/var/lib/probe-helper/releases`、生效值也同时含两者、主单元文件没自行放开这些目录，且 drop-in/生效值都**没有**放开 `/var/lib/probe-helper`（整目录或其上级，否则 `updates/allowlist.json` 会变成 helper 可写）。开关由文件事实判定（env 文件 / `systemctl show Environment` / `--check` 任一为真，**helper 缺失也硬检查**）；默认 501 时 drop-in 相关项 SKIP，但“主单元/信任根不得被放开”仍检查 | 脚本 a/a1（`assert_readwrite_paths` / `check_upgrade_dropin`） |
+| HA-06 | 线上单元文件（`FragmentPath`）逐行含 `hardening_expected_lines` 的**全部**加固指令（含 `NoNewPrivileges`/`PrivateTmp`/`ProtectHome`/`ProtectKernel*`/`UMask=0077`/`SystemCallErrorNumber=EPERM`/`ReadOnlyPaths=/opt/probe-helper` 与 `RuntimeDirectory=probe-helper`）；与仓库副本逐字节一致（不一致为 WARN，需说明差异） | 脚本 a + `src/helper/deploy/probe-helper.service` |
 | HA-07 | 重启后加固项仍然生效（systemd 解析的不是旧 drop-in） | 人工：`systemctl cat probe-helper` + 脚本 a |
 
 ### C. socket 与 SO_PEERCRED（section b / c）
@@ -125,15 +142,15 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 | --- | --- | --- |
 | HA-16 | `config.apply` 同内容：`revision` 未变、`previous_revision` = apply 前 sha256、`backup` 文件内容等于 apply 前内容、apply 后配置字节不变、`revisions.active` 与列表都含该 revision | 脚本 g（`--apply-test`） |
 | HA-17 | apply 失败时目标文件保持旧内容（`revision_conflict` / `config_invalid` / `apply_busy` 不写盘） | 既有 `tests/test_config_store.py` + 人工注入 |
-| HA-18 | `HELPER_ALLOW_RESTART=1` 时 `system.restart_probe` 返回 `{unit, exit_code:0}`；`systemctl` 在 seccomp/capability 限制下可用 | 脚本 h（`--restart-test`） |
-| HA-19 | 重启后本机 `GET /api/v1/health` 返回 200 且 `status=ok`（需要 Bearer 时用 `--token-file`） | 脚本 h |
+| HA-18 | `HELPER_ALLOW_RESTART=1` 时 `system.restart_probe` 返回 `{unit, exit_code:0}`；`systemctl` 在 seccomp/capability 限制下可用。**只有 helper `ok=true` 才 PASS**；开关关闭（`restart_enabled=false`）或 helper 回 `unsupported` 时脚本只输出 SKIP/WARN，**不代跑** `systemctl restart`（代跑验的是脚本，不是 helper，旧实现会因此假 PASS） | 脚本 h（`--restart-test`） |
+| HA-19 | 重启后本机 `GET /api/v1/health` 返回 200 且 `status=ok`（需要 Bearer 时用 `--token-file`）；基地址从配置 `api.host`/`api.port` 推导，**推导失败直接 FAIL**（不再静默回退 `8787`），`--api-url` 是唯一显式覆盖且必须是 `http(s)://host[:port]` | 脚本 h |
 | HA-20 | helper journal 最近 50 行无 `Traceback` / `EPERM` / `Permission denied`（提示性，不硬失败） | 脚本 i |
 
 ### F. CI 与本地
 
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
-| HA-21 | `verify-helper.sh` 是 executable，`bash -n` 通过，`--self-test`（纯函数：ReadWritePaths 归一化/匹配、双路径 drop-in、信任根边界）全部通过；runner 自带 `shellcheck` 时 `shellcheck --severity=warning -x` 通过 | `helper.yml` step `Verify script syntax` |
+| HA-21 | `verify-helper.sh` 是 executable，`bash -n` 通过，`--self-test`（纯函数：ReadWritePaths 归一化/匹配、双路径 drop-in、信任根边界、**加固项缺失/放宽判定**、**restart 结论**、**备份目录白名单与符号链接负例**、**API URL 形状**）全部通过；runner 自带 `shellcheck` 时 `shellcheck --severity=warning -x` 通过 | `helper.yml` step `Verify script syntax` |
 | HA-22 | 既有 helper 质量门禁不变：ruff / mypy / compileall / `--check` 冒烟 / socket ping 冒烟 / pytest（覆盖率 ≥ 85%） | `helper.yml` |
 | HA-23 | CI **不执行**需要 root 的检查（真实 chown 到 `probe-ui`、`systemctl restart probe.service`、health） | 人工审查 workflow |
 
@@ -150,12 +167,17 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
 | HA-24 | `version` 动作返回 `helper_version`/`probe_bin`/`probe_version`/`probe_error`/`socket`/`actions`/`upgrade_enabled`；`probe --version` 用 `min(HELPER_SUBPROCESS_TIMEOUT_S, 3s)` 的短预算（不拖到 BFF 10s 超时）；失败/超时/空输出时动作**仍成功**（`probe_version=null` + `probe_error.code`），且不改任何文件；stdout 与 stderr 同样过密钥掩码 | 脚本 section `j` + `tests/test_version_upgrade.py` |
-| HA-25 | `upgrade.probe` 默认（`HELPER_ALLOW_UPGRADE=0`）回 `501 unsupported`，不产生子进程、不写盘；开关打开后**仍是 501**，message 必须同时含“shape/size validated”与“content sha256/signature not verified / not implemented / nothing was written”，**不包含**“artifact validation passed” | `tests/test_version_upgrade.py` |
+| HA-25 | `upgrade.probe` 默认（`HELPER_ALLOW_UPGRADE=0`）回 `501 unsupported`，不产生子进程、不写盘；开关打开后**仍是 501**，message 必须同时含“shape/size validated”与“content sha256/signature not verified / not implemented / nothing was written”，**不包含**“artifact validation passed”；**合法临时 artifact**（真实 tempfile 目录、单链接、大小在限内）也只到 501，且不写盘、不产生子进程 | `tests/test_version_upgrade.py` |
 | HA-26 | `upgrade.probe` 入参错误码：`sha256` 非 64 位小写 hex / 非字符串 / `restart` 非布尔 / 空 artifact / > 64 MiB → `invalid_params`（400）；相对路径、`..`、realpath 越界、末段符号链接、**硬链接（`st_nlink != 1`）**、目录本身、文件缺失 → `path_not_allowed`（400）。硬链接的第二个名字可以在 `updates/` 之外（BFF 可写目录），会让“校验的字节”与“复制的字节”分叉并绕过 allowlist；实现期仍需 `O_NOFOLLOW`/`openat2` 在打开时闭环（DESIGN §14.2/§14.4） | `tests/test_version_upgrade.py` |
 | HA-27 | `--check` 含 `versions`/`upgrade` 段与 `upgrade_enabled`：`versions.probe_version=null`、`upgrade.implemented=false`、`unsupported_actions=["upgrade.probe"]`；不创建升级目录、不调用 probe | `tests/test_check.py` + 脚本 section `0` |
 | HA-28 | 部署侧（人工）：`/var/lib/probe-helper`、`{updates,releases}` 由部署创建为 `0700 root:root`（父目录也要 0700，三者都不是符号链接）；启用升级（`HELPER_ALLOW_UPGRADE=1`）必须先安装 `deploy/probe-helper-upgrade.conf` → `/etc/systemd/system/probe-helper.service.d/10-probe-helper-upgrade.conf` 并 `daemon-reload` + 重启；drop-in 必须**同时**放开 `dirname(probe_bin)`（暂存 tmp 同盘、`os.replace` 原子替换）与 `/var/lib/probe-helper/releases`（备份旧二进制），否则对应步骤 `EROFS`（DESIGN §14.4/§14.5）。**不得**放开整个 `/var/lib/probe-helper`（否则信任根 `updates/allowlist.json` 变成 helper 可写）；主单元文件不加写权限，默认部署不装 drop-in | 脚本 a1/a2 + `src/helper/deploy/probe-helper-upgrade.conf` |
 | HA-29 | 信任根：`/var/lib/probe-helper/updates/allowlist.json` 必须是 `0600 root:root`，由 **root/运维**维护，**BFF 不写**该目录；本期只检查存在与权限（501 不下载、不读 allowlist、不比对 artifact 内容 sha256），启用升级时缺失/权限不符直接 FAIL，默认 501 时 SKIP/WARN | 脚本 a2 + `tests/test_version_upgrade.py`（`allowlist_path()` 与“本期零 `open`”） |
-| HA-30 | 回传给 BFF 的 `stderr_tail` 与 `version` 的版本串**先按行脱敏、再截断**（`proc.redact_tail` / `proc.redact_first_line`）：截断不能发生在掩码之前——先 `tail_text` 会把某行从中间切开，行首的 `token`/`secret` 关键词随之消失，整行不再命中掩码规则，密钥就原样回传（DESIGN §6/§14.1） | `tests/test_actions.py`（截断切断场景） |
+| HA-30 | 回传给 BFF 的 `stderr_tail` 与 `version` 的版本串**先按行脱敏、再截断**（`proc.redact_tail` / `proc.redact_first_line`）：截断不能发生在掩码之前——先 `tail_text` 会把某行从中间切开，行首的 `token`/`secret` 关键词随之消失，整行不再命中掩码规则，密钥就原样回传（DESIGN §6/§14.1）。关键词表覆盖凭证类：`token/secret/password/passwd/api_key/authorization/bearer/cookie/credential/session`（区分大小写不敏感，整行掩码） | `tests/test_actions.py`（截断切断场景 + 关键字表） |
+| HA-31 | `--apply-test` 的本地备份目录是**私有临时目录**：`mktemp -d` 建在已验证的根下（默认 `/var/tmp`，`VERIFY_BACKUP_ROOT` 的 realpath 必须落在 `/var/tmp|/tmp` 内、属主 root 或当前用户），建完校验 `0700`/属主/非符号链接，备份文件 realpath 仍在同一目录内。旧实现用固定名 `/var/tmp/probe-helper-accept`（1777 公共目录）且不校验属主——本地用户可以预先把它做成符号链接，让 root 把完整配置（可能含 token）写到任意位置 | 脚本 g + `--self-test`（`备份目录：符号链接负例被拒`） |
+| HA-32 | `--restart-test` 只有 helper 回 `ok=true` 才 PASS：`HELPER_ALLOW_RESTART=0` 或 helper 报 `unsupported` 时脚本输出 SKIP（含原因），**不代跑** `systemctl restart probe.service`。旧实现在这两种情况下自己重启并 PASS，等于用“脚本能重启”冒充“helper 能在加固下重启” | 脚本 h + `--self-test`（`restart：...` 四条判定） |
+| HA-33 | health 基地址从配置的 `api.host`/`api.port` 推导；`api` 段缺失/字段类型不对时**直接 FAIL**（SKIP 也不是“验过”），不再静默回退 `:8787`。`--api-url` 是唯一显式覆盖入口且必须形如 `http(s)://host[:port]`（含空白/引号/`$`/`&`/`|`/`;` 一律拒绝——URL 会进 curl 配置） | 脚本 h + `--self-test`（`api url：...`） |
+| HA-34 | 默认必须有可执行的 helper：`--helper-bin`/默认路径不可执行 → FAIL（旧实现只是 warn 后跳过节 0）。`--skip-helper-check` 是唯一的降级入口，输出 SKIP 原因，且明确不能替代 HA-01/HA-05/HA-27 | 脚本 section `0` |
+| HA-35 | 备份/回滚的完整性（P3）：`.revisions` 根与 `<sha256>` 子目录必须 `lstat` 为**真目录**（符号链接不算条目、根是符号链接直接 502）；`config.rollback` 读到内容后校验 `sha256(content) == revision`，不符回 `502 upstream_failed` 并拒绝回滚；`_read_file` 先 `lstat` 再用 `O_NONBLOCK` 打开——FIFO 不会把单线程 helper 挂住；备份目录的 `fsync` 在正式 replace **之前**失败是致命的（502 + 目标不动），正式 replace 之后的目录 `fsync` 仍只告警 | `tests/test_config_store.py` + `tests/test_protocol.py` |
 
 ## 3. 预期输出（摘要）
 
@@ -322,6 +344,9 @@ journalctl -u probe-helper -n 50 --no-pager
 
 - `error.code=unsupported`：`HELPER_ALLOW_RESTART` 不是 `1/true/yes/on`，或改动 env
   后没重启 helper。改完 `systemctl restart probe-helper` 再验。
+- 脚本在这两种情况下**只给 SKIP**（不再代跑 `systemctl restart probe.service`）：
+  HA-18/HA-19 必须由 helper 自己完成才算数。若你要的是“probe 重启本身”，那是
+  运维动作，不是 helper 的验收项。
 - `error.code=upstream_failed` 且 message 含 `EPERM`：`systemctl` 通过 systemd 的
   UNIX socket 提交作业，需要 `RestrictAddressFamilies=AF_UNIX`（单元已设置）与
   `@system-service` 允许相关 syscall；先临时放宽 `SystemCallFilter` 定位，再收窄。
@@ -348,7 +373,10 @@ stderr 一行 `error: ...`，逐项对照：
   （脚本把 token 写进 0600 的 curl 配置，不出现在 argv）。token 必须与 probe 的
   `PROBE_API_TOKEN`（或配置 `api.token`）一致。
 - `000`：连不上。确认 `probe.service` 已起来、`api.host=127.0.0.1`、
-  `api.port` 与配置一致；`--api-url` 可显式覆盖。
+  `api.port` 与配置一致；`--api-url` 可显式覆盖（脚本会校验 URL 形状）。
+- 报“无法从 `/xbits/etc/probe.json` 的 `api.host`/`api.port` 推导 probe 地址”：
+  配置里没有完整的 `api.host` + `api.port`（或类型不对）。脚本**不会**替你猜 8787
+  ——用 `--api-url http://127.0.0.1:<port>` 显式指定。
 - 200 但 `status` 不是 `ok`：确认打的是 probe（不是反代/别的服务）。
 - 重启后 probe 可能需要几秒；脚本轮询约 15s，仍失败时看
   `journalctl -u probe.service -n 50`。
@@ -407,7 +435,7 @@ bash deploy/verify-helper.sh --self-test
 `config.apply` 的写路径验收**不要在生产机执行**。脚本即使 apply 相同内容，
 也会新增一条 revision 并重写文件（原子替换），仅用于一次性验收机。
 
-脚本自动备份到 `/var/tmp/probe-helper-accept/apply-<UTC>.xxxx/probe.json`
+脚本自动备份到 `/var/tmp/probe-helper-accept.<随机>/probe.json`（`mktemp -d`，0700，属主 root，非符号链接；路径会打印在输出里）
 （0700 目录，`cp -a`）。手动等价操作：
 
 ```bash
@@ -474,8 +502,10 @@ helper commit：<sha>
 命令：sudo deploy/verify-helper.sh [--apply-test --restart-test --yes]
 结果：PASS __  FAIL __  WARN __  SKIP __
 HA-04..HA-15：____
-HA-16..HA-19（一次性机）：____
+HA-16..HA-19（一次性机）：____（restart/health 必须是 helper 完成的；SKIP 要写明原因）
 HA-20：____（journal 摘要）
+HA-31..HA-35（QA 加固项）：____
+劫持/放宽类自查：drop-in 是否有复位行 __；revisions 根是否符号链接 __
 备份路径 / revision：____
 异常与处理：____
 验收人：____

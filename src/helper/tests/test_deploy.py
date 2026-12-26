@@ -169,6 +169,100 @@ def test_verify_script_checks_the_state_dirs_and_the_trust_root() -> None:
     assert "升级未启用" in script
 
 
+def test_verify_script_reads_merged_hardening_properties() -> None:
+    # 旧实现只查 8 项，NoNewPrivileges 只看主 unit 文件：drop-in 写空值/更宽的值
+    # 时仍然全 PASS。现在一律读 systemctl show 的合并后生效值。
+    script = read(VERIFY)
+    assert "assert_effective_hardening()" in script
+    assert "hardening_effective_table()" in script
+    assert "hardening_bool_verdict()" in script
+    assert "hardening_set_verdict()" in script
+    assert "hardening_contains_verdict()" in script
+    assert "check_dropin_hardening_resets()" in script
+    # 生效值来自 systemctl show（合并主单元 + 所有 drop-in），不是文件 grep。
+    assert 'show_prop "$UNIT" "$prop"' in script
+    assert "systemctl show" in script
+    # 覆盖旧实现完全没看的项。
+    assert "NoNewPrivileges|yes" in script
+    assert "PrivateTmp|yes" in script
+    assert "PrivateDevices|yes" in script
+    assert "ProtectHome|yes" in script
+    assert "ProtectSystem|strict" in script
+    assert "RestrictAddressFamilies|AF_UNIX" in script
+    assert "CapabilityBoundingSet|CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER" in script
+    assert "SystemCallFilter|@system-service" in script
+    assert "UMask|0077" in script
+    # 缺失/放宽都必须 FAIL，而不是空值当默认通过。
+    assert "缺失/为空" in script
+    assert "被放宽" in script
+    # 自检把判定写成断言（CI 直接跑 --self-test）。
+    assert "加固：布尔空值 → missing" in script
+    assert "加固：能力多授权 → relaxed" in script
+
+
+def test_verify_script_creates_a_private_backup_dir() -> None:
+    # QA P1：/var/tmp 公共目录里的固定名字可被符号链接劫持；旧的
+    # `mkdir -p /var/tmp/probe-helper-accept` + 不校验属主已被删除。
+    script = read(VERIFY)
+    assert "create_backup_dir()" in script
+    assert "private_dir_ok()" in script
+    assert "path_under_roots()" in script
+    assert "resolve_backup_roots()" in script
+    assert "BACKUP_ALLOWED_ROOTS" in script
+    assert "mktemp -d" in script
+    assert "realpath -e" in script
+    # 旧的固定路径不再被当作默认备份根。
+    assert "VERIFY_BACKUP_ROOT:-/var/tmp/probe-helper-accept" not in script
+    assert "backup_root=" not in script
+    # 自检必须有符号链接负例（否则只能靠真机 root 验收才能发现回归）。
+    assert "备份目录：符号链接负例被拒" in script
+    assert "备份根白名单：/xbits 下被拒" in script
+
+
+def test_verify_script_never_bypasses_the_helper_for_restarts() -> None:
+    # QA P1：旧实现在 helper 报 unsupported / 开关关闭时自己 systemctl restart
+    # 然后 PASS；那验的是“脚本能重启”，不是“helper 能在加固下重启”。
+    script = read(VERIFY)
+    assert 'systemctl restart "$PROBE_UNIT"' not in script
+    assert "restart_verdict()" in script
+    assert "restart：helper ok=true → pass" in script
+    assert "restart：开关关闭 → skip" in script
+    assert "restart：helper unsupported → skip" in script
+
+
+def test_verify_script_requires_the_helper_by_default() -> None:
+    # QA P2：默认 helper 缺失只 warn 就跳过 --check，等于“装错也能验收通过”。
+    script = read(VERIFY)
+    assert "--skip-helper-check" in script
+    assert "SKIP_HELPER_CHECK" in script
+    assert "HELPER_CHECK_RAN" in script
+    assert "helper 可执行文件不存在或不可执行" in script
+    assert "跳过 --check 自检，使用回退期望值" not in script
+
+
+def test_verify_script_never_falls_back_to_the_default_api_port() -> None:
+    # QA P2：配置解析失败时静默回退 8787 会把“没验到”伪装成“验了”。
+    script = read(VERIFY)
+    assert 'derived="http://127.0.0.1:8787"' not in script
+    assert 'port = api.get("port") or 8787' not in script
+    assert "无法从 $CONFIG_PATH 的 api.host/api.port 推导" in script
+    assert "api_url_valid()" in script
+    assert "api url：缺 host 被拒" in script
+
+
+def test_script_hardening_expectations_match_the_shipped_unit() -> None:
+    # verify-helper.sh 的静态清单必须与仓库单元一致，否则真机上会误报“缺少加固指令”。
+    block = read(VERIFY).split("hardening_expected_lines() {", 1)[1]
+    body = block.split("cat <<'EOF'", 1)[1].split("\nEOF", 1)[0]
+    expected = [line.strip() for line in body.splitlines() if "=" in line]
+    assert len(expected) >= 20, expected
+    unit_lines = read(UNIT).splitlines()
+    for line in expected:
+        assert line in unit_lines, (
+            f"verify-helper.sh expects {line!r} but the shipped unit does not set it"
+        )
+
+
 def test_workflow_guard_requires_both_dropin_paths() -> None:
     text = read(WORKFLOW)
     assert f"ReadWritePaths={PROBE_BIN_DIR} {RELEASES_DIR}" in text
