@@ -13,18 +13,20 @@
 ## 当前实测（随 CI 更新）
 
 - `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
-- **当前（W31 QA S2/S3，PR #132，head `3fce713`，2026-12-26）**：474 个测试通过，总覆盖率
-  94.71%（2856 行 / 151 未覆盖；门禁 65%）。证据：run 51938140514（push）与
-  51938169956（pull_request），`ruff`/`mypy`/`compileall`/`--check` 全过。本批：S2 非 JSON
-  200 fail-closed（AC-98 改写，8 条已登记端点均要求 JSON）、日志流读错误帧（AC-106）、
-  capabilities 按 helper socket 动态（AC-107）。`ui` workflow：`ui-ci` 与
-  **`openapi-contract` 绿**（BFF schema 未变），`ui-real-bff` 的「无 helper」用例
-  **已知红**——它仍期待配置编辑器可编辑，而 `edit_config.available=false` 时 UI 按能力表
-  置只读（见 `UI.md` 能力门禁；本 PR 按纪律不改 `ui/`，由下一个 UI PR 同步
+- **当前（W31 QA S1/S2/S3，PR #132，代码 head `b4ba773`，2026-12-26）**：478 个测试通过
+  （+4，S1 round-trip），总覆盖率 94.71%（2857 行 / 151 未覆盖；门禁 65%）。证据：run
+  51941159083（push）与 51941164310（pull_request），`ruff`/`mypy`/`compileall`/`--check` 全过。
+  本批：S1 导出→导入 round-trip（AC-108：`import` 接受并剥离
+  `id/created_at/updated_at`）、S2 非 JSON 200 fail-closed（AC-98 改写，8 条已登记端点均要求
+  JSON）、日志流读错误帧（AC-106）、capabilities 按 helper socket 动态（AC-107）。
+  `ui` workflow：`ui-ci` 与 **`openapi-contract` 绿**（BFF schema 未变），`ui-real-bff` 的
+  「无 helper」用例 **已知红**——它仍期待配置编辑器可编辑，而 `edit_config.available=false` 时
+  UI 按能力表置只读（见 `UI.md` 能力门禁；本 PR 按纪律不改 `ui/`，由下一个 UI PR 同步
   `ui/e2e-real/real-bff.spec.ts`）。
-- 上一批（W28，PR #126，head `2aa948a`）：460 个测试 / 94.58%，run 51917867132（push）/
-  51917871997（PR）；W30 只改 `ui/`，`manger` 计数不变。再上一批：W25（PR #122，
-  head `ca31e25`）：413 个测试，总覆盖率 94.30%（2718 行 / 155 未覆盖）。
+- 上一批（W31 QA S2/S3，head `3fce713`）：474 个测试 / 94.71%，run 51938140514（push）/
+  51938169956（PR）；再上一批（W28，PR #126，head `2aa948a`）：460 个测试 / 94.58%，run
+  51917867132（push）/ 51917871997（PR）；W30 只改 `ui/`，`manger` 计数不变。再上一批：
+  W25（PR #122，head `ca31e25`）：413 个测试，总覆盖率 94.30%（2718 行 / 155 未覆盖）。
   `manger/routes/config.py`（165 行，含脱敏 token 防护）、`manger/schemas.py`（256 行，
   含 `VersionResponse` 及四个嵌套模型）、`routes/audit.py`、`routes/logs.py`、
   `routes/auth.py` 为 100%；`routes/system.py` 97%（`GET /version`，2 行防御分支未覆盖）、

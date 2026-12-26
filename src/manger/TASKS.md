@@ -356,6 +356,22 @@
       `ui-real-bff` 的「无 probe / 无 helper」用例**已知红**（它仍期待配置编辑器可编辑，
       而 `edit_config.available=false` 时 UI 按能力表置只读；本 PR 不改 `ui/`，由下一个
       UI PR 同步 spec）。
+- [x] T-48（W31 BFF QA S1，PR #132；只改 `src/manger/**`）导出→导入 round-trip：
+      `GET /rules/export` 的每条规则带 `id/created_at/updated_at`，而
+      `POST /rules/import` 把这三个当未知字段回 `400 invalid_import`，导出→导入 100% 失败。
+      1. `routes/rules.py` 新增 `READ_ONLY_FIELDS = ("id", "created_at", "updated_at")`，
+         `_validate_rule` **接受但剥离**这三个只读字段，只回写
+         `src_ip/dst_ip/dst_port/proto`（probe 的 `parse_rule_input` 写契约，多一个键就
+         `400 unknown field`）；其余未知字段仍 `400 invalid_import` 且 `detail.unknown`
+         不再列只读字段；混合非法时仍报真正入侵的字段。
+      2. 顶层额外键（`schema`/`exported_at`/`count`）按模型默认忽略，所以整个导出文件
+         也能直接当导入体；`id` **不**回写（导入永远是新建，probe 分配新 id）。
+      3. `tests/test_rules.py` +4：export→dry_run、整文件 dry_run、export→正式导入（逐条
+         断言 probe 收到的 JSON 键集合严格是四字段且值与原规则一致）、只读字段不放过其它
+         未知字段。
+      478 passed / 94.71%（基线 474 @ `3fce713`，本轮 +4），ruff/mypy/compileall/`--check`
+      全过，run 51941159083（push）/ 51941164310（PR），head `b4ba773`，PR #132。
+      文档：新增 AC-108、ACCEPTANCE「当前实测」更新、FEATURES 导入/导出口径。
 - [ ] T-42 单规则命中统计（先由 probe 加计数）。
 - [x] T-43 审计日志表与查询端点（W18，AC-93）：
       1. `store.py` schema v4 新增 `audit_events(id AUTOINCREMENT, ts_ms, actor, method,
