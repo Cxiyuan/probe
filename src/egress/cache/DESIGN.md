@@ -236,7 +236,9 @@ WP0 需给出：
   `CLASSIFIED_B trigger=<connection_lost|connect_failed|connector_stopping|...>
   control=<A|C|unknown> <cache 字段>`。B 期间内存队列按批（≤64）在锁外加密落盘；队列排空即
   `commit_open()`，使事件在进程崩溃前可投递。缓存被配置关闭（`cache_enabled=0`）时不判定
-  B/C、不读状态文件、不发 `CLASSIFIED_B`，与 #114 的内存语义完全一致。
+  B/C、不读状态文件、不发 `CLASSIFIED_B`，与 #114 的内存语义完全一致。启动后尚未发起第一次
+  连接（fd 未建立但 episode 未开始）不算 B、不落盘；只有连接失败或已建立的连接断链才开启
+  episode，避免健康 writer 在首连前被误判为 B 并把队列提前写盘。
 - **C（绝不写缓存）**：收到数据面 `KAFKA_UNAVAILABLE` 即 C（权威，优先级最高）；清空内存队列、
   丢弃新事件、审计 `kafka_unavailable` / `c_state_drop_new`，不触碰缓存。C 中即使还有
   已提交段也不排空、不标记投递；等状态文件恢复 A 后重新连接再排空。

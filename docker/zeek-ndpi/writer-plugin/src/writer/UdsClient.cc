@@ -416,9 +416,8 @@ void UdsClient::sender_loop() {
         }
 
         if (fd_ < 0) {
-            // Disconnected (B). Retry an unavailable cache once in a while
-            // (the KEK file may have been installed after startup), refresh
-            // the control view and pump the memory queue to disk.
+            // Retry an unavailable cache once in a while: the KEK file may
+            // have been installed after startup.
             if (cache_enabled_ && !cache_available_ && Clock::now() >= cache_retry_after_) {
                 lock.unlock();
                 open_cache();
@@ -427,19 +426,25 @@ void UdsClient::sender_loop() {
                     break;
                 }
             }
-            classify_b_locked(lock, "disconnected");
-            if (stopping_) {
-                break;
-            }
-            if (kafka_unavailable_) {
-                continue;
-            }
-            cache_pump(lock);
-            if (stopping_) {
-                break;
-            }
-            if (kafka_unavailable_) {
-                continue;
+            if (b_classified_) {
+                // Ongoing B episode: refresh the control view and pump the
+                // memory queue to disk. fd_ < 0 before the first connection
+                // attempt is not B yet; only a failed connect or a lost
+                // connection starts an episode.
+                classify_b_locked(lock, "disconnected");
+                if (stopping_) {
+                    break;
+                }
+                if (kafka_unavailable_) {
+                    continue;
+                }
+                cache_pump(lock);
+                if (stopping_) {
+                    break;
+                }
+                if (kafka_unavailable_) {
+                    continue;
+                }
             }
 
             lock.unlock();
@@ -1518,7 +1523,8 @@ void UdsClient::cache_pump(std::unique_lock<std::mutex>& lock) {
     if (kafka_unavailable_ || stopping_ || connected_ || connection_failed_) {
         return;
     }
-    if (!cache_enabled_ || !cache_ || !cache_available_ || cache_control_c_) {
+    if (!cache_enabled_ || !cache_ || !cache_available_ || cache_control_c_ ||
+        !b_classified_) {
         return;
     }
     if (resend_.empty() && queue_.empty()) {
