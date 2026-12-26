@@ -301,6 +301,15 @@ WP0 需给出：
 ### 11.7 测试与 F1–F15 覆盖
 
 CI：`zeek-writer`（writer-core ASan/UBSan + writer-e2e）、`zeek-ndpi`、`ci`；运行链接见 PR 描述。
+实现 head `017c903` 的实测结果：
+
+- `zeek-writer` run [51916960424](https://github.com/Cxiyuan/probe/actions/runs/51916960424)：
+  writer-core（单测 + ASan/UBSan，含 8 个 crypto、14 个 cache、9 个 writer 缓存用例）✅、
+  writer-e2e（真实 Zeek → connector → mock Kafka，含 B/C/恢复三阶段）✅。
+- `zeek-ndpi` run [51916960458](https://github.com/Cxiyuan/probe/actions/runs/51916960458)：
+  image-smoke、plugin-sanitizer（ASan+UBSan）、plugin-clang-tidy ✅。
+- `ci` run [51916960400](https://github.com/Cxiyuan/probe/actions/runs/51916960400)：全部 16 个 job ✅
+  （含 sanitizer、clang-tidy、secret-scan、connector-e2e）。
 
 | 编号 | 本切片覆盖 | 证据（单测/ e2e） |
 | --- | --- | --- |
