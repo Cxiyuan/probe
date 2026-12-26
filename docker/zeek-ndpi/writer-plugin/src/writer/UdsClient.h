@@ -261,6 +261,10 @@ private:
     std::uint64_t connects_ = 0;
     std::uint64_t connect_failures_ = 0;
     std::uint64_t dropped_c_state_ = 0;
+    // First-drop-of-the-episode audit flag. Entering C can already discard
+    // queued/in-flight frames (reported by the kafka_unavailable audit), so
+    // dropped_c_state_ does not necessarily start at 1 for new drops.
+    bool c_drop_new_audited_ = false;
     std::uint64_t dropped_finish_ = 0;
     std::uint64_t dropped_invalid_ = 0;
     std::uint64_t dropped_oversize_ = 0;

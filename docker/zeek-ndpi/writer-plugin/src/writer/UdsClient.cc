@@ -171,7 +171,11 @@ bool UdsClient::enqueue(std::string payload) {
     }
     if (kafka_unavailable_) {
         ++dropped_c_state_;
-        if (dropped_c_state_ == 1 || dropped_c_state_ % 1024 == 0) {
+        // Audit the first drop of each C episode even when entering C already
+        // discarded frames (dropped_c_state_ then starts above 1), plus every
+        // 1024th drop after that.
+        if (!c_drop_new_audited_ || dropped_c_state_ % 1024 == 0) {
+            c_drop_new_audited_ = true;
             queue_audit_locked("c_state_drop_new", stats_detail_locked());
         }
         return false;
@@ -1316,6 +1320,7 @@ void UdsClient::enter_kafka_unavailable_locked(std::uint64_t seq,
     b_classified_ = false;
     b_trigger_.clear();
     cache_control_c_ = false;
+    c_drop_new_audited_ = false;
 
     if (first_entry) {
         // Capture the state-file stamp on the sender thread, outside mu_.

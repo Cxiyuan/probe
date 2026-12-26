@@ -707,15 +707,16 @@ TEST_CASE(cache_parse_observed_ms_clamps_extremes) {
     using probe::egress::cache::parse_observed_ms;
     const auto int64_max =
         static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-    // llround() is undefined above the int64 range; huge but finite values are
-    // clamped instead of overflowing.
-    test::require_eq(parse_observed_ms("{\"ts\":1e300}"), int64_max,
-                     "huge ts must clamp to the int64 millisecond limit");
-    test::require_eq(parse_observed_ms("{\"ts\":9.3e15}"), int64_max,
+    // The parser reads plain decimal seconds (no exponent); llround() is
+    // undefined above the int64 range, so huge but finite values are clamped
+    // instead of overflowing.
+    test::require_eq(parse_observed_ms("{\"ts\":9300000000000000}"), int64_max,
                      "milliseconds above int64 must clamp");
-    test::require_eq(parse_observed_ms("{\"ts\":1e309}"), std::uint64_t{0},
-                     "infinite ts must be rejected");
-    test::require_eq(parse_observed_ms("{\"ts\":-1e300}"), std::uint64_t{0},
+    test::require_eq(
+        parse_observed_ms(
+            "{\"ts\":999999999999999999999999999999999999999999999999999999999999}"),
+        int64_max, "huge ts must clamp to the int64 millisecond limit");
+    test::require_eq(parse_observed_ms("{\"ts\":-999999999999999999999}"), std::uint64_t{0},
                      "negative huge ts must be rejected");
 }
 

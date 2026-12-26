@@ -382,6 +382,10 @@ TEST_CASE(client_kafka_unavailable_drops_and_recovers_via_state_file) {
     test::require(!harness.enqueue(p2), "C must drop new records");
     test::wait_for([&] { return harness.stats().dropped_c_state >= 1; }, 1000,
                    "C drop counter");
+    // p1 was in flight when C arrived, so the entry itself counted a drop:
+    // the first drop of a *new* record must still be audited.
+    test::wait_for([&] { return harness.audit_contains("event=c_state_drop_new"); }, 2000,
+                   "C drop audit after entering C with a discarded frame");
     test::sleep_ms(100);
     test::require_eq(harness.stats().connects, std::uint64_t{1},
                      "writer must not reconnect while in C");
