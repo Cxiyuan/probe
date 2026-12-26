@@ -342,15 +342,19 @@ WP0 需给出：
 ### 11.7 测试与 F1–F15 覆盖
 
 CI：`zeek-writer`（writer-core ASan/UBSan + writer-e2e）、`zeek-ndpi`、`ci`；运行链接见 PR 描述。
-实现 head `017c903` 的实测结果：
+实现 head `036272e` 的实测结果（其后仅回填本节与 F 表，不改代码）：
 
-- `zeek-writer` run [51916960424](https://github.com/Cxiyuan/probe/actions/runs/51916960424)：
-  writer-core（单测 + ASan/UBSan，含 8 个 crypto、14 个 cache、9 个 writer 缓存用例）✅、
-  writer-e2e（真实 Zeek → connector → mock Kafka，含 B/C/恢复三阶段）✅。
-- `zeek-ndpi` run [51916960458](https://github.com/Cxiyuan/probe/actions/runs/51916960458)：
-  image-smoke、plugin-sanitizer（ASan+UBSan）、plugin-clang-tidy ✅。
-- `ci` run [51916960400](https://github.com/Cxiyuan/probe/actions/runs/51916960400)：全部 16 个 job ✅
-  （含 sanitizer、clang-tidy、secret-scan、connector-e2e）。
+- `zeek-writer` run [51927352113](https://github.com/Cxiyuan/probe/actions/runs/51927352113)：
+  writer-core（共 68 个用例：crypto 8、cache 20、writer 28（含 11 个缓存场景）、protocol 12；
+  非 sanitized 与 ASan/UBSan 两轮）✅、writer-e2e（真实 Zeek → connector → mock Kafka，
+  B/C/恢复三阶段）✅。PR 触发的同一 head run
+  [51927357793](https://github.com/Cxiyuan/probe/actions/runs/51927357793) 同样全绿。
+- `zeek-ndpi` run [51927352105](https://github.com/Cxiyuan/probe/actions/runs/51927352105)：
+  image-smoke、plugin-sanitizer（ASan+UBSan）、plugin-clang-tidy ✅（PR run
+  [51927357845](https://github.com/Cxiyuan/probe/actions/runs/51927357845) 同）。
+- `ci` run [51927351960](https://github.com/Cxiyuan/probe/actions/runs/51927351960)：全部 16 个 job ✅
+  （含 sanitizer、clang-tidy、secret-scan、connector-e2e；PR run
+  [51927357816](https://github.com/Cxiyuan/probe/actions/runs/51927357816) 同）。
 
 | 编号 | 本切片覆盖 | 证据（单测/ e2e） |
 | --- | --- | --- |
@@ -360,10 +364,10 @@ CI：`zeek-writer`（writer-core ASan/UBSan + writer-e2e）、`zeek-ndpi`、`ci`
 | F4 | 是 | `client_c_state_never_writes_the_cache`；e2e C 窗口 sink 不变、无新段、无 `CACHE_STORED`/`CACHE_DRAIN_*` |
 | F5 | 否（connector 侧 3 次/30s 自动拉起） | 不在本切片；e2e 只验证状态文件恢复 A 后 writer 继续 |
 | F6 | 是 | `cache_evicts_oldest_undelivered_under_pressure`、`cache_eviction_deletes_delivered_segments_before_undelivered`、`cache_never_deletes_the_open_segment_and_drops_new` |
-| F7 | 部分 | 密钥/相对路径/淘汰失败 → unavailable 有测试；只读目录/ENOSPC 注入未做 |
-| F8 | 是 | `cache_discards_open_segment_on_crash`、`cache_manifest_corruption_resets_the_directory`、`cache_append_commit_recover_and_deliver`、`cache_reaps_delivered_segments_left_by_a_crash` |
+| F7 | 部分（ENOSPC 注入未做） | 密钥/相对路径/淘汰失败 → unavailable；`cache_manifest_io_error_fails_closed`、`cache_segment_stat_error_fails_closed`、`cache_close_commits_prefix_when_unavailable`、`cache_close_accounts_lost_open_tail`（只读目录）；系统调用级 ENOSPC 注入未做 |
+| F8 | 是 | `cache_discards_open_segment_on_crash`、`cache_manifest_corruption_resets_the_directory`、`cache_manifest_io_error_fails_closed`、`cache_segment_stat_error_fails_closed`、`cache_segment_size_mismatch_is_removed_immediately`、`cache_append_commit_recover_and_deliver`、`cache_reaps_delivered_segments_left_by_a_crash` |
 | F9 | 否（同盘 spool 挤占） | 依赖 spool/watermark，未实现 |
-| F10 | 部分 | e2e C：connector 先置 C 再回 `KAFKA_UNAVAILABLE`，writer 不写缓存；单测 C 未同时构造新鲜控制 C |
+| F10 | 部分 | e2e C：connector 先置 C 再回 `KAFKA_UNAVAILABLE`，writer 不写缓存；单测 `client_fresh_control_c_suppresses_cache_until_it_clears`、`client_stale_control_c_does_not_suppress_cache`、`client_fresh_control_c_stops_the_cache_between_batches`（排空中途复查）；连接正常时仍只认数据面 C（§11.4 差异 1） |
 | F11 | 是（审计名调整） | `client_stale_control_c_does_not_suppress_cache`：过期 C → B，`CLASSIFIED_B control=unknown` |
 | F12 | 否 | 连接正常时不轮询控制面；`CONTROL_PLANE_DEGRADED` 未实现（§11.4 差异 1/2） |
 | F13 | 是 | `client_c_state_never_writes_the_cache`：无状态文件时错误帧仍判 C；e2e C 同理 |
