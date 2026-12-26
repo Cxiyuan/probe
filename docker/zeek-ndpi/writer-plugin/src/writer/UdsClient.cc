@@ -1472,6 +1472,11 @@ const char* UdsClient::control_view_name(ControlView view) {
 
 void UdsClient::classify_b_locked(std::unique_lock<std::mutex>& lock,
                                   const std::string& trigger) {
+    if (!cache_enabled_) {
+        // Without a cache there is no B/C cache decision to make, and the
+        // control state file must not be stat'ed for a memory-only writer.
+        return;
+    }
     if (kafka_unavailable_ || stopping_ || connected_) {
         return;
     }

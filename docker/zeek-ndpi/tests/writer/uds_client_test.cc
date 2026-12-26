@@ -802,7 +802,10 @@ TEST_CASE(client_enqueue_not_blocked_by_state_stat) {
             std::unique_lock<std::mutex> lock(hook_mu);
             hook_entered = true;
             hook_cv.notify_all();
-            hook_cv.wait(lock, [&] { return hook_release; });
+            // Bounded on purpose: an unbounded wait here turns a regression
+            // into a hung test process instead of a reported failure.
+            hook_cv.wait_for(lock, std::chrono::seconds(10),
+                             [&] { return hook_release; });
             mtime_ns = 1;
             return true;
         };

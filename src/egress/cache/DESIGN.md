@@ -235,7 +235,8 @@ WP0 需给出：
   `CONNECTOR_STOPPING`、`INTERNAL`、`PROTOCOL` 错误帧后的断链。每 episode 审计一次
   `CLASSIFIED_B trigger=<connection_lost|connect_failed|connector_stopping|...>
   control=<A|C|unknown> <cache 字段>`。B 期间内存队列按批（≤64）在锁外加密落盘；队列排空即
-  `commit_open()`，使事件在进程崩溃前可投递。
+  `commit_open()`，使事件在进程崩溃前可投递。缓存被配置关闭（`cache_enabled=0`）时不判定
+  B/C、不读状态文件、不发 `CLASSIFIED_B`，与 #114 的内存语义完全一致。
 - **C（绝不写缓存）**：收到数据面 `KAFKA_UNAVAILABLE` 即 C（权威，优先级最高）；清空内存队列、
   丢弃新事件、审计 `kafka_unavailable` / `c_state_drop_new`，不触碰缓存。C 中即使还有
   已提交段也不排空、不标记投递；等状态文件恢复 A 后重新连接再排空。
