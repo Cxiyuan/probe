@@ -76,7 +76,8 @@
       登录成功或改口令验证通过会同时清掉内存桶与库记录。
 - [x] T-25 `ProbeClient` 并发上限（默认 4，`MANGER_PROBE_MAX_CONCURRENCY`）+ 响应体上限
       （`MANGER_MAX_UPSTREAM_BODY`；超出被截断，或声明 JSON 却解析不出 →
-      `502 probe_invalid_response`，W28 QA 改为不再降级成 `raw`）；白名单改为逐条
+      `502 probe_invalid_response`，W28 QA 改为不再降级成 `raw`；W31 把**非 JSON
+      content-type** 也纳入同一口径，全部 fail-closed，见 AC-98）；白名单改为逐条
       `(method, path)` 登记并拒绝 `..`、`//`、`?`、`#`、`%`。
 - [x] T-26 覆盖率：新增 probe 客户端、持久化、维护、写请求门禁用例；
       146 个测试、总覆盖率 89.77%（门禁 65%），run 51606170874。
@@ -294,7 +295,8 @@
       2. `ProbeClient.call()`：响应被 BFF 上限**截断**，或声明 `application/json` 却解析
          不出（含超长整数 `ValueError`）→ `ProbeError(502, "probe_invalid_response")`
          （新冻结码，message 不带正文），不再降级成 `{"raw": …}` 当成功；非 JSON
-         content-type 仍保留 raw。透传端点回 502、overview 回 `available=false` +
+         content-type 当时仍保留 raw（**W31/T-47 已收紧为全部 fail-closed**，见 AC-98）。
+         透传端点回 502、overview 回 `available=false` +
          该 code、`/version` 的 `probe.reachable=false` 同理。
       3. `GET /rules` 与 `/rules/export` 要求 probe 的 `rules` 是数组，否则
          `502 probe_invalid_response`（`detail={upstream_field,expected}`），导出不再
@@ -325,6 +327,28 @@
       PR 随 `npm run sync:openapi` 同步；与 W24/W25 同口径）。文档：AC-97..AC-105 新增、
       AC-64 口径更新、T-51 错误码与 T-25 截断口径同步、FEATURES/UI.md 的 history 抽样与
       SSE 断流语义。
+- [x] T-47（W31 BFF QA 收尾，S2/S3；只改 `src/manger/**`，基于 `main 92729c8`）：
+      1. S2 非 JSON 200 fail-closed：`probe_client._decode()` 删掉 `{"raw": …}` 回退，
+         截断 / `content-type` 非 JSON（含缺失、`text/plain`、`text/html`）/ JSON
+         解析失败（含非法 UTF-8、超长整数、嵌套过深）统一抛
+         `ProbeError(502, "probe_invalid_response")`，message 只回显 content-type 头
+         不带正文；核查确认已登记端点（health/engines/stats/config-effective/
+         filters×3/zeek-check）在 probe 侧全部 `write_json`（401/404/405 也是 JSON），
+         没有「合法的非 JSON 200」，因此全部 fail-closed：概览 `available=false`、
+         透传端点（含 `/config`、`/rules`、`/rules/export`、`/stats`、引擎 check）502。
+      2. S3 日志流读错误不再当 EOF（`journal_stream.ReadFailure`）：`readline()` 的
+         `OSError` / `ValueError`（单行超 `STREAM_BUFFER_LIMIT`）→ 在已发日志之后发一帧
+         `event: error`（`logs_unavailable`，message 带错误原因）再收流；真实 EOF /
+         正常退出仍静默结束，非 0 退出口径不变；两种结束都照常回收子进程。
+      3. S3 能力矩阵动态：`routes/settings.py::capabilities_for()` 按
+         `MANGER_HELPER_SOCKET` 是否挂着 Unix socket（`stat().S_ISSOCK`，只 stat 不连）
+         改写 `edit_config`/`apply_config`/`restart_probe`：缺 socket →
+         `available=false` + `requires="MANGER_HELPER_SOCKET (root helper socket is not
+         present)"`；在线 → `available=true`，restart 仍注明 `HELPER_ALLOW_RESTART`
+         （开关由 helper 501 表达）。结构/字段集合不变，UI 无需改代码。
+      4. 文档：AC-98 改写为「全部 fail-closed + 端点清单」，新增 AC-106（读错误帧）与
+         AC-107（能力矩阵动态）。
+      测试数/覆盖率见下一行回填（本 PR 末尾的 CI 证据）。
 - [ ] T-42 单规则命中统计（先由 probe 加计数）。
 - [x] T-43 审计日志表与查询端点（W18，AC-93）：
       1. `store.py` schema v4 新增 `audit_events(id AUTOINCREMENT, ts_ms, actor, method,

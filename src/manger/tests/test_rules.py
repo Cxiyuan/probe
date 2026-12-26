@@ -293,6 +293,19 @@ def test_list_rules_rejects_non_list(
     assert error["detail"] == {"upstream_field": "rules", "expected": "list"}
 
 
+def test_list_rules_rejects_non_json_probe_response(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """QA S2：probe 回 200 + HTML 页面时 ``GET /rules`` 同样 502，不兜底成空列表。"""
+
+    fake_probe.non_json_content_type = "text/html; charset=utf-8"
+    for path in ("rules", "rules/export"):
+        response = client.get(f"{API}/{path}")
+        assert response.status_code == 502, path
+        assert response.json()["error"]["code"] == "probe_invalid_response"
+        assert "<!doctype html>" not in response.text
+
+
 @pytest.mark.parametrize(
     "payload",
     [
