@@ -4,13 +4,15 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <memory>
 #include <vector>
 
+#include <fcntl.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace probe {
 namespace egress {
@@ -76,6 +78,10 @@ bool update_aad(EVP_CIPHER_CTX* ctx, std::string_view aad, std::string& error) {
     if (aad.empty()) {
         return true;
     }
+    if (!fits_int(aad.size())) {
+        error = "aes-gcm aad too large";
+        return false;
+    }
     int produced = 0;
     if (EVP_CipherUpdate(ctx, nullptr, &produced,
                          reinterpret_cast<const unsigned char*>(aad.data()),
@@ -123,32 +129,48 @@ bool sha256(std::string_view data, std::string& out, std::string& error) {
 }
 
 bool sha256_file(const std::string& path, std::string& out, std::string& error) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        error = "cannot open " + path;
+    // O_NOFOLLOW: a symlink planted in the cache directory must not redirect
+    // the digest at another file.
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        error = "cannot open " + path + ": " + std::strerror(errno);
+        return false;
+    }
+    struct stat info {};
+    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+        error = "not a regular file: " + path;
+        ::close(fd);
         return false;
     }
     DigestCtx ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
     if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) {
         error = openssl_error("sha256 init failed");
+        ::close(fd);
         return false;
     }
-    std::vector<char> buffer(64U * 1024U);
+    char buffer[64U * 1024U];
     for (;;) {
-        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const std::streamsize got = input.gcount();
+        const ssize_t got = ::read(fd, buffer, sizeof(buffer));
         if (got > 0) {
-            if (EVP_DigestUpdate(ctx.get(), buffer.data(),
-                                 static_cast<std::size_t>(got)) != 1) {
+            if (EVP_DigestUpdate(ctx.get(), buffer, static_cast<std::size_t>(got)) != 1) {
                 error = openssl_error("sha256 update failed");
+                ::close(fd);
                 return false;
             }
             continue;
         }
-        if (input.eof()) {
+        if (got == 0) {
             break;
         }
-        error = "error reading " + path;
+        if (errno == EINTR) {
+            continue;
+        }
+        error = "cannot read " + path + ": " + std::strerror(errno);
+        ::close(fd);
+        return false;
+    }
+    if (::close(fd) != 0) {
+        error = "cannot close " + path + ": " + std::strerror(errno);
         return false;
     }
     unsigned char digest[EVP_MAX_MD_SIZE];
@@ -186,6 +208,10 @@ bool seal(std::string_view key, std::string_view nonce, std::string_view plainte
         return false;
     }
     if (!update_aad(ctx.get(), aad, error)) {
+        return false;
+    }
+    if (!fits_int(plaintext.size())) {
+        error = "aes-gcm plaintext too large";
         return false;
     }
     ciphertext.assign(plaintext.size() + kTagBytes, '\0');
@@ -236,6 +262,10 @@ bool open(std::string_view key, std::string_view nonce, std::string_view ciphert
         return false;
     }
     const std::size_t body_bytes = ciphertext.size() - kTagBytes;
+    if (!fits_int(body_bytes)) {
+        error = "aes-gcm ciphertext too large";
+        return false;
+    }
     plaintext.assign(body_bytes, '\0');
     int produced = 0;
     if (body_bytes > 0) {

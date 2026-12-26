@@ -2,18 +2,21 @@
 // key handling, at-rest encryption). Runs on Linux CI only.
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "cache/CacheStore.h"
 #include "test_support.h"
@@ -698,6 +701,226 @@ TEST_CASE(cache_parse_observed_ms_from_zeek_json) {
     test::require_eq(parse_observed_ms("{\"ts\":-1}"), std::uint64_t{0}, "negative ts");
     test::require_eq(parse_observed_ms("{\"ts\":}"), std::uint64_t{0}, "empty ts");
     test::require_eq(parse_observed_ms("{\"ts\":true}"), std::uint64_t{0}, "boolean ts");
+}
+
+TEST_CASE(cache_parse_observed_ms_clamps_extremes) {
+    using probe::egress::cache::parse_observed_ms;
+    const auto int64_max =
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    // llround() is undefined above the int64 range; huge but finite values are
+    // clamped instead of overflowing.
+    test::require_eq(parse_observed_ms("{\"ts\":1e300}"), int64_max,
+                     "huge ts must clamp to the int64 millisecond limit");
+    test::require_eq(parse_observed_ms("{\"ts\":9.3e15}"), int64_max,
+                     "milliseconds above int64 must clamp");
+    test::require_eq(parse_observed_ms("{\"ts\":1e309}"), std::uint64_t{0},
+                     "infinite ts must be rejected");
+    test::require_eq(parse_observed_ms("{\"ts\":-1e300}"), std::uint64_t{0},
+                     "negative huge ts must be rejected");
+}
+
+TEST_CASE(cache_manifest_io_error_fails_closed) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    const cache::CacheConfig config = make_config(dir.path());
+    std::error_code fs_error;
+    std::filesystem::create_directories(config.directory, fs_error);
+    test::require(!fs_error, "cannot create the cache directory");
+    const std::string manifest_path = cache::CacheStore::manifest_path(config.directory);
+    // A symlink loop makes open(O_NOFOLLOW) fail with ELOOP. That is an I/O
+    // error, not corruption: nothing may be deleted and open() must fail.
+    test::require(::symlink(manifest_path.c_str(), manifest_path.c_str()) == 0,
+                  "cannot create the manifest symlink loop");
+    const std::string segment_path = config.directory + "/seg-0000000000000001.seg";
+    write_file(segment_path, "segment-bytes");
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(!store.open(error), "a manifest I/O error must fail open()");
+    test::require(!store.available(), "store must be unavailable");
+    test::require(store.unavailable_reason().rfind("manifest_io", 0) == 0,
+                  "unavailable reason must be manifest_io: " + store.unavailable_reason());
+    struct stat info {};
+    test::require(::lstat(manifest_path.c_str(), &info) == 0 && S_ISLNK(info.st_mode),
+                  "the manifest symlink must be preserved");
+    test::require(::stat(segment_path.c_str(), &info) == 0,
+                  "segments must be preserved on a manifest I/O error");
+    test::require(audit.contains("CACHE_UNAVAILABLE"), "CACHE_UNAVAILABLE audit missing");
+    test::require(audit.contains("reason=manifest_io"), "manifest_io audit detail missing");
+    test::require(!audit.contains("CACHE_MANIFEST_CORRUPT"),
+                  "an I/O error must not be reported as corruption");
+
+    // The same object may retry; it must still fail closed and keep the files.
+    test::require(!store.open(error), "retry must still fail closed");
+    test::require(!store.available(), "retry must not mark the store available");
+    test::require(::lstat(manifest_path.c_str(), &info) == 0,
+                  "manifest must survive a retry");
+    test::require(::stat(segment_path.c_str(), &info) == 0,
+                  "segment must survive a retry");
+
+    // A directory at the manifest path is an I/O error too (not a regular
+    // file), and must not reset the stream either.
+    test::require(::unlink(manifest_path.c_str()) == 0, "cannot remove the manifest symlink");
+    test::require(::mkdir(manifest_path.c_str(), 0700) == 0,
+                  "cannot create a directory at the manifest path");
+    cache::CacheStore second(config, audit_to(audit));
+    test::require(!second.open(error), "a manifest directory must fail open()");
+    test::require(second.unavailable_reason().rfind("manifest_io", 0) == 0,
+                  "directory manifest must report manifest_io");
+    test::require(::stat(segment_path.c_str(), &info) == 0,
+                  "segment must be preserved when the manifest is a directory");
+}
+
+TEST_CASE(cache_segment_stat_error_fails_closed) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    const cache::CacheConfig config = make_config(dir.path());
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "open failed: " + error);
+        append_ok(store, make_payload(1), 1);
+        test::require(store.commit_open(error), "commit failed: " + error);
+        store.close();
+    }
+    const std::string manifest_path = cache::CacheStore::manifest_path(config.directory);
+    const std::string manifest_before = read_file(manifest_path);
+    const std::string segment_path = config.directory + "/seg-0000000000000001.seg";
+    test::require(::unlink(segment_path.c_str()) == 0, "cannot remove the segment");
+    test::require(::symlink(segment_path.c_str(), segment_path.c_str()) == 0,
+                  "cannot create the segment symlink loop");
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(!store.open(error), "a segment stat ELOOP must fail closed");
+    test::require(!store.available(), "store must be unavailable");
+    test::require(store.unavailable_reason().rfind("segment_stat", 0) == 0,
+                  "unavailable reason must be segment_stat: " + store.unavailable_reason());
+    test::require(audit.contains("CACHE_SEGMENT_STAT_FAILED"),
+                  "CACHE_SEGMENT_STAT_FAILED audit missing");
+    test::require(audit.contains("errno=" + std::to_string(ELOOP)),
+                  "the stat errno must be reported");
+    struct stat info {};
+    test::require(::lstat(segment_path.c_str(), &info) == 0 && S_ISLNK(info.st_mode),
+                  "the segment must be preserved on a stat error");
+    test::require_eq(read_file(manifest_path), manifest_before,
+                     "the manifest must not be rewritten on a segment stat error");
+    test::require(!audit.contains("CACHE_SEGMENT_MISSING"),
+                  "an I/O error must not be reported as a missing segment");
+}
+
+TEST_CASE(cache_segment_size_mismatch_is_removed_immediately) {
+    test::TempDir dir;
+    test::AuditCapture audit;
+    const cache::CacheConfig config = make_config(dir.path());
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "open failed: " + error);
+        append_ok(store, make_payload(1), 1);
+        test::require(store.commit_open(error), "commit failed: " + error);
+        store.close();
+    }
+    const std::string segment_path = config.directory + "/seg-0000000000000001.seg";
+    write_file(segment_path, "short");
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "size mismatch must not brick the cache: " + error);
+    test::require(store.available(), "store must stay available");
+    test::require_eq(store.stats().undelivered_segments, std::uint64_t{0},
+                     "a mismatched segment must not be recovered");
+    struct stat info {};
+    test::require(::stat(segment_path.c_str(), &info) != 0,
+                  "the mismatched segment must be unlinked immediately");
+    test::require(audit.contains("CACHE_SEGMENT_SIZE_MISMATCH"),
+                  "CACHE_SEGMENT_SIZE_MISMATCH audit missing");
+    test::require(audit.contains("CACHE_SEGMENT_MISSING"),
+                  "the removed entry must still be reported as missing");
+    store.close();
+}
+
+TEST_CASE(cache_close_commits_prefix_when_unavailable) {
+    if (::geteuid() == 0) {
+        // Root bypasses directory permissions, so the eviction failure below
+        // cannot be produced. The CI unit tests run as a regular user.
+        return;
+    }
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+    config.max_bytes = 1024;
+    config.segment_events = 1000;
+    config.segment_bytes = 1000000;
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "open failed: " + error);
+    append_ok(store, make_payload(1), 1);
+    append_ok(store, make_payload(2), 2);
+    append_ok(store, make_payload(3), 3);
+    test::require(store.commit_open(error), "commit failed: " + error);
+    append_ok(store, make_payload(4), 4);
+    append_ok(store, make_payload(5), 5);
+    test::require(::chmod(config.directory.c_str(), 0500) == 0,
+                  "cannot make the cache directory read-only");
+    std::uint64_t sequence = 0;
+    test::require_eq(store.append(make_payload(6), sequence, error),
+                     cache::AppendStatus::kUnavailable,
+                     "a failed eviction must stop the cache");
+    test::require(!store.available(), "store must be unavailable after the eviction error");
+    test::require(::chmod(config.directory.c_str(), 0700) == 0,
+                  "cannot restore the cache directory permissions");
+
+    store.close();
+    test::require(audit.contains("CACHE_CLOSE_COMMITTED"),
+                  "close must commit the complete prefix even when unavailable");
+    test::require(!audit.contains("CACHE_OPEN_TAIL_LOST"),
+                  "nothing may be reported lost when the prefix was committed");
+    test::require_eq(store.stats().undelivered_segments, std::uint64_t{2},
+                     "the close-committed prefix must be persisted");
+    test::require_eq(store.stats().undelivered_events, std::uint64_t{5},
+                     "three committed events plus the two close-committed ones");
+
+    cache::CacheStore reopened(config, audit_to(audit));
+    test::require(reopened.open(error), "reopen failed: " + error);
+    test::require_eq(reopened.stats().undelivered_events, std::uint64_t{5},
+                     "recovered events after the close commit");
+    std::uint64_t segment_id = 0;
+    std::vector<std::string> payloads;
+    std::vector<std::uint64_t> sequences;
+    test::require_eq(reopened.load_next_undelivered(segment_id, payloads, sequences, error),
+                     cache::LoadStatus::kLoaded, "load failed: " + error);
+    test::require_eq(payloads.size(), std::size_t{3}, "first segment payload count");
+    reopened.close();
+}
+
+TEST_CASE(cache_close_accounts_lost_open_tail) {
+    if (::geteuid() == 0) {
+        return;
+    }
+    test::TempDir dir;
+    test::AuditCapture audit;
+    const cache::CacheConfig config = make_config(dir.path());
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "open failed: " + error);
+    append_ok(store, make_payload(1), 1);
+    // The rename at close fails (directory not writable), so the tail cannot
+    // be committed; it must be counted and audited, not silently dropped.
+    test::require(::chmod(config.directory.c_str(), 0500) == 0,
+                  "cannot make the cache directory read-only");
+    store.close();
+    test::require(::chmod(config.directory.c_str(), 0700) == 0,
+                  "cannot restore the cache directory permissions");
+    test::require(audit.contains("CACHE_OPEN_TAIL_LOST"),
+                  "CACHE_OPEN_TAIL_LOST audit missing");
+    test::require(audit.contains("events=1"), "the lost event count must be reported");
+    test::require_eq(store.stats().dropped_new_events, std::uint64_t{1},
+                     "the lost tail must be counted as dropped");
+    test::require_eq(store.stats().dropped_new_bytes, std::uint64_t{232},
+                     "the lost tail bytes (80-byte header + 152-byte record)");
+    test::require(!store.available(), "a closed store must not be available");
 }
 
 }  // namespace

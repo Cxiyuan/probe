@@ -207,9 +207,28 @@ WP0 需给出：
   `CACHE_DISCARD_OPEN`；无 manifest 条目的 `.seg` 删除并审计 `CACHE_DISCARD_ORPHAN`；
   manifest 损坏则清空该 stream 目录重置并审计 `CACHE_MANIFEST_CORRUPT`（manifest 是唯一权威，
   不投递不可信数据）。manifest 中 `state=delivered` 但文件尚在（崩溃在 unlink 前）的段
-  **不会重放**，`close()` 正常清理时删除。
-- `open` 段崩溃语义：直接丢弃，不投递、不计入已投递；进程正常 `DoFinish()`/析构时
-  `close()` 会先提交 open 段，因此优雅停机不丢已写入 open 段的事件。
+  **不会重放**，`close()` 正常清理时删除。大小与 manifest 不符的段视为缺失：审计
+  `CACHE_SEGMENT_SIZE_MISMATCH`（expected/actual）后**立即 unlink**，避免下次启动再被当作
+  孤儿重新走一遍删除流程。
+- **恢复的 I/O 错误一律 fail closed**：manifest 读取区分“不存在 / 损坏 / I/O 错误”三类。
+  不存在（ENOENT）视为新目录；解析失败或超过 8 MiB 视为损坏（清空重置 + `CACHE_MANIFEST_CORRUPT`，
+  超限时 detail 记录 `manifest exceeds 8388608 bytes`）；其余 open/fstat/read/close 错误
+  （EACCES/ELOOP/EMFILE/EIO/非普通文件等）视为 I/O 错误：**不删除任何文件、不改写 manifest**，
+  store 置 unavailable（`CACHE_UNAVAILABLE reason=manifest_io`），`open()` 返回 false，可重试。
+  段文件 `stat` 只有 ENOENT 才按缺失删除 manifest 条目并审计 `CACHE_SEGMENT_MISSING`；
+  其他 errno 审计 `CACHE_SEGMENT_STAT_FAILED`（segment + errno/strerror）并 fail closed
+  （条目与文件都保留），避免瞬时 EMFILE/EIO 把未投递数据当成损坏清掉。cache 目录内的
+  manifest、manifest.tmp、`.open`、`.seg` 与 KEK 全部以 `O_NOFOLLOW` 打开，目录本身用
+  `lstat` 拒绝符号链接；`cache_root=/` 在配置解析期直接拒绝（否则会被规范化成空串，缓存落入
+  `/zeek/<stream>`）。
+- `open` 段崩溃语义：硬崩溃直接丢弃，不投递；进程正常 `close()`/`DoFinish()`/析构时
+  `close()` 会把 open 段提交为 committed，**即使 store 已因淘汰/磁盘错误 unavailable** 也提交
+  完整前缀并审计 `CACHE_CLOSE_COMMITTED`；提交失败（rename 或写 manifest 失败，或记录写入失败后
+  `ftruncate` 也失败导致段不可提交）时尾部事件计入 `dropped_new_events/bytes` 并审计
+  `CACHE_OPEN_TAIL_LOST`（segment/events/bytes/reason），不再静默消失。单条记录写失败后先
+  `ftruncate` 回退到上一条记录边界，使段仍以完整记录结尾；`ftruncate` 失败则标记该 open 段
+  不可提交（审计 `CACHE_OPEN_TRUNCATE_FAILED`，拒绝后续 append 与 rotate），绝不把半条记录
+  写进 committed 段。header-only 的 `.open` 在 close/rotate 时直接 unlink。
 
 ### 11.3 加密与密钥（已实现）
 
@@ -251,6 +270,17 @@ WP0 需给出：
   新事件**（不并行直写），以保证首次投递顺序。允许重复：断链重发未 ACK 的记录（段保持
   undelivered，重连后从首个未 ACK 记录继续）。排空失败（load/mark_delivered 失败）保留段并
   重试，审计 `CACHE_DRAIN_FAILED`（1s 限频）；不会为了重试而删除段。
+- **写盘期间的控制面复查**：`cache_pump` 每批（≤64）落盘前都重新读取控制状态（绕过
+  `cache_state_check_ms` 节流）：新鲜 C 时设置 `cache_control_c_`、审计
+  `CACHE_SUPPRESSED_CONTROL_C` 并停止后续批次，控制面恢复 A/unknown 后审计
+  `CACHE_CONTROL_C_CLEARED`。已写批次留在磁盘（A 恢复后照常排空），剩余事件留在有界内存队列。
+  `wait_for_backoff` 先分类再 pump，避免“先写一批再发现 C”。
+- **控制状态文件的信任边界（已知残余风险）**：只校验 `state` 字段与 mtime 新鲜度
+  （`state_max_age_ms`，默认 3000 ms）；文件中的 `pid`/`boot_id`/`epoch` **不校验**。
+  若该文件被替换为新鲜 `state=C`，writer 会在一个状态检查周期（默认 500 ms）内停写缓存；
+  被替换为 `state=A` 则会在下一次分类或批次复查时恢复缓存写入。缓解：状态文件由 connector
+  以 0600 写在同一 connector/writer 共享卷内，writer 只读；部署须保证该路径不能被其他进程
+  写入（pid/boot_id 校验列在 §11.8）。
 - **关闭**：`finish()` 只有在“最后分类为 B + 缓存可用 + 非控制 C”时把内存残留追加到缓存并
   审计 `CACHE_FINISH_FLUSH`；A 或 C 一律丢弃（计入 `dropped_finish`）。已提交段留在磁盘，
   下次启动 `CACHE_RECOVERED` + 排空。
@@ -276,10 +306,17 @@ WP0 需给出：
      （1/1024 限频），writer 追加 `CACHE_DROP_NEW dropped=<n>`（1/64 限频）；
   4. **永不删除 `open` 段，永不反压 capture**；`open` 段本身超过预算时也只能丢弃后续新事件，
      直到 `commit_open()` 把它变成可淘汰的 committed 段。
+- statvfs 失败（拿不到文件系统余量）不等于空间充足：此时只跳过 `min_free_bytes` 检查，
+  `cache_max_bytes` 预算仍强制生效；首次与之后每 1024 次审计 `CACHE_STATVFS_FAILED`
+  （目录/failures/max_bytes），让运维能看到正处于弱约束状态。
 - 预算默认值（provisional）：每 stream `max_bytes=64 MiB`（可配 1 MiB–4 GiB）、
   `segment_bytes=1 MiB`（4 KiB–16 MiB）、`segment_events=4096`、`min_free_bytes=64 MiB`。
 - **未实现**：整盘 20% combined watermark、与 pcap spool 的同盘协调/优先级、按盘而非按 stream
   的预算。数值仍是 WP0 工作；本切片只保证单 stream 有界与淘汰顺序（F6）。
+- **部署注记**：`cache_enabled` 默认开启，目录默认 `/xbits/data/cache/kafka-logs-push`，
+  KEK 默认 `/xbits/etc/probe/cache-key`。若部署未挂载 `/xbits`，缓存会落在容器可写层：
+  pod 重启即丢失、且占用容器磁盘（KEK 缺失时则 `CACHE_UNAVAILABLE reason=key`，降级为
+  有界内存队列）。生产部署必须挂载 `/xbits` 并保证 KEK 就位。
 
 ### 11.6 审计事件（已实现）
 
@@ -294,6 +331,10 @@ WP0 需给出：
 - 完整性/淘汰：`CACHE_SEGMENT_DELIVERED`（每段）、`CACHE_EVICT_UNDELIVERED`（每段）、
   `CACHE_DROP_NEW`（store 1/1024，writer 1/64）、`CACHE_DISCARD_OPEN`、`CACHE_DISCARD_ORPHAN`、
   `CACHE_MANIFEST_CORRUPT`、`CACHE_SEGMENT_MISSING`、`CACHE_CORRUPT_SEGMENT`。
+- 故障与恢复细节：`CACHE_SEGMENT_STAT_FAILED`（fail closed，含 segment/errno）、
+  `CACHE_SEGMENT_SIZE_MISMATCH`（expected/actual，立即删除）、`CACHE_OPEN_TRUNCATE_FAILED`、
+  `CACHE_CLOSE_COMMITTED`、`CACHE_OPEN_TAIL_LOST`（events/bytes/reason）、
+  `CACHE_STATVFS_FAILED`（1/1024 限频）。
 - `stats`/`final`/`CLASSIFIED_B` 行内含 cache 字节/事件/最旧 `observed_at`/淘汰/丢弃/排空计数。
 - **未实现**：健康接口/指标端点（BFF 可用的 `cache_unavailable` 字段）。当前只能从审计日志解释，
   健康/统计暴露单列后续。
@@ -338,4 +379,8 @@ CI：`zeek-writer`（writer-core ASan/UBSan + writer-e2e）、`zeek-ndpi`、`ci`
 5. KEK 轮换（active/previous、按段重加密）、KMS；属主/属组 `probe:probe`、`root:probe 0640` 部署化。
 6. Kafka TLS/SASL/ACL/retention（connector 侧；e2e 目前仍是 mock Kafka 明文）。
 7. F5 自动恢复阈值（3 次/30s）与 F12 控制面降级直写判定。
-8. 只读目录/ENOSPC 故障注入（F7 完整化）与缓存 reopen 丢弃旧 open 尾部的显式测试。
+8. 只读目录/ENOSPC 故障注入（F7 完整化）：已补只读目录下的 close 前缀提交、open 尾部丢失计数、
+   manifest/段文件 I/O fail-closed 用例；ENOSPC 注入仍未做。进程内 reopen 已改为先 close 旧
+   store（不再丢弃 open 尾部）；硬崩溃丢弃 `.open` 仍按 §11.2 设计。
+9. 控制状态文件的 `pid`/`boot_id`/`epoch` 校验（§11.4 残余风险）：当前只校验 `state` 字段与
+   mtime 新鲜度。

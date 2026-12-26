@@ -124,23 +124,41 @@ UdsClient::~UdsClient() {
 }
 
 bool UdsClient::start(std::string& error) {
+    // Check before touching the cache: a second start() must neither replace
+    // cache_ (the sender may be using it) nor reset its counters.
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (started_) {
+            error = "writer client already started";
+            return false;
+        }
+        if (starting_) {
+            error = "writer client is starting";
+            return false;
+        }
+        starting_ = true;
+    }
     // Opening the cache performs bounded setup I/O (mkdir/key read/recovery)
     // on the writer backend thread, never on enqueue().
     open_cache();
     std::lock_guard<std::mutex> lock(mu_);
     if (started_) {
         error = "writer client already started";
+        starting_ = false;
         return false;
     }
     try {
         sender_ = std::thread(&UdsClient::sender_loop, this);
     } catch (const std::exception& exception) {
+        starting_ = false;
         error = std::string("cannot start writer thread: ") + exception.what();
         return false;
     } catch (...) {
+        starting_ = false;
         error = "cannot start writer thread";
         return false;
     }
+    starting_ = false;
     started_ = true;
     return true;
 }
@@ -1319,6 +1337,10 @@ void UdsClient::enter_kafka_unavailable_locked(std::uint64_t seq,
 }
 
 void UdsClient::open_cache() {
+    // Never replace a live store without closing it first: its destructor
+    // discards the open tail by design (crash semantics), which on this path
+    // would silently drop events that could still be committed.
+    close_cache();
     if (!config_.cache_enabled) {
         std::lock_guard<std::mutex> lock(mu_);
         cache_enabled_ = false;
@@ -1519,6 +1541,32 @@ void UdsClient::classify_b_locked(std::unique_lock<std::mutex>& lock,
     }
 }
 
+void UdsClient::refresh_control_for_pump_locked(std::unique_lock<std::mutex>& lock) {
+    if (!cache_enabled_) {
+        return;
+    }
+    // Deliberately ignores cache_state_check_ms: the pump may append several
+    // 64-event batches back to back, and a fresh control C must stop that
+    // within one batch. The read is outside mu_ like classify_b_locked.
+    lock.unlock();
+    const ControlView view = read_control_state();
+    lock.lock();
+    last_control_check_ = Clock::now();
+    if (kafka_unavailable_ || stopping_ || connected_ || connection_failed_) {
+        return;
+    }
+    const bool suppress = view == ControlView::kFreshC;
+    if (suppress && !cache_control_c_) {
+        cache_control_c_ = true;
+        queue_audit_locked("CACHE_SUPPRESSED_CONTROL_C",
+                           "control=C " + cache_detail_locked());
+    } else if (!suppress && cache_control_c_) {
+        cache_control_c_ = false;
+        queue_audit_locked("CACHE_CONTROL_C_CLEARED",
+                           "control=" + std::string(control_view_name(view)));
+    }
+}
+
 void UdsClient::cache_pump(std::unique_lock<std::mutex>& lock) {
     if (kafka_unavailable_ || stopping_ || connected_ || connection_failed_) {
         return;
@@ -1536,6 +1584,14 @@ void UdsClient::cache_pump(std::unique_lock<std::mutex>& lock) {
     bool unavailable = false;
 
     for (;;) {
+        // Re-read the control state before every batch so a fresh control C
+        // suppresses the remaining disk writes immediately; already written
+        // batches stay in the cache and are delivered after A returns.
+        refresh_control_for_pump_locked(lock);
+        if (kafka_unavailable_ || stopping_ || connected_ || connection_failed_ ||
+            cache_control_c_ || !cache_available_ || !cache_ || !cache_enabled_) {
+            break;
+        }
         std::vector<std::string> batch;
         batch.reserve(kCachePumpBatch);
         while (batch.size() < kCachePumpBatch) {
@@ -1672,18 +1728,19 @@ void UdsClient::wait_for_backoff(std::unique_lock<std::mutex>& lock,
     const auto deadline = Clock::now() + std::chrono::milliseconds(
                                             std::min<std::uint64_t>(backoff_ms, 600000ULL));
     while (!stopping_ && !kafka_unavailable_) {
+        // Refresh the SPK-04 control view before pumping: a fresh control C
+        // must suppress this round of disk writes (cache_pump re-checks the
+        // state before every batch as well).
+        classify_b_locked(lock, "backoff");
+        if (stopping_ || kafka_unavailable_) {
+            return;
+        }
         cache_pump(lock);
         if (stopping_ || kafka_unavailable_) {
             return;
         }
         const auto now = Clock::now();
         if (now >= deadline) {
-            return;
-        }
-        // Refresh the SPK-04 control view so a fresh control C suppresses
-        // cache writes promptly.
-        classify_b_locked(lock, "backoff");
-        if (stopping_ || kafka_unavailable_) {
             return;
         }
         auto slice_end = deadline;
@@ -1711,6 +1768,8 @@ void UdsClient::load_replay_segment(std::unique_lock<std::mutex>& lock) {
     std::string error;
     std::uint64_t segment_id = 0;
     std::vector<std::string> payloads;
+    // The cache returns the per-stream sequences for completeness only; replay
+    // order is the on-disk record order, so they are not kept in ReplayState.
     std::vector<std::uint64_t> sequences;
     bool committed = false;
     {
@@ -1750,7 +1809,6 @@ void UdsClient::load_replay_segment(std::unique_lock<std::mutex>& lock) {
         replay_.active = true;
         replay_.segment_id = segment_id;
         replay_.payloads = std::move(payloads);
-        replay_.sequences = std::move(sequences);
         cache_drain_episode_ = true;
         drain_retry_after_ = Clock::time_point{};
         queue_audit_locked("CACHE_DRAIN_START",

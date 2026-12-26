@@ -136,8 +136,11 @@ public:
 
     // Creates/validates the directory, loads the KEK, recovers committed
     // segments and discards open/orphan data. Returns false and leaves the
-    // store unavailable on any key/disk/permission failure. Never falls back
-    // to plaintext.
+    // store unavailable on any key/disk/permission failure. Manifest read
+    // errors fail closed (nothing is deleted); only a missing or corrupt
+    // manifest resets the directory. May be retried on the same object after
+    // a failure (recovery rebuilds all state from disk). Never falls back to
+    // plaintext.
     bool open(std::string& error);
 
     bool available() const noexcept { return available_.load(std::memory_order_relaxed); }
@@ -170,9 +173,12 @@ public:
     // retried; nothing is lost.
     bool mark_delivered(std::uint64_t segment_id, std::string& error);
 
-    // Graceful shutdown: commits the open segment. Crash semantics are the
-    // destructor's (close the fd without committing, so the open tail is
-    // discarded on the next open).
+    // Graceful shutdown: commits the complete open-segment prefix even when
+    // the store is unavailable and reaps delivered segments. A tail that
+    // cannot be committed is counted as dropped and audited
+    // (CACHE_OPEN_TAIL_LOST) instead of disappearing silently. Crash
+    // semantics are the destructor's (close the fd without committing, so
+    // the open tail is discarded on the next open).
     void close();
 
     bool closed() const noexcept { return closed_; }
@@ -201,8 +207,18 @@ private:
         std::map<std::uint64_t, SegmentMeta> segments;
     };
 
+    // Manifest classification. Missing and corrupt manifests may be reset
+    // (with an audit); an I/O error must fail closed and keep every file so
+    // a transient EMFILE/EIO/EACCES cannot destroy undelivered events.
+    enum class ManifestStatus {
+        kLoaded,
+        kMissing,
+        kCorrupt,
+        kIoError,
+    };
+
     bool load_key(std::string& key, std::string& error);
-    bool load_manifest(Manifest& manifest, bool& exists, std::string& error);
+    ManifestStatus load_manifest(Manifest& manifest, std::string& error);
     bool write_manifest(std::string& error);
     bool recover(std::string& error);
 
@@ -245,6 +261,9 @@ private:
     std::uint64_t open_oldest_observed_ms_ = 0;
     std::uint64_t open_newest_observed_ms_ = 0;
     std::string open_dek_;
+    // Set when a failed record write could not be truncated away; the open
+    // segment must then never be committed (its tail is not a whole record).
+    bool open_uncommittable_ = false;
 
     bool opened_ = false;
     bool closed_ = false;
@@ -253,6 +272,7 @@ private:
 
     // Rate limiting for repeated space-drop audits.
     std::uint64_t last_drop_audit_events_ = 0;
+    mutable std::atomic<std::uint64_t> stat_statvfs_failures_{0};
 
     mutable std::atomic<bool> available_{false};
     mutable std::atomic<std::uint64_t> stat_appended_events_{0};

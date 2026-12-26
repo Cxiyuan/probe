@@ -187,13 +187,20 @@ bool parse_client_config(const std::map<std::string, std::string>& values,
         error = "writer option cache_enabled must be 0/1/T/F/true/false";
         return false;
     }
-    if (get_string(values, "cache_root", out.cache_root) &&
-        !valid_cache_path(out.cache_root)) {
-        error = "writer option cache_root must be an absolute path";
-        return false;
-    }
-    if (!out.cache_root.empty() && out.cache_root.back() == '/') {
-        out.cache_root.pop_back();
+    if (get_string(values, "cache_root", out.cache_root)) {
+        if (!valid_cache_path(out.cache_root)) {
+            error = "writer option cache_root must be an absolute path";
+            return false;
+        }
+        // Normalize trailing slashes; "/" itself would normalize to an empty
+        // string and silently put the cache in /zeek/<stream>, so reject it.
+        while (out.cache_root.size() > 1 && out.cache_root.back() == '/') {
+            out.cache_root.pop_back();
+        }
+        if (out.cache_root == "/") {
+            error = "writer option cache_root must not be /";
+            return false;
+        }
     }
     if (get_string(values, "cache_key_file", out.cache_key_file) &&
         !valid_cache_path(out.cache_key_file)) {

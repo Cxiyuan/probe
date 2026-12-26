@@ -169,7 +169,6 @@ private:
         bool active = false;
         std::uint64_t segment_id = 0;
         std::vector<std::string> payloads;
-        std::vector<std::uint64_t> sequences;
         std::size_t next_index = 0;
         // Per-connection seq of replay index 0 (0 until the first record of
         // this segment is sent on the current connection).
@@ -206,6 +205,10 @@ private:
     ControlView read_control_state() const;
     static const char* control_view_name(ControlView view);
     void classify_b_locked(std::unique_lock<std::mutex>& lock, const std::string& trigger);
+    // Unthrottled control-state read used between cache_batches: a fresh
+    // control C must stop disk writes within one batch, not after the
+    // 500 ms classification interval.
+    void refresh_control_for_pump_locked(std::unique_lock<std::mutex>& lock);
     void cache_pump(std::unique_lock<std::mutex>& lock);
     void wait_for_backoff(std::unique_lock<std::mutex>& lock, std::uint64_t backoff_ms);
     void load_replay_segment(std::unique_lock<std::mutex>& lock);
@@ -247,6 +250,7 @@ private:
     bool stopping_ = false;
     bool finishing_ = false;
     bool started_ = false;
+    bool starting_ = false;
     bool finish_started_ = false;
     bool final_audited_ = false;
 

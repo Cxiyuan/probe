@@ -186,7 +186,17 @@ bool ensure_directory(const std::string& path, std::string& error) {
         position = slash + 1;
     }
     struct stat info {};
-    if (::stat(path.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) {
+    // lstat: the final path must be a real directory, never a symlink that
+    // could redirect the cache (and its 0600 files) elsewhere.
+    if (::lstat(path.c_str(), &info) != 0) {
+        error = "cannot stat cache directory " + path + ": " + std::strerror(errno);
+        return false;
+    }
+    if (S_ISLNK(info.st_mode)) {
+        error = "cache path must not be a symlink: " + path;
+        return false;
+    }
+    if (!S_ISDIR(info.st_mode)) {
         error = "cache path is not a directory: " + path;
         return false;
     }
@@ -197,17 +207,38 @@ bool ensure_directory(const std::string& path, std::string& error) {
     return true;
 }
 
-bool read_file_limited(const std::string& path, std::size_t max_bytes, std::string& out,
-                       bool& missing, std::string& error) {
-    missing = false;
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+enum class FileReadStatus {
+    kOk,
+    // The file does not exist (ENOENT); callers treat this as "nothing yet".
+    kMissing,
+    // The file exceeds the caller's limit; the content is not trusted.
+    kTooLarge,
+    // Any other open/read/stat failure (EACCES, ELOOP, EMFILE, EIO, EISDIR,
+    // ...). Callers must fail closed: the file is not damaged, it is just not
+    // readable right now.
+    kIoError,
+};
+
+FileReadStatus read_file_limited(const std::string& path, std::size_t max_bytes,
+                                 std::string& out, std::string& error) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         if (errno == ENOENT) {
-            missing = true;
-            return false;
+            return FileReadStatus::kMissing;
         }
         error = "cannot open " + path + ": " + std::strerror(errno);
-        return false;
+        return FileReadStatus::kIoError;
+    }
+    struct stat info {};
+    if (::fstat(fd, &info) != 0) {
+        error = "cannot stat " + path + ": " + std::strerror(errno);
+        ::close(fd);
+        return FileReadStatus::kIoError;
+    }
+    if (!S_ISREG(info.st_mode)) {
+        error = "not a regular file: " + path;
+        ::close(fd);
+        return FileReadStatus::kIoError;
     }
     out.clear();
     char buffer[64U * 1024U];
@@ -217,7 +248,7 @@ bool read_file_limited(const std::string& path, std::size_t max_bytes, std::stri
             if (out.size() + static_cast<std::size_t>(got) > max_bytes) {
                 error = "file too large: " + path;
                 ::close(fd);
-                return false;
+                return FileReadStatus::kTooLarge;
             }
             out.append(buffer, static_cast<std::size_t>(got));
             continue;
@@ -230,10 +261,14 @@ bool read_file_limited(const std::string& path, std::size_t max_bytes, std::stri
         }
         error = "cannot read " + path + ": " + std::strerror(errno);
         ::close(fd);
-        return false;
+        return FileReadStatus::kIoError;
     }
-    ::close(fd);
-    return true;
+    if (::close(fd) != 0) {
+        error = "cannot close " + path + ": " + std::strerror(errno);
+        out.clear();
+        return FileReadStatus::kIoError;
+    }
+    return FileReadStatus::kOk;
 }
 
 bool unlink_if_exists(const std::string& path) {
@@ -380,8 +415,15 @@ std::uint64_t parse_observed_ms(std::string_view payload) {
         return 0;
     }
     const double millis = seconds * 1000.0;
-    if (millis >= static_cast<double>(std::numeric_limits<std::uint64_t>::max())) {
+    // llround() is undefined for values outside the int64 range; clamp first
+    // (a huge but finite ts keeps the event, it just pins the timestamp).
+    const double max_millis =
+        static_cast<double>(std::numeric_limits<std::int64_t>::max());
+    if (!std::isfinite(millis)) {
         return 0;
+    }
+    if (millis >= max_millis) {
+        return static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
     }
     return static_cast<std::uint64_t>(std::llround(millis));
 }
@@ -400,9 +442,16 @@ CacheStore::~CacheStore() {
 
 bool CacheStore::open(std::string& error) {
     error.clear();
-    if (opened_) {
-        return available();
+    if (opened_ && available()) {
+        return true;
     }
+    if (closed_) {
+        error = "cache store is closed";
+        return false;
+    }
+    // A previous open() may have failed (missing KEK, manifest/segment I/O).
+    // Retrying the same object is allowed: recover() rebuilds all state from
+    // disk. The writer also rebuilds the store after its reopen interval.
     opened_ = true;
 
     if (config_.directory.empty() || config_.directory.front() != '/') {
@@ -431,6 +480,10 @@ bool CacheStore::open(std::string& error) {
     }
 
     available_.store(true, std::memory_order_relaxed);
+    // A successful retry clears the previous failure so a later failure is
+    // audited again instead of being swallowed by the report-once flag.
+    unavailable_reason_.clear();
+    unavailable_reported_ = false;
     publish_stats();
     audit("CACHE_OPEN", "segments=" + std::to_string(segments_.size()) +
                             " bytes=" + std::to_string(total_segment_bytes_) +
@@ -493,19 +546,24 @@ bool CacheStore::load_key(std::string& key, std::string& error) {
     return true;
 }
 
-bool CacheStore::load_manifest(Manifest& manifest, bool& exists, std::string& error) {
+CacheStore::ManifestStatus CacheStore::load_manifest(Manifest& manifest, std::string& error) {
     const std::string path = manifest_path(config_.directory);
     std::string text;
-    bool missing = false;
-    if (!read_file_limited(path, kMaxManifestBytes, text, missing, error)) {
-        exists = false;
-        if (missing) {
-            error.clear();
-            return true;
-        }
-        return false;
+    const FileReadStatus read_status =
+        read_file_limited(path, kMaxManifestBytes, text, error);
+    if (read_status == FileReadStatus::kMissing) {
+        error.clear();
+        return ManifestStatus::kMissing;
     }
-    exists = true;
+    if (read_status == FileReadStatus::kTooLarge) {
+        // Far above any manifest this plugin writes: treat it as corruption
+        // (reset allowed) but keep the "too large" detail in the audit.
+        error = "manifest exceeds " + std::to_string(kMaxManifestBytes) + " bytes";
+        return ManifestStatus::kCorrupt;
+    }
+    if (read_status == FileReadStatus::kIoError) {
+        return ManifestStatus::kIoError;
+    }
     manifest = Manifest{};
     std::size_t position = 0;
     bool first = true;
@@ -522,7 +580,7 @@ bool CacheStore::load_manifest(Manifest& manifest, bool& exists, std::string& er
         if (first) {
             if (line != "probe-egress-cache 1") {
                 error = "unexpected manifest header";
-                return false;
+                return ManifestStatus::kCorrupt;
             }
             first = false;
             continue;
@@ -530,21 +588,21 @@ bool CacheStore::load_manifest(Manifest& manifest, bool& exists, std::string& er
         if (line.compare(0, 7, "key_id=") == 0) {
             if (!hex_decode(line.substr(7), kKeyIdBytes, manifest.key_id)) {
                 error = "invalid manifest key_id";
-                return false;
+                return ManifestStatus::kCorrupt;
             }
             continue;
         }
         if (line.compare(0, 13, "next_segment=") == 0) {
             if (!parse_u64_text(line.substr(13), manifest.next_segment)) {
                 error = "invalid manifest next_segment";
-                return false;
+                return ManifestStatus::kCorrupt;
             }
             continue;
         }
         if (line.compare(0, 14, "next_sequence=") == 0) {
             if (!parse_u64_text(line.substr(14), manifest.next_sequence)) {
                 error = "invalid manifest next_sequence";
-                return false;
+                return ManifestStatus::kCorrupt;
             }
             continue;
         }
@@ -552,13 +610,13 @@ bool CacheStore::load_manifest(Manifest& manifest, bool& exists, std::string& er
             const auto tokens = manifest_tokens(line.substr(8));
             if (tokens.empty()) {
                 error = "invalid manifest segment line";
-                return false;
+                return ManifestStatus::kCorrupt;
             }
             SegmentMeta meta;
             const auto state_it = tokens.find("state");
             if (state_it == tokens.end()) {
                 error = "manifest segment without state";
-                return false;
+                return ManifestStatus::kCorrupt;
             }
             if (state_it->second == "committed") {
                 meta.delivered = false;
@@ -566,7 +624,7 @@ bool CacheStore::load_manifest(Manifest& manifest, bool& exists, std::string& er
                 meta.delivered = true;
             } else {
                 error = "manifest segment has an invalid state";
-                return false;
+                return ManifestStatus::kCorrupt;
             }
             if (!token_u64(tokens, "id", meta.id, true) ||
                 !token_u64(tokens, "bytes", meta.file_bytes, true) ||
@@ -578,27 +636,27 @@ bool CacheStore::load_manifest(Manifest& manifest, bool& exists, std::string& er
                 !token_hex(tokens, "key_id", kKeyIdBytes, meta.key_id, true) ||
                 !token_hex(tokens, "sha256", 32, meta.sha256, true)) {
                 error = "manifest segment has invalid fields";
-                return false;
+                return ManifestStatus::kCorrupt;
             }
             if (meta.id == 0 || meta.file_bytes == 0 || meta.events == 0 ||
                 meta.last_sequence < meta.first_sequence) {
                 error = "manifest segment has inconsistent counters";
-                return false;
+                return ManifestStatus::kCorrupt;
             }
             if (!manifest.segments.emplace(meta.id, meta).second) {
                 error = "duplicate manifest segment id";
-                return false;
+                return ManifestStatus::kCorrupt;
             }
             continue;
         }
         error = "unexpected manifest line";
-        return false;
+        return ManifestStatus::kCorrupt;
     }
     if (first) {
         error = "empty manifest";
-        return false;
+        return ManifestStatus::kCorrupt;
     }
-    return true;
+    return ManifestStatus::kLoaded;
 }
 
 bool CacheStore::write_manifest(std::string& error) {
@@ -625,7 +683,8 @@ bool CacheStore::write_manifest(std::string& error) {
 
     const std::string path = manifest_path(config_.directory);
     const std::string temp_path = path + ".tmp";
-    const int fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    const int fd = ::open(temp_path.c_str(),
+                          O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         error = "cannot open manifest temp file: " + std::string(std::strerror(errno));
         return false;
@@ -661,11 +720,24 @@ bool CacheStore::write_manifest(std::string& error) {
 
 bool CacheStore::recover(std::string& error) {
     Manifest manifest;
-    bool exists = false;
-    if (!load_manifest(manifest, exists, error)) {
+    const ManifestStatus manifest_status = load_manifest(manifest, error);
+    if (manifest_status == ManifestStatus::kIoError) {
+        // A transient I/O error (EMFILE/EIO/EACCES/ELOOP/...) is not
+        // corruption: the manifest and every segment may still be perfectly
+        // valid. Never delete anything; stay unavailable and retry later.
+        segments_.clear();
+        undelivered_order_.clear();
+        undelivered_bytes_ = 0;
+        undelivered_events_ = 0;
+        total_segment_bytes_ = 0;
+        mark_unavailable("manifest_io", error);
+        return false;
+    }
+    bool exists = manifest_status == ManifestStatus::kLoaded;
+    if (manifest_status == ManifestStatus::kCorrupt) {
         audit("CACHE_MANIFEST_CORRUPT", error + " dir=" + config_.directory);
-        // The manifest is the authority. Without it no segment can be
-        // trusted, so reset the directory instead of delivering garbage.
+        // The manifest is the authority. Without a readable one no segment can
+        // be trusted, so reset the directory instead of delivering garbage.
         for (const auto& entry : list_segments(config_.directory)) {
             unlink_if_exists(segment_path(entry.first, entry.second));
         }
@@ -739,10 +811,42 @@ bool CacheStore::recover(std::string& error) {
             const SegmentMeta meta = it->second;
             struct stat info {};
             const std::string path = segment_path(meta.id, false);
-            if (::stat(path.c_str(), &info) != 0 ||
-                static_cast<std::uint64_t>(info.st_size) != meta.file_bytes) {
-                // Manifest entry without a matching file: the delivered
-                // cleanup already removed it, or the file was lost.
+            if (::stat(path.c_str(), &info) != 0) {
+                const int stat_errno = errno;
+                if (stat_errno == ENOENT) {
+                    // The delivered cleanup already removed the file, or it
+                    // was lost. That is a real gap but not an I/O fault.
+                    ++missing_files;
+                    it = manifest.segments.erase(it);
+                    continue;
+                }
+                // EACCES/EIO/ELOOP/...: the segment may be fine, we just
+                // cannot see it. Fail closed: keep the manifest entry and the
+                // file; never rewrite the manifest or unlink anything.
+                const std::string detail =
+                    "segment=" + std::to_string(meta.id) +
+                    " errno=" + std::to_string(stat_errno) + " (" +
+                    std::strerror(stat_errno) + ")";
+                audit("CACHE_SEGMENT_STAT_FAILED", detail);
+                // Do not keep a partially loaded view around: the store is
+                // unavailable and a retry rebuilds it from the manifest.
+                segments_.clear();
+                undelivered_order_.clear();
+                undelivered_bytes_ = 0;
+                undelivered_events_ = 0;
+                total_segment_bytes_ = 0;
+                mark_unavailable("segment_stat", detail);
+                return false;
+            }
+            if (static_cast<std::uint64_t>(info.st_size) != meta.file_bytes) {
+                // Size mismatch: the file cannot be the segment the manifest
+                // committed. Drop the entry and unlink the file right away so
+                // it cannot be picked up as an orphan on the next start.
+                audit("CACHE_SEGMENT_SIZE_MISMATCH",
+                      "segment=" + std::to_string(meta.id) +
+                          " expected=" + std::to_string(meta.file_bytes) +
+                          " actual=" + std::to_string(static_cast<std::uint64_t>(info.st_size)));
+                (void)::unlink(path.c_str());
                 ++missing_files;
                 it = manifest.segments.erase(it);
                 continue;
@@ -812,7 +916,8 @@ bool CacheStore::open_segment(std::string& error) {
     header.append(wrapped);
 
     const std::string path = segment_path(open_id_, true);
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    const int fd =
+        ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         error = "cannot create segment " + path + ": " + std::strerror(errno);
         return false;
@@ -828,6 +933,7 @@ bool CacheStore::open_segment(std::string& error) {
     open_dek_ = std::move(dek);
     open_bytes_ = header.size();
     open_events_ = 0;
+    open_uncommittable_ = false;
     open_first_sequence_ = 0;
     open_last_sequence_ = 0;
     open_oldest_observed_ms_ = 0;
@@ -859,7 +965,19 @@ bool CacheStore::write_record(std::string_view payload, std::uint64_t observed_m
     frame.append(nonce);
     frame.append(sealed);
     if (!write_all(open_fd_, frame.data(), frame.size())) {
-        error = "cannot append segment record: " + std::string(std::strerror(errno));
+        const int write_errno = errno;
+        error = "cannot append segment record: " + std::string(std::strerror(write_errno));
+        // Drop the half-written frame so the segment still ends on a record
+        // boundary. If even that fails the segment must never be committed.
+        if (::ftruncate(open_fd_, static_cast<off_t>(open_bytes_)) != 0) {
+            const int truncate_errno = errno;
+            open_uncommittable_ = true;
+            audit("CACHE_OPEN_TRUNCATE_FAILED",
+                  "segment=" + std::to_string(open_id_) +
+                      " bytes=" + std::to_string(open_bytes_) +
+                      " errno=" + std::to_string(truncate_errno) + " (" +
+                      std::strerror(truncate_errno) + ")");
+        }
         return false;
     }
     open_bytes_ += frame.size();
@@ -883,9 +1001,11 @@ AppendStatus CacheStore::append(std::string_view payload, std::uint64_t& sequenc
         error = payload.empty() ? "empty payload" : "payload above 1 MiB";
         return AppendStatus::kInvalid;
     }
-    if (open_fd_ < 0 && open_bytes_ > 0) {
-        // Should not happen: a previous open segment lost its fd.
-        error = "cache open segment is inconsistent";
+    if (open_uncommittable_ || (open_fd_ < 0 && open_bytes_ > 0)) {
+        // Should not happen: a previous open segment lost its fd or its tail
+        // could not be truncated. Stop writing rather than corrupt it more.
+        error = open_uncommittable_ ? "cache open segment is not committable"
+                                    : "cache open segment is inconsistent";
         mark_unavailable("io", error);
         return AppendStatus::kUnavailable;
     }
@@ -949,6 +1069,13 @@ AppendStatus CacheStore::append(std::string_view payload, std::uint64_t& sequenc
 }
 
 bool CacheStore::rotate_locked(std::string& error) {
+    if (open_uncommittable_) {
+        // A failed write could not be truncated away, so the tail is not a
+        // whole record. Committing it would make recovery treat the segment
+        // as corrupt and delete it wholesale.
+        error = "open segment is not committable after a failed truncate";
+        return false;
+    }
     if (open_fd_ < 0) {
         if (open_bytes_ > 0) {
             error = "open segment lost its file descriptor before commit";
@@ -957,10 +1084,16 @@ bool CacheStore::rotate_locked(std::string& error) {
         return true;
     }
     if (open_events_ == 0) {
+        // Header-only segment: nothing to deliver, remove the file instead of
+        // leaving an empty .open behind for the next recovery to discard.
+        const std::uint64_t id = open_id_;
         ::close(open_fd_);
         open_fd_ = -1;
         open_bytes_ = 0;
         open_dek_.clear();
+        if (id != 0) {
+            (void)::unlink(segment_path(id, true).c_str());
+        }
         return true;
     }
     const std::uint64_t id = open_id_;
@@ -1058,6 +1191,16 @@ bool CacheStore::needs_space(std::size_t projected_bytes) const {
     }
     const std::uint64_t free_bytes = filesystem_free_bytes();
     if (free_bytes == std::numeric_limits<std::uint64_t>::max()) {
+        // The max_bytes bound above is still enforced; only the filesystem
+        // free-space guard is skipped. Audit (rate limited) so an operator
+        // can see that the weaker bound is in effect.
+        const std::uint64_t failures =
+            stat_statvfs_failures_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (failures == 1 || failures % 1024 == 0) {
+            audit("CACHE_STATVFS_FAILED",
+                  "dir=" + config_.directory + " failures=" + std::to_string(failures) +
+                      " max_bytes=" + std::to_string(config_.max_bytes));
+        }
         return false;
     }
     return free_bytes < config_.min_free_bytes ||
@@ -1250,13 +1393,20 @@ LoadStatus CacheStore::read_segment(const SegmentMeta& meta,
     }
     const std::string path = segment_path(meta.id, false);
     std::string data;
-    bool missing = false;
     std::string read_error;
-    if (!read_file_limited(path, kMaxSegmentFileBytes, data, missing, read_error)) {
-        if (missing) {
-            error = "segment file is missing";
-            return LoadStatus::kCorrupt;
-        }
+    const FileReadStatus read_status =
+        read_file_limited(path, kMaxSegmentFileBytes, data, read_error);
+    if (read_status == FileReadStatus::kMissing) {
+        // ENOENT is an explicit gap between manifest and disk: corruption.
+        error = "segment file is missing";
+        return LoadStatus::kCorrupt;
+    }
+    if (read_status == FileReadStatus::kTooLarge) {
+        error = "segment file exceeds the manifest limit";
+        return LoadStatus::kCorrupt;
+    }
+    if (read_status == FileReadStatus::kIoError) {
+        // Do not delete a segment we merely could not read; retry later.
         error = read_error;
         return LoadStatus::kError;
     }
@@ -1422,11 +1572,72 @@ void CacheStore::close() {
         return;
     }
     closed_ = true;
-    if (available_.load(std::memory_order_relaxed)) {
-        std::string error;
-        if (!rotate_locked(error)) {
-            audit("CACHE_COMMIT_FAILED", "during close: " + error);
+
+    // P2-1: commit the complete prefix even when the store went unavailable
+    // (eviction/commit error). Only the open tail is at risk here; committed
+    // segments and the manifest are already durable.
+    std::string commit_error;
+    bool rotate_attempted = false;
+    bool committed = false;
+    if (open_events_ > 0) {
+        if (open_uncommittable_) {
+            commit_error = "open segment is not committable after a failed truncate";
+        } else if (open_fd_ < 0) {
+            commit_error = "open segment lost its file descriptor before commit";
+        } else {
+            rotate_attempted = true;
+            const std::uint64_t id = open_id_;
+            const std::uint64_t events = open_events_;
+            const std::uint64_t bytes = open_bytes_;
+            if (rotate_locked(commit_error)) {
+                committed = true;
+                audit("CACHE_CLOSE_COMMITTED",
+                      "segment=" + std::to_string(id) +
+                          " events=" + std::to_string(events) +
+                          " bytes=" + std::to_string(bytes));
+            }
         }
+    } else if (open_fd_ >= 0) {
+        // Header-only segment: rotate_locked unlinks the empty file. If even
+        // that failed, no event is at risk; the empty file is discarded by the
+        // next recovery, so just drop the counters.
+        std::string drop_error;
+        if (!rotate_locked(drop_error)) {
+            open_bytes_ = 0;
+            open_dek_.clear();
+        }
+    }
+
+    if (!committed && open_events_ > 0) {
+        // The tail never reached the manifest. Account it as dropped and
+        // report it instead of letting the destructor discard it silently.
+        const std::uint64_t lost_id = open_id_;
+        const std::uint64_t lost_events = open_events_;
+        const std::uint64_t lost_bytes = open_bytes_;
+        if (open_fd_ >= 0) {
+            ::close(open_fd_);
+            open_fd_ = -1;
+        }
+        stat_dropped_new_ += lost_events;
+        stat_dropped_new_bytes_ += lost_bytes;
+        open_bytes_ = 0;
+        open_events_ = 0;
+        open_first_sequence_ = 0;
+        open_last_sequence_ = 0;
+        open_oldest_observed_ms_ = 0;
+        open_newest_observed_ms_ = 0;
+        open_dek_.clear();
+        audit("CACHE_OPEN_TAIL_LOST",
+              "segment=" + std::to_string(lost_id) +
+                  " events=" + std::to_string(lost_events) +
+                  " bytes=" + std::to_string(lost_bytes) + " reason=" +
+                  (commit_error.empty() ? std::string("unknown") : commit_error));
+    }
+    if (rotate_attempted && !committed) {
+        audit("CACHE_COMMIT_FAILED", "during close: " + commit_error);
+    }
+
+    if (available_.load(std::memory_order_relaxed)) {
         // Normal cleanup: remove any delivered segment left on disk.
         std::vector<std::uint64_t> delivered_ids;
         for (const auto& entry : segments_) {
@@ -1445,12 +1656,14 @@ void CacheStore::close() {
                 audit("CACHE_REAP_DELIVERED_FAILED", delete_error);
             }
         }
-        publish_stats();
     }
     if (open_fd_ >= 0) {
         ::close(open_fd_);
         open_fd_ = -1;
     }
+    // A closed store never accepts appends again, even if open() is retried.
+    available_.store(false, std::memory_order_relaxed);
+    publish_stats();
 }
 
 void CacheStore::audit(const std::string& event, const std::string& detail) const {

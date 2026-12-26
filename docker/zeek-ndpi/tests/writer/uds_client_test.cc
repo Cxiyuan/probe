@@ -1297,4 +1297,133 @@ TEST_CASE(client_stale_control_c_does_not_suppress_cache) {
     harness.finish();
 }
 
+TEST_CASE(client_second_start_is_rejected_without_touching_the_cache) {
+    const std::string p1 = payload(1);
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string cache_root = dir.path() + "/cache";
+
+    test::FakeServer server(path, [p1](int fd, std::size_t index) {
+        test::require_eq(index, std::size_t{0}, "unexpected connection");
+        const test::Request request = test::read_request(fd);
+        test::require_eq(request.payload, p1, "payload after the rejected second start");
+        test::send_ack(fd, request.seq, 1);
+        test::drain_connection(fd);
+    });
+    server.start();
+
+    Harness harness(path);
+    harness.enable_cache(cache_root);
+    harness.start();
+    test::require(harness.stats().cache_available, "cache must be available");
+    test::wait_for([&] { return harness.audit_contains("event=CACHE_OPENED"); }, 3000,
+                   "cache open audit");
+
+    std::string error;
+    test::require(!harness.client_->start(error), "a second start must fail");
+    test::require(error.find("already started") != std::string::npos,
+                  "second start error must say already started: " + error);
+    test::require(harness.stats().cache_available,
+                  "a rejected start must not replace the cache");
+
+    // The sender must still be alive and the cache must have been opened
+    // exactly once (no replacement + reopen by the rejected start).
+    test::require(harness.enqueue(p1), "enqueue after the rejected second start");
+    test::wait_for([&] { return harness.stats().acked_frames >= 1; }, 3000,
+                   "ack after the rejected second start");
+    test::sleep_ms(100);
+    const std::string text = harness.audit_text();
+    std::size_t opened = 0;
+    for (std::size_t pos = text.find("event=CACHE_OPENED"); pos != std::string::npos;
+         pos = text.find("event=CACHE_OPENED", pos + 1)) {
+        ++opened;
+    }
+    test::require_eq(opened, std::size_t{1},
+                     "the cache must be opened exactly once");
+    harness.finish();
+    test::require(!server.has_error(), server.error_text());
+}
+
+TEST_CASE(client_fresh_control_c_stops_the_cache_between_batches) {
+    test::TempDir dir;
+    const std::string path = dir.path() + "/writer.sock";
+    const std::string cache_root = dir.path() + "/cache";
+    const std::string state_path = dir.path() + "/connector-state.json";
+    write_state_file(state_path, "C");
+
+    std::mutex hook_mu;
+    std::condition_variable hook_cv;
+    bool batch_hook_entered = false;
+    bool release_batch = false;
+    int hook_calls = 0;
+    const auto wall_ns = [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    };
+
+    Harness harness(path);  // no listener: connect failures put the writer in B
+    harness.enable_cache(cache_root);
+    harness.config_.state_file = state_path;
+    harness.config_.state_max_age_ms = 60000;
+    // Only the cache pump should read the control state after the initial
+    // classification, so the batch boundary is deterministic.
+    harness.config_.cache_state_check_ms = 60000;
+    harness.config_.queue_capacity = 256;
+    harness.config_.queue_bytes = 256U * 1024U;
+    // A short reconnect backoff keeps the sender looping (and flushing audits)
+    // without any chance of a successful connection: no listener exists.
+    harness.config_.reconnect_initial_ms = 200;
+    harness.config_.reconnect_max_ms = 200;
+    harness.config_.state_stat_hook =
+        [&](const std::string&, std::int64_t& mtime_ns) {
+            std::unique_lock<std::mutex> lock(hook_mu);
+            ++hook_calls;
+            if (hook_calls == 1) {
+                return false;  // classification: unknown, so B caches
+            }
+            if (hook_calls == 2) {
+                // First cache batch: hold the pump until the whole backlog is
+                // queued so the next batch is a full 64-event batch.
+                batch_hook_entered = true;
+                hook_cv.notify_all();
+                hook_cv.wait_for(lock, std::chrono::seconds(10),
+                                 [&] { return release_batch; });
+                return false;  // this batch may still be written
+            }
+            mtime_ns = wall_ns();
+            return true;  // fresh control C from the second batch on
+        };
+
+    harness.start();
+    // One record is enough to bring the pump to its first batch boundary; the
+    // control-state hook then blocks inside refresh_control_for_pump_locked
+    // before the batch is popped, so the rest can be queued deterministically.
+    test::require(harness.enqueue(payload(1)), "sentinel enqueue");
+    {
+        std::unique_lock<std::mutex> lock(hook_mu);
+        test::require(hook_cv.wait_for(lock, std::chrono::seconds(10),
+                                       [&] { return batch_hook_entered; }),
+                      "the cache pump never reached its first batch");
+    }
+    for (int i = 2; i <= 130; ++i) {
+        test::require(harness.enqueue(payload(i)), "enqueue " + std::to_string(i));
+    }
+    {
+        std::lock_guard<std::mutex> lock(hook_mu);
+        release_batch = true;
+    }
+    hook_cv.notify_all();
+
+    test::wait_for([&] { return harness.stats().cache_appended_events >= 64; }, 5000,
+                   "first cache batch");
+    test::wait_for(
+        [&] { return harness.audit_contains("event=CACHE_SUPPRESSED_CONTROL_C"); }, 5000,
+        "control-C suppression audit");
+    test::sleep_ms(200);
+    test::require_eq(harness.stats().cache_appended_events, std::uint64_t{64},
+                     "later batches must not be appended after a fresh control C");
+    harness.finish();
+}
+
 }  // namespace

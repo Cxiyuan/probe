@@ -213,6 +213,10 @@ TEST_CASE(config_cache_overrides_and_validation) {
     relative_root["cache_root"] = "cache";
     expect_failure(relative_root, "relative cache_root must fail");
 
+    auto root_slash = valid_config();
+    root_slash["cache_root"] = "/";
+    expect_failure(root_slash, "cache_root=/ must fail instead of becoming empty");
+
     auto relative_key = valid_config();
     relative_key["cache_key_file"] = "cache-key";
     expect_failure(relative_key, "relative cache_key_file must fail");
