@@ -173,6 +173,14 @@ sudo /opt/probe-helper/deploy/verify-helper.sh --apply-test --restart-test --yes
 | HA-28 | 部署侧（人工）：`/var/lib/probe-helper`、`{updates,releases}` 由部署创建为 `0700 root:root`（父目录也要 0700，三者都不是符号链接）；启用升级（`HELPER_ALLOW_UPGRADE=1`）必须先安装 `deploy/probe-helper-upgrade.conf` → `/etc/systemd/system/probe-helper.service.d/10-probe-helper-upgrade.conf` 并 `daemon-reload` + 重启；drop-in 必须**同时**放开 `dirname(probe_bin)`（暂存 tmp 同盘、`os.replace` 原子替换）与 `/var/lib/probe-helper/releases`（备份旧二进制），否则对应步骤 `EROFS`（DESIGN §14.4/§14.5）。**不得**放开整个 `/var/lib/probe-helper`（否则信任根 `updates/allowlist.json` 变成 helper 可写）；主单元文件不加写权限，默认部署不装 drop-in | 脚本 a1/a2 + `src/helper/deploy/probe-helper-upgrade.conf` |
 | HA-29 | 信任根：`/var/lib/probe-helper/updates/allowlist.json` 必须是 `0600 root:root`，由 **root/运维**维护，**BFF 不写**该目录；本期只检查存在与权限（501 不下载、不读 allowlist、不比对 artifact 内容 sha256），启用升级时缺失/权限不符直接 FAIL，默认 501 时 SKIP/WARN | 脚本 a2 + `tests/test_version_upgrade.py`（`allowlist_path()` 与“本期零 `open`”） |
 | HA-30 | 回传给 BFF 的 `stderr_tail` 与 `version` 的版本串**先按行脱敏、再截断**（`proc.redact_tail` / `proc.redact_first_line`）：截断不能发生在掩码之前——先 `tail_text` 会把某行从中间切开，行首的 `token`/`secret` 关键词随之消失，整行不再命中掩码规则，密钥就原样回传（DESIGN §6/§14.1）。关键词表覆盖凭证类：`token/secret/password/passwd/api_key/authorization/bearer/cookie/credential/session`（区分大小写不敏感，整行掩码） | `tests/test_actions.py`（截断切断场景 + 关键字表） |
+
+### H. QA 收口（W29）
+
+P1/P2/P3 的加固项：脚本“假通过”与本地临时目录/回滚完整性。审计类条目需要真机
+（root/systemd）复跑；纯函数部分由 `--self-test` 在 CI 里守住。
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
 | HA-31 | `--apply-test` 的本地备份目录是**私有临时目录**：`mktemp -d` 建在已验证的根下（默认 `/var/tmp`，`VERIFY_BACKUP_ROOT` 的 realpath 必须落在 `/var/tmp|/tmp` 内、属主 root 或当前用户），建完校验 `0700`/属主/非符号链接，备份文件 realpath 仍在同一目录内。旧实现用固定名 `/var/tmp/probe-helper-accept`（1777 公共目录）且不校验属主——本地用户可以预先把它做成符号链接，让 root 把完整配置（可能含 token）写到任意位置 | 脚本 g + `--self-test`（`备份目录：符号链接负例被拒`） |
 | HA-32 | `--restart-test` 只有 helper 回 `ok=true` 才 PASS：`HELPER_ALLOW_RESTART=0` 或 helper 报 `unsupported` 时脚本输出 SKIP（含原因），**不代跑** `systemctl restart probe.service`。旧实现在这两种情况下自己重启并 PASS，等于用“脚本能重启”冒充“helper 能在加固下重启” | 脚本 h + `--self-test`（`restart：...` 四条判定） |
 | HA-33 | health 基地址从配置的 `api.host`/`api.port` 推导；`api` 段缺失/字段类型不对时**直接 FAIL**（SKIP 也不是“验过”），不再静默回退 `:8787`。`--api-url` 是唯一显式覆盖入口且必须形如 `http(s)://host[:port]`（含空白/引号/`$`/`&`/`|`/`;` 一律拒绝——URL 会进 curl 配置） | 脚本 h + `--self-test`（`api url：...`） |
