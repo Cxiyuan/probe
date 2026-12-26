@@ -27,6 +27,7 @@ namespace {
 using crypto::kKeyBytes;
 using crypto::kKeyIdBytes;
 using crypto::kNonceBytes;
+using crypto::kTagBytes;
 using crypto::kWrappedDekBytes;
 
 constexpr char kSegmentMagic[8] = {'P', 'R', 'O', 'B', 'C', 'S', 'E', 'G'};
