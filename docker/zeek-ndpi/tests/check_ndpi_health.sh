@@ -55,6 +55,9 @@ assert_health_fields "${health_file}"
 
 if [ -n "${output_dir}" ]; then
     cp "${health_file}" "${output_dir}/ndpi-health.json"
+    # 容器内是 0600/root；导出到宿主机挂载目录后要让 CI runner 用户可读
+    # （容器内断言已覆盖原始 0600 写入语义）。
+    chmod 0644 "${output_dir}/ndpi-health.json"
 fi
 
 # 原子写不得留下同目录临时文件。
