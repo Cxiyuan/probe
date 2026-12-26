@@ -290,6 +290,62 @@ class HealthzResponse(BaseModel):
     contract: str
 
 
+# ---- 版本清单 ---------------------------------------------------------
+
+
+class VersionBff(BaseModel):
+    """``GET /version`` 的 ``bff`` 段：BFF 自身版本/阶段/契约（无运行时长）。"""
+
+    version: str
+    phase: str
+    contract: str
+
+
+class VersionProbe(BaseModel):
+    """``GET /version`` 的 ``probe`` 段：探针可达性与 health 里的版本/契约。
+
+    ``reachable=false`` 时 ``version``/``contract`` 为 null，``error`` 带 code/message；
+    探针不可达不算 5xx。
+    """
+
+    reachable: bool
+    version: str | None = None
+    contract: str | None = None
+    error: dict[str, Any] | None = None
+
+
+class VersionHelper(BaseModel):
+    """``GET /version`` 的 ``helper`` 段：helper 的版本清单（helper ``version`` 动作）。
+
+    ``available=false``（socket 不在、超时、非法帧、helper 报错）时 ``version``/
+    ``probe_version``/``upgrade_enabled`` 为 null，``error`` 带 code/message。
+    ``probe_version`` 是 helper 跑 ``probe --version`` 的结果，查不到时也是 null，
+    但那时 helper 本身可用（``available=true``）。
+    """
+
+    available: bool
+    version: str | None = None
+    probe_version: str | None = None
+    upgrade_enabled: bool | None = None
+    error: dict[str, Any] | None = None
+
+
+class VersionConnector(BaseModel):
+    """``GET /version`` 的 ``connector`` 段：connector 版本尚未暴露，固定 null + 原因。"""
+
+    version: str | None = None
+    reason: str
+
+
+class VersionResponse(BaseModel):
+    """``GET /version``：BFF/probe/helper 三方版本；任何一方不可用仍是 200。"""
+
+    bff: VersionBff
+    probe: VersionProbe
+    helper: VersionHelper
+    connector: VersionConnector
+
+
 # ---- 设置页 -----------------------------------------------------------
 
 
@@ -476,4 +532,9 @@ __all__ = [
     "SystemState",
     "SystemUnit",
     "ValidateResponse",
+    "VersionBff",
+    "VersionConnector",
+    "VersionHelper",
+    "VersionProbe",
+    "VersionResponse",
 ]

@@ -89,6 +89,20 @@ CAPABILITIES: tuple[dict[str, Any], ...] = (
         "requires": None,
     },
     {
+        # 版本清单（T-41 的 BFF 侧）：BFF/probe/helper 三方版本，任一侧不可用也 200。
+        "id": "version",
+        "available": True,
+        "path": "/api/ui/v1/version",
+        "requires": None,
+    },
+    {
+        # 升级动作要等 T-41 的 release artifact 流程与 helper upgrade.probe 开关落地。
+        "id": "upgrade",
+        "available": False,
+        "path": None,
+        "requires": "release artifacts + helper upgrade.probe (T-41)",
+    },
+    {
         "id": "pcap_diagnostics",
         "available": False,
         "path": None,

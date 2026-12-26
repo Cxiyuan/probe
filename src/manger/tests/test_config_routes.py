@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from manger.app import create_app
 from manger.helper_client import MAX_REQUEST_FRAME_BYTES
 from manger.probe_client import ProbeClient
-from manger.routes.config import MAX_DRAFT_BYTES as MAX_DRAFT_LIMIT
+from manger.routes import config as config_routes
 from manger.routes.deps import state_of
 from manger.settings import Settings
 from tests.conftest import ADMIN_PASSWORD, API, CONFIG_PAYLOAD, CSRF_HEADER, FakeProbe
@@ -405,7 +405,7 @@ def test_boundary_draft_passes_helper_frame_and_content_gates(
     把 MAX_DRAFT_BYTES 调大后正文在 helper 侧才被拒。
     """
 
-    assert MAX_DRAFT_BYTES == MAX_DRAFT_LIMIT
+    assert MAX_DRAFT_BYTES == config_routes.MAX_DRAFT_BYTES
     assert MAX_REQUEST_FRAME_BYTES - MAX_DRAFT_BYTES == 16 * 1024
     skeleton = json.dumps({"blob": ""}, indent=2, ensure_ascii=False)
     padding = MAX_DRAFT_BYTES - len(skeleton.encode("utf-8"))
@@ -990,3 +990,149 @@ def test_helper_dropped_connection_maps_to_502(
     response = config_client.get(f"{API}/config/revisions")
     assert response.status_code == 502
     assert response.json()["error"]["code"] == "helper_error"
+
+
+# ---- 脱敏 token 防护（W25 / AC-95） ---------------------------------------
+#
+# probe 的 `GET /api/v1/config/effective` 把 `api.token` 脱敏成 `<redacted>`。
+# 把这份正文原样回存/校验/应用，就是用占位符覆盖真实 token；三条路径都必须在
+# 落库与调 helper 之前 400 invalid_draft。
+
+REDACTED_CONTENT = json.dumps(
+    {"capture": {"interface": "eth1"}, "api": {"token": config_routes.REDACTED_TOKEN}}
+)
+REAL_TOKEN_CONTENT = json.dumps(
+    {"capture": {"interface": "eth1"}, "api": {"token": "real-token-value"}}
+)
+
+
+def seed_draft(config_app: FastAPI, content: str) -> str:
+    """直接写库模拟「升级前保存的草稿」（PUT 现在会拒，不能再造这种行）。"""
+
+    normalized = json.dumps(json.loads(content), indent=2, ensure_ascii=False)
+    revision = revision_of(normalized)
+    state_of(config_app).store.put_draft(
+        revision=revision,
+        content=normalized,
+        sha256=revision,
+        size=len(normalized.encode("utf-8")),
+        created_at=int(time.time()),
+    )
+    return revision
+
+
+def assert_redacted_rejected(response: httpx.Response) -> None:
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_draft"
+    assert error["message"] == config_routes.REDACTED_TOKEN_MESSAGE
+    assert "<redacted>" in error["message"]
+    # 消息必须给出下一步：重新输入真 token，或删掉这个字段。
+    assert "re-enter the real token" in error["message"]
+    assert "remove the api.token field" in error["message"]
+
+
+def test_save_draft_rejects_redacted_token(
+    config_client: TestClient,
+    config_csrf: str,
+    config_app: FastAPI,
+    fake_helper: FakeHelper,
+) -> None:
+    response = put_draft(config_client, config_csrf, REDACTED_CONTENT)
+    assert_redacted_rejected(response)
+    # 不落库、不调 helper（草稿路径本来也不调，但顺序错误可能先落库）。
+    assert state_of(config_app).store.count_drafts() == 0
+    assert fake_helper.requests == []
+
+
+def test_validate_rejects_redacted_token_by_content(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
+) -> None:
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"content": REDACTED_CONTENT},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert_redacted_rejected(response)
+    assert fake_helper.calls("config.validate_content") == []
+
+
+def test_validate_rejects_redacted_token_in_existing_draft(
+    config_client: TestClient,
+    config_csrf: str,
+    config_app: FastAPI,
+    fake_helper: FakeHelper,
+) -> None:
+    # 升级前存下的草稿可能带脱敏 token：校验也必须拒，不能送给 probe。
+    revision = seed_draft(config_app, REDACTED_CONTENT)
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"revision": revision},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert_redacted_rejected(response)
+    assert fake_helper.calls("config.validate_content") == []
+
+
+def test_apply_rejects_redacted_token_in_draft(
+    config_client: TestClient,
+    config_csrf: str,
+    config_app: FastAPI,
+    fake_helper: FakeHelper,
+) -> None:
+    revision = seed_draft(config_app, REDACTED_CONTENT)
+    response = config_client.post(
+        f"{API}/config/apply",
+        json={"revision": revision, "restart": True},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert_redacted_rejected(response)
+    # 关键：非法占位符绝不能落盘（helper 的 config.apply 一次都不能被调用）。
+    assert fake_helper.calls("config.apply") == []
+
+
+def test_non_redacted_token_is_still_accepted(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper
+) -> None:
+    """只有脱敏占位符被拦：真实 token（以及其它任何值）照常保存/校验/应用。"""
+
+    draft = draft_of(config_client, config_csrf, REAL_TOKEN_CONTENT)
+    assert json.loads(draft["content"])["api"]["token"] == "real-token-value"
+
+    validate = config_client.post(
+        f"{API}/config/validate",
+        json={"revision": draft["revision"]},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert validate.status_code == 200, validate.text
+    assert fake_helper.params_of("config.validate_content") == [{"content": draft["content"]}]
+
+    apply = config_client.post(
+        f"{API}/config/apply",
+        json={"revision": draft["revision"], "restart": False},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert apply.status_code == 200, apply.text
+    assert apply.json()["draft_revision"] == draft["revision"]
+    assert fake_helper.params_of("config.apply") == [
+        {"content": draft["content"], "restart": False}
+    ]
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["not json at all", "[1, 2]", '"plain text"'],
+    ids=["not-json", "json-list", "json-string"],
+)
+def test_validate_leaves_non_object_json_to_probe(
+    config_client: TestClient, config_csrf: str, fake_helper: FakeHelper, content: str
+) -> None:
+    """脱敏检查只针对 JSON 对象：非对象/非 JSON 原样送 probe，由 probe 判内容。"""
+
+    response = config_client.post(
+        f"{API}/config/validate",
+        json={"content": content},
+        headers={CSRF_HEADER: config_csrf},
+    )
+    assert response.status_code == 200, response.text
+    assert fake_helper.params_of("config.validate_content") == [{"content": content}]

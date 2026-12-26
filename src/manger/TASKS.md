@@ -251,6 +251,37 @@
       校验与 DESIGN §14 协议已固定（staged artifact、sha256、原子替换、备份、可选 restart、
       不下载）。真实替换/签名/回滚待发布产物与验收机。
       302 tests / 92.05%（helper CI run 51808764827）。
+- [x] T-45（W25）BFF 对接 contract-v1.5.0（T-41 的 BFF 侧；只改 `src/manger/**`）：
+      1. 测试契约升级：`tests/conftest.py` 的 health fixture 改为 `contract-v1.5.0`，补
+         `business` 与 `modules{capture,flow,spool,zeek,suricata,connector,kafka}` 的最小
+         真实形状（字段名照契约，计数为 0），`STATS_PAYLOAD` 补 `business/connector/kafka`；
+         `test_overview.py` 断言 overview 逐键透传 `health.business`/`health.modules`；
+         `LEGACY_HEALTH_PAYLOAD` 覆盖只有 v1.4.0 字段的旧 probe 兼容路径（不补字段、不 500）。
+         BFF **不建模** health.modules 的内部字段，避免复制 probe 契约。
+      2. 版本清单：`helper_client.ACTIONS` 加 `version` 与 `HelperClient.version()`；新端点
+         `GET /api/ui/v1/version`（session 必需，GET 免 CSRF）并行取 probe `/health` 与
+         helper `version`，任一侧失败都 200（`probe.reachable`/`helper.available` + `error`），
+         connector 固定 `null` + reason；具名模型 `VersionResponse`（嵌套 `VersionBff`/
+         `VersionProbe`/`VersionHelper`/`VersionConnector`）；`capabilities` 加 `version`
+         （available=true）与 `upgrade`（available=false，requires "release artifacts +
+         helper upgrade.probe (T-41)"）；契约操作数 32→33。
+      3. 脱敏 token 防护（P1 #8 的后端部分）：`PUT /config/draft`、`POST /config/validate`
+         （content 或 revision）、`POST /config/apply`（草稿）解析 JSON，发现
+         `api.token == "<redacted>"` 即回 `400 invalid_draft`（message 提示重新输入真 token
+         或删除该字段），不落库、不调 helper；其它 token 不受影响。
+      4. 文档口径：AC-36/AC-82 的操作数改为实计 33，新增 AC-94（version 端点/降级）、
+         AC-95（redacted token 拒绝）与 AC-96（v1.5.0 health 透传）；UI.md 改「六个闭环」，
+         FEATURES/UI.md 的离线行为统一为「保留上次成功数据 + 离线/过期标记」。
+      **阶段标签待管理端统一升级**：`PHASE` 仍为 `P0`（跨 UI 断言 `bff.phase == "P0"`
+      未同批修改，本 PR 不动 `ui/`）。
+      413 passed / 94.30%（基线 389 @ `05b7ccc`，本轮 +24：`tests/test_version.py` 13、
+      config 路由 +8（含 3 个非对象/非 JSON 参数化 case）、`test_helper_client` +1、
+      `test_contract` +1、`test_overview` +1），`routes/config.py` 与 `manger/schemas.py`
+      回到 100%、`routes/system.py` 97%；ruff/mypy/compileall/`--check` 全过，
+      run 51908900555（push）/ 51908906661（PR），head `ca31e25`，PR #122。
+      `ui` workflow：`ui-ci`/`ui-real-bff` 绿，`openapi-contract` 因新增 `/version`
+      已知红（本 PR 不改 `ui/`，`schema.d.ts` 由下一个 UI PR 同批
+      `npm run sync:openapi` 同步；与 W24 的漂移处理方式一致）。
 - [ ] T-42 单规则命中统计（先由 probe 加计数）。
 - [x] T-43 审计日志表与查询端点（W18，AC-93）：
       1. `store.py` schema v4 新增 `audit_events(id AUTOINCREMENT, ts_ms, actor, method,

@@ -37,6 +37,8 @@ ACTIONS: Final[frozenset[str]] = frozenset(
         "config.revisions",
         "config.rollback",
         "system.restart_probe",
+        # 只读版本清单（T-41）：helper 版本 + `probe --version` 结果 + 升级开关。
+        "version",
         "ping",
     }
 )
@@ -153,6 +155,17 @@ class HelperClient:
     @property
     def timeout_s(self) -> float:
         return self._timeout_s
+
+    async def version(self) -> dict[str, Any]:
+        """只读版本清单（helper 的 ``version`` 动作，无参数）。
+
+        结果含 ``helper_version``/``probe_bin``/``probe_version``/``probe_error``/
+        ``socket``/``actions``/``upgrade_enabled``；``probe --version`` 失败时 helper
+        仍然成功（``probe_version=null`` + ``probe_error``），所以调用方不需要为
+        「probe 版本查不到」准备错误分支。
+        """
+
+        return await self.call("version", {})
 
     async def call(
         self,

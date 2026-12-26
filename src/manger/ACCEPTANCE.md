@@ -13,17 +13,25 @@
 ## 当前实测（随 CI 更新）
 
 - `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
-- 321 个测试通过，总覆盖率 93.87%（2463 行 / 151 未覆盖，`--cov` 显示 94%；门禁 65%）；
-  `routes/config.py`（145 行）、`routes/logs.py`（79 行，含并发名额）、`routes/system.py`
-  （21 行）、`manger/schemas.py`（233 行，含全部响应模型）与 `manger/static_ui.py` 为 100%，
-  `routes/rules.py` 96%、`routes/overview.py` 97%、`journal_stream.py` 94%、
-  `helper_client.py` 95%、`store.py` 98%。
-- 证据：run 51806111981（push）与 run 51806153437（pull_request），head `203e705`，
-  2026-12-25，含 W17 BFF 自有端点建模（AC-92）。上一批：run 51784910053 / 51784915791
-  （W15 SSE 并发上限，AC-91）、51776717528 / 51777147311
-  （W12 QA S2，AC-87..AC-89）、51765843532 / 51765848596（W8 日志 SSE T-3A）、
-  51755525764 / 51755533034（W7 加固 T-69）、51751891031 / 51751896658（配置写路径 T-36..T-38）、
-  51606170874（T.2 P0 加固）、51605069854（鉴权边界）。
+- **当前（W25，PR #122，head `ca31e25`，2026-12-26）**：413 个测试通过，总覆盖率
+  94.30%（2718 行 / 155 未覆盖，`--cov` 显示 94%；门禁 65%）。`manger/routes/config.py`
+  （165 行，含脱敏 token 防护）、`manger/schemas.py`（256 行，含 `VersionResponse` 及
+  四个嵌套模型）、`routes/audit.py`、`routes/logs.py`、`routes/auth.py` 为 100%；
+  `routes/system.py` 97%（`GET /version`，2 行防御分支未覆盖）、`routes/overview.py` 97%、
+  `routes/rules.py` 96%、`helper_client.py` 95%、`store.py` 98%。
+  证据：run 51908900555（push）与 51908906661（pull_request），head `ca31e25`；
+  含 contract-v1.5.0 测试契约、`GET /version`（AC-94）、脱敏 token 防护（AC-95）。
+  `ui` workflow：`ui-ci` 与 `ui-real-bff` 绿，`openapi-contract` 因新增 `/version`
+  **已知红**（本 PR 按纪律不改 `ui/`；`schema.d.ts` 由下一个 UI PR 同批
+  `npm run sync:openapi` 同步，详见 TASKS T-45）。
+- 上一批：W24 审计收紧 run 51831825980 / 51831906642（389 tests / 94.18%，head `05b7ccc`，
+  PR #115）、W18 审计 run 51806612297 / 51806618800（349 tests，PR #104）、
+  W17 建模 run 51806111981 / 51806153437（321 tests / 93.87%，head `203e705`）、
+  W15 SSE 并发上限 51784910053 / 51784915791（AC-91）、
+  W12 QA S2 51776717528 / 51777147311（AC-87..AC-89）、
+  W8 日志 SSE 51765843532 / 51765848596、W7 加固 51755525764 / 51755533034（T-69）、
+  配置写路径 51751891031 / 51751896658（T-36..T-38）、T.2 P0 加固 51606170874、
+  鉴权边界 51605069854。
 - W18 审计（PR #104）：`routes/audit.py` 39 行 100%、新增 18 个用例函数/38 case；
   单独 CI 为 349 tests / 93.75%（run 51806612297 / 51806618800）。合并后的计数以 rebase 后 CI 为准。
 - W24 审计收紧（PR #115）：`audit_action` 改精确/受限匹配（固定路径 method+path 全等，
@@ -96,7 +104,7 @@
 
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
-| AC-36 | `GET /api/ui/v1/openapi.json` 200，且 P0 端点集合完整（31 个操作，固定列表比对：`tests/test_contract.py::EXPECTED_OPERATIONS`） | `tests/test_contract.py::test_openapi_has_p0_endpoints` |
+| AC-36 | `GET /api/ui/v1/openapi.json` 200，且 P0 端点集合完整（33 个操作，固定列表比对：`tests/test_contract.py::EXPECTED_OPERATIONS`；操作数在 `test_operation_count_matches_acceptance_doc` 与 `EXPECTED_OPERATION_COUNT` 双向锁死） | `tests/test_contract.py::test_openapi_has_p0_endpoints`、`test_operation_count_matches_acceptance_doc` |
 | AC-37 | 未知路由 404 与请求体校验失败 422 均使用统一错误封套 `{"error":{"code",...}}` | `tests/test_app.py::test_error_envelope_*` |
 | AC-38 | 免鉴权端点仅 `GET /healthz` 与 `/auth/*`、`/openapi.json`；其余未登录一律 401 | `tests/test_app.py::test_endpoints_require_session` |
 | AC-39 | 生产代码（`src/manger/manger/*.py`）中不存在 `shell=True`、`os.setuid/setgid/seteuid/setegid`、`/etc/sudoers`；systemd 单元非 root 且以 `User=probe-ui` 运行 | CI step `Privilege guard` |
@@ -169,7 +177,7 @@
 | AC-79 | helper 不在线 → `503 helper_unavailable`（detail.socket）；超时 → `504 helper_timeout`（按 `MANGER_HELPER_TIMEOUT_S`，不是默认 10s）；非法帧/断连 → `502 helper_error`；客户端另测请求/响应帧上限与未登记动作 | `test_helper_offline_maps_to_503`、`test_helper_timeout_maps_to_504`、`test_helper_garbage_response_maps_to_502`、`test_helper_dropped_connection_maps_to_502`、`tests/test_helper_client.py` |
 | AC-80 | `capabilities` 中 `view_config/edit_config/apply_config/restart_probe` 均 `available=true` 且给出 BFF 路径（helper 依赖由运行时 503 表达） | `tests/test_settings_api.py::test_settings_capability_matrix` |
 | AC-81 | `POST /system/restart` 透传 helper `{unit,exit_code,stderr_tail}`；helper `unsupported` → `501 helper_unsupported` 且 message 保留开关说明 | `test_restart_probe_passthrough`、`test_restart_unsupported_maps_to_501` |
-| AC-82 | `GET /config` 从 overview 移到 `routes/config.py` 后契约不变（仍透传 `config/effective`），OpenAPI 中只注册一次（总操作数 31，含 `GET /logs/stream`） | `test_effective_config_passthrough`、`tests/test_contract.py::test_openapi_has_p0_endpoints` |
+| AC-82 | `GET /config` 从 overview 移到 `routes/config.py` 后契约不变（仍透传 `config/effective`），OpenAPI 中只注册一次（总操作数 33，含 `GET /logs/stream` 与 `GET /version`） | `test_effective_config_passthrough`、`tests/test_contract.py::test_openapi_has_p0_endpoints` |
 
 ## L. W7 加固（静态托管的 API 前缀 + helper 语义对齐）
 
@@ -216,3 +224,18 @@
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
 | AC-93 | BFF 自己的**写**操作（POST/PUT/PATCH/DELETE）落 `audit_events`（schema v4：`id/ts_ms/actor/method/path/status/client_ip/result/action`，`ts_ms` 索引），GET 与 SSE `GET /logs/stream` 不记录；`actor` = 有会话时的管理员用户名、无会话 `anonymous`（登录/bootstrap 成功按刚认证的管理员记，logout 在删会话前取 actor）；`result` = 2xx/3xx `ok`、401/403 `denied`、其余 4xx `failed`、5xx `error`；只审计**已登记**的写路径（action 按方法+路径规范化：固定路径 method+path 全等，`PUT|DELETE /rules/{id}` 与 `POST /config/revisions/{sha}/rollback` 两条受限正则**整段**匹配（`[^/]+` 只吃一段）；动作名 `auth.login`/`auth.logout`/`rules.create`/`rules.update`/`rules.delete`/`rules.import`/`config.draft`/`config.validate`/`config.apply`/`config.rollback`/`system.restart`/`settings.password`/`engines.check`），未登记写路径**不落库**（不再是 `http.<method>` 兜底，也不按前缀放行任意子路径：`PUT /rules/7/extra`、`POST /config/revisions/x`（缺 `/rollback`）、`POST /config/revisions/x/rollback/extra`、方法不对的 `DELETE /rules` 等 404/405 都不落库；本机进程可用 404/415 请求灌满 90 天表）；已登记路径被 Host/Origin/JSON 门拒绝的请求仍留痕，`path` 不含 query。未处理异常由中间件先记 `500/error` 再把原异常抛给 `ServerErrorMiddleware`（审计失败不替换原异常）。查询 `GET /api/ui/v1/audit`（session 必需）按 `ts_ms DESC, id DESC` 返回 `{count, events[], has_more, next_cursor}`（`events` 形状不变，`next_cursor` 为 `{ts_ms,id}` 或 `null`），支持 `limit` 1..500（默认 100）、`since_ms` 0..2^63-1（超界 → `400 invalid_since`，避免 SQLite OverflowError 500）、`before_ts_ms`+`before_id` 成对逆向游标（只给一半或越界 → `400 invalid_argument`；取 `limit+1` 判断 `has_more`，>500 条后可继续翻更早事件）、`action` 1..64 字符、`result` ∈ `ok\|denied\|failed\|error`，非法参数回 `400 invalid_limit`/`invalid_since`/`invalid_argument`（不新增错误码）。审计**不**保存请求体、口令、Cookie、CSRF token、Authorization（响应字段是白名单，无 `detail`）；`append_audit` 抛错时原请求的状态码与响应体不变（只记 warning）；保留期固定 90 天（`AUDIT_RETENTION_S`），维护协程 `purge_audit` 清理；`GET /settings` 的 `capabilities` 含 `audit`（`available=true`，路径同上） | `tests/test_audit.py::test_login_failure_is_audited`、`test_login_success_is_audited_as_admin`、`test_logout_keeps_session_actor`、`test_rule_delete_denied_and_allowed_are_audited`、`test_config_apply_error_is_audited`、`test_unknown_write_path_is_not_audited`、`test_unregistered_write_subpaths_are_not_audited`、`test_registered_dynamic_write_paths_are_audited`、`test_get_requests_are_not_audited`、`test_audit_filters_and_order`、`test_audit_limit_bounds`、`test_audit_rejects_bad_filters`、`test_audit_requires_session`、`test_audit_response_has_no_extra_fields`、`test_audit_cursor_pagination`、`test_audit_cursor_breaks_ties_on_id`、`test_unhandled_exception_is_audited_as_500`、`test_gate_rejections_on_registered_paths_are_audited`、`test_audit_path_excludes_query`、`test_audit_never_stores_request_body_or_secrets`、`test_audit_write_failure_does_not_change_response`、`test_purge_audit_enforces_retention`、`test_purge_audit_store_method`、`test_audit_action_mapping`、`test_audit_result_mapping`；`tests/test_contract.py::test_openapi_has_p0_endpoints`（新增 `GET /api/ui/v1/audit` 已登记）、`tests/test_settings_api.py::test_settings_capability_matrix` |
+
+## S. W25 对接 contract-v1.5.0（版本端点 / 脱敏 token 防护）
+
+背景：probe 已合并 contract-v1.5.0（FEAT-06a/06b），`/health` 新增 `business` 与
+`modules{capture,flow,spool,zeek,suricata,connector,kafka}`，`/stats` 新增
+`business/connector/kafka`。BFF **只透传**这些字段，不复制 probe 的模块契约；
+测试 fixture 与 contract 断言同批升级到 v1.5.0，并保留旧 v1.4.0 health 的兼容性用例。
+本 PR 按纪律不改 `ui/`；新增 `GET /version` 会让 `ui` 的 `openapi-contract` 抓到
+`schema.d.ts` 漂移（已知红），由下一个 UI PR 随 `npm run sync:openapi` 同批同步。
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-94 | `GET /api/ui/v1/version`（会话必需，GET 免 CSRF）并行取 probe `/api/v1/health` 与 helper `version` 动作，返回 `{bff{version,phase,contract}, probe{reachable,version,contract,error}, helper{available,version,probe_version,upgrade_enabled,error}, connector{version:null,reason}}`；**任一侧失败仍是 200**：probe 不可达 → `probe.reachable=false` + `error.code=probe_unreachable`；helper 不在线/超时/helper 报错/非法帧 → `helper.available=false` + 对应 `error.code`（`helper_unavailable`/`helper_timeout`/helper 原始 code/`helper_error`），一侧掉线不连坐另一侧；helper 回 `ok=true` 但缺 `helper_version` 也按 `helper_error` 降级（不自造版本号）；`probe --version` 查不到只是 `probe_version=null`（helper 仍 `available=true`）；响应是具名模型 `VersionResponse`（`VersionBff`/`VersionProbe`/`VersionHelper`/`VersionConnector`）；`GET /settings` 的 `capabilities` 新增 `version`（`available=true`，path 同上）与 `upgrade`（`available=false`，`requires="release artifacts + helper upgrade.probe (T-41)"`）；helper `ACTIONS` 白名单含 `version`，`HelperClient.version()` 不带参数 | `tests/test_version.py`（13 个用例函数，含 OpenAPI 结构、审计与脱敏断言）、`tests/test_helper_client.py::test_version_action_is_registered_and_round_trips`、`tests/test_openapi_models_more.py::test_own_endpoints_use_named_response_models`、`tests/test_settings_api.py::test_settings_capability_matrix`、`tests/test_contract.py::test_openapi_has_p0_endpoints`/`test_operation_count_matches_acceptance_doc` |
+| AC-95 | probe `config/effective` 的脱敏值 `api.token="<redacted>"` **不得原样回存/校验/应用**：`PUT /config/draft`、`POST /config/validate`（content 或 revision）、`POST /config/apply`（草稿）在解析 JSON 后一律 `400 invalid_draft`，message 含 `<redacted>` 并提示重新输入真 token 或删除该字段；这三条路径都不得落库、不得调用 helper（升级前存下的脱敏草稿同样在校验/应用时被拦）；其它 token（含真实 token）不受影响，草稿仍可保存/校验/应用 | `tests/test_config_routes.py::test_save_draft_rejects_redacted_token`、`test_validate_rejects_redacted_token_by_content`、`test_validate_rejects_redacted_token_in_existing_draft`、`test_apply_rejects_redacted_token_in_draft`、`test_non_redacted_token_is_still_accepted` |
+| AC-96 | contract-v1.5.0 的 health 透传：`GET /overview` 的 `probe.health.business` 与 `probe.health.modules` 与 probe 响应逐键一致（BFF 不重命名、不补默认值、不建模模块内部字段）；fixture 同时覆盖 v1.5.0（含 `business`/`spool`/`modules`）与只有旧字段的 v1.4.0 health，后者仍原样透传（不因缺字段 500） | `tests/test_overview.py::test_overview_healthy`、`test_overview_legacy_v14_health_still_passes_through`、`test_stats_passthrough_shape` |

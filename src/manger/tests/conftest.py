@@ -28,9 +28,169 @@ def counter(packets: int = 0, byte_count: int = 0) -> dict[str, int]:
     return {"packets": packets, "bytes": byte_count}
 
 
+# contract-v1.5.0 的 health 形状（字段名照 `src/framework/CONTRACT-v1.5.0.md` §3）：
+# `business` 与 `/stats.business` 同形状，`modules` 是各模块状态/计数。BFF 只透传，
+# 不建模模块内部字段，所以这里只需要一份「最小真实形状」供逐键透传断言。
+BUSINESS_PAYLOAD: dict[str, Any] = {
+    "state": "running",
+    "reason": None,
+    "since_ms": 1700000000000,
+    "control_enabled": True,
+    "last_error": None,
+}
+
+HANDOFF_PAYLOAD: dict[str, Any] = {
+    "enabled": True,
+    "dir": "/xbits/spool/handoff",
+    "linked_segments": 0,
+    "pending_links": 0,
+    "errors": 0,
+    "last_error": None,
+}
+
+SPOOL_MODULE: dict[str, Any] = {
+    "enabled": True,
+    "running": True,
+    "state": "normal",
+    "degraded": False,
+    "frames_written": 0,
+    "bytes_written": 0,
+    "queue_drops": 0,
+    "queue_drop_bytes": 0,
+    "degraded_drops": 0,
+    "degraded_drop_bytes": 0,
+    "write_errors": 0,
+    "short_writes": 0,
+    "fsync_errors": 0,
+    "segments_completed": 0,
+    "evicted": {
+        "budget_segments": 0,
+        "budget_bytes": 0,
+        "retention_segments": 0,
+        "retention_bytes": 0,
+    },
+    "disk_low_events": 0,
+    "disk_recovered_events": 0,
+    "budget_warnings": 0,
+    "startup": {"partials_removed": 0, "files_skipped": 0},
+    "handoff": HANDOFF_PAYLOAD,
+    "used_bytes": 0,
+    "max_bytes": 1073741824,
+    "watermark_bytes": 0,
+    "segment_bytes": 67108864,
+    "retention_ms": 3600000,
+    "segment_count": 0,
+    "current_segment_bytes": 0,
+    "current_segment_started_ms": 0,
+    "oldest_segment_started_ms": 0,
+    "queue_depth": 0,
+    "queue_bytes": 0,
+    "free_bytes": 0,
+    "min_free_bytes": 0,
+}
+
+CONNECTOR_MODULE: dict[str, Any] = {
+    "enabled": True,
+    "state": "A",
+    "stale": False,
+    "last_state": "A",
+    "epoch": 7,
+    "pid": 12345,
+    "updated_at_ms": 1700000000000,
+    "age_ms": 120,
+    "reason": None,
+    "detail": "fresh connector control state",
+}
+
+KAFKA_MODULE: dict[str, Any] = {
+    "state": "available",
+    "business": "running",
+    "derived": True,
+    "source": "connector_control_state",
+    "detail": (
+        "derived from connector control state (A=available/C=unavailable); "
+        "kafka.business is connector's expected business state; "
+        "not a live Kafka broker probe"
+    ),
+}
+
+HEALTH_MODULES_PAYLOAD: dict[str, Any] = {
+    "capture": {
+        "state": "running",
+        "runtime_state": "running",
+        "interface": "eth1",
+        "captured": counter(1000, 64000),
+        "matched": counter(900, 57000),
+        "filtered_out": counter(100, 7000),
+        "accepted": counter(900, 57000),
+        "queue_drops": counter(3, 300),
+        "all_down_drops": counter(1, 120),
+    },
+    "flow": {
+        "state": "running",
+        "runtime_state": "running",
+        "new_flows": 0,
+        "hits": 0,
+        "denied": 0,
+        "deny_cache_hits": 0,
+        "deny_cache_evictions": 0,
+        "timeouts": 0,
+        "evictions": 0,
+        "capacity_drops": 0,
+        "internal_errors": 0,
+        "no_snapshot": 0,
+        "dispatch_errors": 0,
+        "malformed_frames": 0,
+        "fragments": {
+            "buffered": 0,
+            "released": 0,
+            "dropped": 0,
+            "overflows": 0,
+            "timeouts": 0,
+        },
+        "active_flows": 12,
+        "deny_cache_entries": 4,
+        "buffered_fragments": 0,
+        "buffered_fragment_bytes": 0,
+    },
+    "spool": SPOOL_MODULE,
+    "zeek": {
+        "state": "available",
+        "local_veth": "zeek-out",
+        "peer_veth": "zeek-in",
+        "available": True,
+        "detail": "link up",
+        "checked_at_ms": 1700000000000,
+        "sent": counter(880, 56000),
+        "send_errors": counter(2, 200),
+        "unavailable_drops": counter(0, 0),
+        "mtu_errors": counter(1, 100),
+    },
+    "suricata": {
+        "enabled": True,
+        "state": "active",
+        "handoff": HANDOFF_PAYLOAD,
+        "container": "not_observed",
+        "detail": "handoff feed running; container health is not observed by probe",
+    },
+    "connector": CONNECTOR_MODULE,
+    "kafka": KAFKA_MODULE,
+}
+
 HEALTH_PAYLOAD: dict[str, Any] = {
     "status": "ok",
     "version": "v1.1.2",
+    "contract": "contract-v1.5.0",
+    "uptime_ms": 123456,
+    "business": BUSINESS_PAYLOAD,
+    "spool": {"state": "normal", "degraded": False},
+    "modules": HEALTH_MODULES_PAYLOAD,
+}
+
+# v1.5.0 之前的 health（纯 v1.4.0）：BFF 必须继续兼容，不要求 business/modules 存在。
+LEGACY_HEALTH_PAYLOAD: dict[str, Any] = {
+    "status": "ok",
+    "version": "v1.1.1",
     "contract": "contract-v1.4.0",
     "uptime_ms": 123456,
 }
@@ -58,6 +218,7 @@ ENGINES_PAYLOAD: dict[str, Any] = {
 
 STATS_PAYLOAD: dict[str, Any] = {
     "uptime_ms": 123456,
+    "business": BUSINESS_PAYLOAD,
     "captured": counter(1000, 64000),
     "matched": counter(900, 57000),
     "filtered_out": counter(100, 7000),
@@ -85,6 +246,10 @@ STATS_PAYLOAD: dict[str, Any] = {
             },
         }
     ],
+    "flow": HEALTH_MODULES_PAYLOAD["flow"],
+    "spool": SPOOL_MODULE,
+    "connector": CONNECTOR_MODULE,
+    "kafka": KAFKA_MODULE,
 }
 
 CONFIG_PAYLOAD: dict[str, Any] = {
@@ -107,6 +272,8 @@ class FakeProbe:
         self.requests: list[httpx.Request] = []
         self.rules: dict[int, dict[str, Any]] = {}
         self.next_id = 1
+        # 默认回 contract-v1.5.0 的 health；用例可换成 LEGACY_HEALTH_PAYLOAD 验证兼容性。
+        self.health_payload: dict[str, Any] = HEALTH_PAYLOAD
 
     def clear(self) -> None:
         self.requests.clear()
@@ -124,7 +291,7 @@ class FakeProbe:
         self.requests.append(request)
         path = request.url.path
         if path == "/api/v1/health":
-            return httpx.Response(200, json=HEALTH_PAYLOAD)
+            return httpx.Response(200, json=self.health_payload)
         if path == "/api/v1/engines":
             return httpx.Response(200, json=ENGINES_PAYLOAD)
         if path == "/api/v1/stats":

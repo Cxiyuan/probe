@@ -10,7 +10,15 @@ from fastapi.testclient import TestClient
 
 from manger.routes.deps import state_of
 from manger.sampler import build_sample
-from tests.conftest import API, ENGINES_PAYLOAD, STATS_PAYLOAD, FakeProbe
+from tests.conftest import (
+    API,
+    BUSINESS_PAYLOAD,
+    ENGINES_PAYLOAD,
+    HEALTH_MODULES_PAYLOAD,
+    LEGACY_HEALTH_PAYLOAD,
+    STATS_PAYLOAD,
+    FakeProbe,
+)
 
 
 def test_overview_healthy(client: TestClient, csrf: str) -> None:
@@ -22,15 +30,38 @@ def test_overview_healthy(client: TestClient, csrf: str) -> None:
     assert probe["available"] is True
     assert probe["error"] is None
     assert probe["health"]["version"] == "v1.1.2"
-    assert probe["health"]["contract"] == "contract-v1.4.0"
+    assert probe["health"]["contract"] == "contract-v1.5.0"
+    # contract-v1.5.0 是纯加法：overview 原样透传 health.business / health.modules，
+    # 不重命名、不丢字段、不补默认值（BFF 不复制 probe 的模块契约）。
+    assert probe["health"]["business"] == BUSINESS_PAYLOAD
+    assert probe["health"]["modules"] == HEALTH_MODULES_PAYLOAD
     assert probe["engines"]["engines"][0]["state"] == "available"
     assert probe["stats"]["captured"]["packets"] == 1000
+    assert probe["stats"]["business"] == BUSINESS_PAYLOAD
 
     assert payload["bff"]["phase"] == "P0"
     assert payload["bff"]["version"]
     assert payload["bff"]["uptime_s"] >= 0
     assert payload["sampler"]["samples"] == 0
     assert "system" in payload
+
+
+def test_overview_legacy_v14_health_still_passes_through(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """只带 v1.4.0 字段的 health（无 business/modules）必须继续透传。
+
+    旧 probe 升级不同步时 BFF 不能因为缺字段就 500/补默认值：UI 只看它认识的键。
+    """
+
+    fake_probe.health_payload = LEGACY_HEALTH_PAYLOAD
+    response = client.get(f"{API}/overview")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["probe"]["available"] is True
+    assert payload["probe"]["health"] == LEGACY_HEALTH_PAYLOAD
+    assert "business" not in payload["probe"]["health"]
+    assert "modules" not in payload["probe"]["health"]
 
 
 def test_overview_probe_down(

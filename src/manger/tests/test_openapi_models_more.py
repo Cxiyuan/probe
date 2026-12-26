@@ -84,6 +84,10 @@ OWN_ENDPOINTS: dict[tuple[str, str], tuple[str, frozenset[str]]] = {
         "HealthzResponse",
         frozenset({"status", "service", "version", "phase", "contract"}),
     ),
+    ("get", f"{API}/version"): (
+        "VersionResponse",
+        frozenset({"bff", "probe", "helper", "connector"}),
+    ),
 }
 
 # 探针透传端点：契约由 probe 定义，BFF 只转发。
@@ -267,6 +271,10 @@ def test_models_declared_in_components(app: FastAPI) -> None:
         "SystemProbeInfo",
         "SystemUnit",
         "SystemProcess",
+        "VersionBff",
+        "VersionProbe",
+        "VersionHelper",
+        "VersionConnector",
     }
     missing = expected - schemas
     assert not missing, f"models missing from components.schemas: {sorted(missing)}"

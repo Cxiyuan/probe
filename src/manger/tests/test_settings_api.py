@@ -57,6 +57,16 @@ def test_settings_capability_matrix(client: TestClient, csrf: str) -> None:
     assert by_id["audit"]["available"] is True
     assert by_id["audit"]["path"] == "/api/ui/v1/audit"
     assert by_id["audit"]["requires"] is None
+    # 版本清单（T-41 的 BFF 侧）：BFF/probe/helper 三方版本，任一侧不可用也 200。
+    assert by_id["version"]["available"] is True
+    assert by_id["version"]["path"] == "/api/ui/v1/version"
+    assert by_id["version"]["requires"] is None
+    # 升级依赖 release artifact 与 helper 的 upgrade.probe 开关（T-41），暂不开放。
+    assert by_id["upgrade"]["available"] is False
+    assert by_id["upgrade"]["path"] is None
+    assert by_id["upgrade"]["requires"] == (
+        "release artifacts + helper upgrade.probe (T-41)"
+    )
     for capability, path in HELPER_CAPABILITIES.items():
         assert by_id[capability]["available"] is True
         assert by_id[capability]["path"] == path
