@@ -730,7 +730,7 @@ check_helper_selfcheck() {
         # 旧实现只 warn 然后跳过：helper 不在也能“验收通过”，把部署错变成静默。
         fail "helper 可执行文件不存在或不可执行：$HELPER_BIN"
         note "helper 缺失时无法验收动作清单/开关/期望值；修好部署（或 --helper-bin）后再跑。"
-        note "确属“只验 socket”的排障场景：显式加 --skip-helper-check（会输出 SKIP 原因）。"
+        note "确属'只验 socket'的排障场景：显式加 --skip-helper-check（会输出 SKIP 原因）。"
         return 0
     fi
     local output="" rc=0
@@ -1533,7 +1533,7 @@ check_unit() {
         pass "unit 文件含 $total/$total 加固指令"
     else
         fail "unit 文件缺少加固指令：$missing"
-        note "生效值已单独断言：这里拦住“线上文件被手改、daemon-reload 后才发现”的情况。"
+        note "生效值已单独断言：这里拦住'线上文件被手改、daemon-reload 后才发现'的情况。"
     fi
 
     local shipped=""
