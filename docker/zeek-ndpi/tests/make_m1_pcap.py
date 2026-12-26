@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate deterministic M1 nDPI/Zeek regression captures."""
 
+import hashlib
 import os
 import struct
 import sys
@@ -391,6 +392,122 @@ def tls_server_hello(tls13):
     return b"\x16\x03\x03" + struct.pack("!H", len(handshake)) + handshake
 
 
+# M2a certificate fixture. nDPI's TLS dissector extracts issuer/subject/validity
+# by scanning the DER certificate for its OID and UTCTime patterns; the DER
+# below is structurally valid X.509 but its signature bytes are deterministic
+# placeholders: neither nDPI nor this regression verifies signatures.
+#
+# The hostname is www.cloudflare.com (and the flow uses TEST-NET server IP
+# 198.51.100.20). nDPI 6.0 adds "Mismatching protocol with server IP address"
+# for a Google/Apple/Microsoft/Meta app seen on an IP outside that provider's
+# ranges; Cloudflare is not in that check, so the only risk on this flow is the
+# self-signed certificate, which keeps the assertion focused and deterministic.
+M2A_CERT_COMMON_NAME = "www.cloudflare.com"
+M2A_CERT_VALIDITY = (b"230101000000Z", b"240101000000Z")
+
+
+def der_length(length):
+    if length < 0x80:
+        return bytes([length])
+    encoded = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(encoded)]) + encoded
+
+
+def der(tag, content):
+    return bytes([tag]) + der_length(len(content)) + content
+
+
+def der_integer(value):
+    encoded = value.to_bytes(max(1, (value.bit_length() + 7) // 8), "big")
+    if encoded[0] & 0x80:
+        encoded = b"\x00" + encoded
+    return der(0x02, encoded)
+
+
+def der_positive_integer(raw_bytes):
+    raw_bytes = raw_bytes.lstrip(b"\x00") or b"\x00"
+    if raw_bytes[0] & 0x80:
+        raw_bytes = b"\x00" + raw_bytes
+    return der(0x02, raw_bytes)
+
+
+def der_oid(dotted):
+    parts = [int(part) for part in dotted.split(".")]
+    body = bytearray([40 * parts[0] + parts[1]])
+    for part in parts[2:]:
+        chunk = bytearray([part & 0x7F])
+        part >>= 7
+        while part:
+            chunk.append(0x80 | (part & 0x7F))
+            part >>= 7
+        body += bytes(reversed(chunk))
+    return der(0x06, bytes(body))
+
+
+def x509_name(common_name):
+    attributes = (
+        ("2.5.4.6", "US"),
+        ("2.5.4.10", "ndpi-zeek"),
+        ("2.5.4.3", common_name),
+    )
+    rdns = b"".join(
+        der(0x31, der(0x30, der_oid(oid) + der(0x13, value.encode("ascii"))))
+        for oid, value in attributes
+    )
+    return der(0x30, rdns)
+
+
+def sha256_rsa_algorithm():
+    return der(0x30, der_oid("1.2.840.113549.1.1.11") + der(0x05, b""))
+
+
+def rsa_public_key_info():
+    modulus = hashlib.sha256(b"ndpi-zeek-m2a-cert").digest() * 8
+    rsa_key = der(
+        0x30,
+        der_positive_integer(modulus) + der_integer(65537),
+    )
+    return der(
+        0x30,
+        der(0x30, der_oid("1.2.840.113549.1.1.1") + der(0x05, b""))
+        + der(0x03, b"\x00" + rsa_key),
+    )
+
+
+def subject_alt_name_extension(hostname):
+    general_names = der(0x30, der(0x82, hostname.encode("ascii")))
+    extension = der(0x30, der_oid("2.5.29.17") + der(0x04, general_names))
+    return der(0xA3, der(0x30, extension))
+
+
+def self_signed_certificate_der(common_name=M2A_CERT_COMMON_NAME):
+    not_before, not_after = M2A_CERT_VALIDITY
+    algorithm = sha256_rsa_algorithm()
+    name = x509_name(common_name)
+    tbs = der(
+        0x30,
+        der(0xA0, der_integer(2))
+        + der_positive_integer(b"\x01")
+        + algorithm
+        + name
+        + der(0x30, der(0x17, not_before) + der(0x17, not_after))
+        + name
+        + rsa_public_key_info()
+        + subject_alt_name_extension(common_name),
+    )
+    signature = hashlib.sha256(tbs).digest() * 8
+    return der(0x30, tbs + algorithm + der(0x03, b"\x00" + signature))
+
+
+def tls_certificate(certificate_der):
+    certificate_list = (
+        len(certificate_der).to_bytes(3, "big") + certificate_der
+    )
+    body = len(certificate_list).to_bytes(3, "big") + certificate_list
+    handshake = b"\x0b" + len(body).to_bytes(3, "big") + body
+    return b"\x16\x03\x03" + struct.pack("!H", len(handshake)) + handshake
+
+
 def dtls_client_hello():
     body = tls_client_hello_body(None, tls13=False, dtls=True)
     handshake = (
@@ -606,6 +723,20 @@ def write_edge_cases(writer):
     )
 
 
+def write_m2a_metadata(writer):
+    """TLS 1.2 handshake carrying a self-issued certificate.
+
+    Kept in its own capture so the long-standing m1.pcap stays byte-for-byte
+    identical: the writer e2e asserts exactly 31 envelopes from m1.pcap.
+    """
+    cert_flow = TcpFlow(writer, 42001, 443)
+    cert_flow.handshake()
+    cert_flow.client_data(tls_client_hello(M2A_CERT_COMMON_NAME, tls13=False))
+    cert_flow.server_data(tls_server_hello(tls13=False))
+    cert_flow.server_data(tls_certificate(self_signed_certificate_der()))
+    cert_flow.close()
+
+
 def main(output_dir):
     os.makedirs(output_dir, exist_ok=True)
     empty = PcapWriter(os.path.join(output_dir, "empty.pcap"))
@@ -615,6 +746,10 @@ def main(output_dir):
     write_baseline(writer)
     write_edge_cases(writer)
     writer.close()
+
+    m2a = PcapWriter(os.path.join(output_dir, "m2a.pcap"))
+    write_m2a_metadata(m2a)
+    m2a.close()
 
 
 if __name__ == "__main__":
