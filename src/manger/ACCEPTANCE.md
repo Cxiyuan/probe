@@ -13,16 +13,25 @@
 ## 当前实测（随 CI 更新）
 
 - `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
-- **当前（W25，PR #122，head `ca31e25`，2026-12-26）**：413 个测试通过，总覆盖率
-  94.30%（2718 行 / 155 未覆盖，`--cov` 显示 94%；门禁 65%）。`manger/routes/config.py`
-  （165 行，含脱敏 token 防护）、`manger/schemas.py`（256 行，含 `VersionResponse` 及
-  四个嵌套模型）、`routes/audit.py`、`routes/logs.py`、`routes/auth.py` 为 100%；
-  `routes/system.py` 97%（`GET /version`，2 行防御分支未覆盖）、`routes/overview.py` 97%、
-  `routes/rules.py` 96%、`helper_client.py` 95%、`store.py` 98%。
+- **当前（W31 QA S2/S3，PR #132，head `3fce713`，2026-12-26）**：474 个测试通过，总覆盖率
+  94.71%（2856 行 / 151 未覆盖；门禁 65%）。证据：run 51938140514（push）与
+  51938169956（pull_request），`ruff`/`mypy`/`compileall`/`--check` 全过。本批：S2 非 JSON
+  200 fail-closed（AC-98 改写，8 条已登记端点均要求 JSON）、日志流读错误帧（AC-106）、
+  capabilities 按 helper socket 动态（AC-107）。`ui` workflow：`ui-ci` 与
+  **`openapi-contract` 绿**（BFF schema 未变），`ui-real-bff` 的「无 helper」用例
+  **已知红**——它仍期待配置编辑器可编辑，而 `edit_config.available=false` 时 UI 按能力表
+  置只读（见 `UI.md` 能力门禁；本 PR 按纪律不改 `ui/`，由下一个 UI PR 同步
+  `ui/e2e-real/real-bff.spec.ts`）。
+- 上一批（W28，PR #126，head `2aa948a`）：460 个测试 / 94.58%，run 51917867132（push）/
+  51917871997（PR）；W30 只改 `ui/`，`manger` 计数不变。再上一批：W25（PR #122，
+  head `ca31e25`）：413 个测试，总覆盖率 94.30%（2718 行 / 155 未覆盖）。
+  `manger/routes/config.py`（165 行，含脱敏 token 防护）、`manger/schemas.py`（256 行，
+  含 `VersionResponse` 及四个嵌套模型）、`routes/audit.py`、`routes/logs.py`、
+  `routes/auth.py` 为 100%；`routes/system.py` 97%（`GET /version`，2 行防御分支未覆盖）、
+  `routes/overview.py` 97%、`routes/rules.py` 96%、`helper_client.py` 95%、`store.py` 98%。
   证据：run 51908900555（push）与 51908906661（pull_request），head `ca31e25`；
   含 contract-v1.5.0 测试契约、`GET /version`（AC-94）、脱敏 token 防护（AC-95）。
-  `ui` workflow：`ui-ci` 与 `ui-real-bff` 绿，`openapi-contract` 因新增 `/version`
-  **已知红**（本 PR 按纪律不改 `ui/`；`schema.d.ts` 由下一个 UI PR 同批
+  当时 `openapi-contract` 因新增 `/version` 已知红（`schema.d.ts` 由下一个 UI PR 同批
   `npm run sync:openapi` 同步，详见 TASKS T-45）。
 - 上一批：W24 审计收紧 run 51831825980 / 51831906642（389 tests / 94.18%，head `05b7ccc`，
   PR #115）、W18 审计 run 51806612297 / 51806618800（349 tests，PR #104）、

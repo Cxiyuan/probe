@@ -347,8 +347,15 @@
          present)"`；在线 → `available=true`，restart 仍注明 `HELPER_ALLOW_RESTART`
          （开关由 helper 501 表达）。结构/字段集合不变，UI 无需改代码。
       4. 文档：AC-98 改写为「全部 fail-closed + 端点清单」，新增 AC-106（读错误帧）与
-         AC-107（能力矩阵动态）。
-      测试数/覆盖率见下一行回填（本 PR 末尾的 CI 证据）。
+         AC-107（能力矩阵动态）；UI.md 的能力门禁改为「按 available 渲染」并标注
+         `ui/e2e-real/real-bff.spec.ts` 的待同步点。
+      474 passed / 94.71%（基线 460 @ `92729c8`，本轮 +14：probe_client +5 case、
+      overview +2、p1 routes +1、rules +1、journal_stream +2、settings_api +3），
+      ruff/mypy/compileall/`--check` 全过，run 51938140514（push）/ 51938169956（PR），
+      head `3fce713`，PR #132。`ui` workflow：`ui-ci` 与 `openapi-contract` 绿，
+      `ui-real-bff` 的「无 probe / 无 helper」用例**已知红**（它仍期待配置编辑器可编辑，
+      而 `edit_config.available=false` 时 UI 按能力表置只读；本 PR 不改 `ui/`，由下一个
+      UI PR 同步 spec）。
 - [ ] T-42 单规则命中统计（先由 probe 加计数）。
 - [x] T-43 审计日志表与查询端点（W18，AC-93）：
       1. `store.py` schema v4 新增 `audit_events(id AUTOINCREMENT, ts_ms, actor, method,
