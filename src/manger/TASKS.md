@@ -274,6 +274,14 @@
          FEATURES/UI.md 的离线行为统一为「保留上次成功数据 + 离线/过期标记」。
       **阶段标签待管理端统一升级**：`PHASE` 仍为 `P0`（跨 UI 断言 `bff.phase == "P0"`
       未同批修改，本 PR 不动 `ui/`）。
+      413 passed / 94.30%（基线 389 @ `05b7ccc`，本轮 +24：`tests/test_version.py` 13、
+      config 路由 +8（含 3 个非对象/非 JSON 参数化 case）、`test_helper_client` +1、
+      `test_contract` +1、`test_overview` +1），`routes/config.py` 与 `manger/schemas.py`
+      回到 100%、`routes/system.py` 97%；ruff/mypy/compileall/`--check` 全过，
+      run 51908900555（push）/ 51908906661（PR），head `ca31e25`，PR #122。
+      `ui` workflow：`ui-ci`/`ui-real-bff` 绿，`openapi-contract` 因新增 `/version`
+      已知红（本 PR 不改 `ui/`，`schema.d.ts` 由下一个 UI PR 同批
+      `npm run sync:openapi` 同步；与 W24 的漂移处理方式一致）。
 - [ ] T-42 单规则命中统计（先由 probe 加计数）。
 - [x] T-43 审计日志表与查询端点（W18，AC-93）：
       1. `store.py` schema v4 新增 `audit_events(id AUTOINCREMENT, ts_ms, actor, method,

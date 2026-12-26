@@ -13,17 +13,25 @@
 ## 当前实测（随 CI 更新）
 
 - `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
-- 321 个测试通过，总覆盖率 93.87%（2463 行 / 151 未覆盖，`--cov` 显示 94%；门禁 65%）；
-  `routes/config.py`（145 行）、`routes/logs.py`（79 行，含并发名额）、`routes/system.py`
-  （21 行）、`manger/schemas.py`（233 行，含全部响应模型）与 `manger/static_ui.py` 为 100%，
-  `routes/rules.py` 96%、`routes/overview.py` 97%、`journal_stream.py` 94%、
-  `helper_client.py` 95%、`store.py` 98%。
-- 证据：run 51806111981（push）与 run 51806153437（pull_request），head `203e705`，
-  2026-12-25，含 W17 BFF 自有端点建模（AC-92）。上一批：run 51784910053 / 51784915791
-  （W15 SSE 并发上限，AC-91）、51776717528 / 51777147311
-  （W12 QA S2，AC-87..AC-89）、51765843532 / 51765848596（W8 日志 SSE T-3A）、
-  51755525764 / 51755533034（W7 加固 T-69）、51751891031 / 51751896658（配置写路径 T-36..T-38）、
-  51606170874（T.2 P0 加固）、51605069854（鉴权边界）。
+- **当前（W25，PR #122，head `ca31e25`，2026-12-26）**：413 个测试通过，总覆盖率
+  94.30%（2718 行 / 155 未覆盖，`--cov` 显示 94%；门禁 65%）。`manger/routes/config.py`
+  （165 行，含脱敏 token 防护）、`manger/schemas.py`（256 行，含 `VersionResponse` 及
+  四个嵌套模型）、`routes/audit.py`、`routes/logs.py`、`routes/auth.py` 为 100%；
+  `routes/system.py` 97%（`GET /version`，2 行防御分支未覆盖）、`routes/overview.py` 97%、
+  `routes/rules.py` 96%、`helper_client.py` 95%、`store.py` 98%。
+  证据：run 51908900555（push）与 51908906661（pull_request），head `ca31e25`；
+  含 contract-v1.5.0 测试契约、`GET /version`（AC-94）、脱敏 token 防护（AC-95）。
+  `ui` workflow：`ui-ci` 与 `ui-real-bff` 绿，`openapi-contract` 因新增 `/version`
+  **已知红**（本 PR 按纪律不改 `ui/`；`schema.d.ts` 由下一个 UI PR 同批
+  `npm run sync:openapi` 同步，详见 TASKS T-45）。
+- 上一批：W24 审计收紧 run 51831825980 / 51831906642（389 tests / 94.18%，head `05b7ccc`，
+  PR #115）、W18 审计 run 51806612297 / 51806618800（349 tests，PR #104）、
+  W17 建模 run 51806111981 / 51806153437（321 tests / 93.87%，head `203e705`）、
+  W15 SSE 并发上限 51784910053 / 51784915791（AC-91）、
+  W12 QA S2 51776717528 / 51777147311（AC-87..AC-89）、
+  W8 日志 SSE 51765843532 / 51765848596、W7 加固 51755525764 / 51755533034（T-69）、
+  配置写路径 51751891031 / 51751896658（T-36..T-38）、T.2 P0 加固 51606170874、
+  鉴权边界 51605069854。
 - W18 审计（PR #104）：`routes/audit.py` 39 行 100%、新增 18 个用例函数/38 case；
   单独 CI 为 349 tests / 93.75%（run 51806612297 / 51806618800）。合并后的计数以 rebase 后 CI 为准。
 - W24 审计收紧（PR #115）：`audit_action` 改精确/受限匹配（固定路径 method+path 全等，
@@ -223,6 +231,8 @@
 `modules{capture,flow,spool,zeek,suricata,connector,kafka}`，`/stats` 新增
 `business/connector/kafka`。BFF **只透传**这些字段，不复制 probe 的模块契约；
 测试 fixture 与 contract 断言同批升级到 v1.5.0，并保留旧 v1.4.0 health 的兼容性用例。
+本 PR 按纪律不改 `ui/`；新增 `GET /version` 会让 `ui` 的 `openapi-contract` 抓到
+`schema.d.ts` 漂移（已知红），由下一个 UI PR 随 `npm run sync:openapi` 同批同步。
 
 | 编号 | 验收标准 | 自动化 |
 | --- | --- | --- |
