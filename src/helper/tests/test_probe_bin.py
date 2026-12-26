@@ -81,7 +81,11 @@ def test_accepts_a_single_link_regular_file_owned_by_root(probe_bin: Path) -> No
         allowed_owner_uids=(0,),
     )
     # check_probe_binary 返回 lstat 结果（供调用方记录/审计），不是跟随链接的 stat。
-    assert check_probe_binary(str(probe_bin), allowed_owner_uids=(0,)).st_nlink == 1
+    # 这里只验证返回值：属主放行当前 euid（等价于 CI 的放宽开关），root 属主的判据
+    # 已经由上面的纯函数断言覆盖。
+    assert (
+        check_probe_binary(str(probe_bin), allowed_owner_uids=(info.st_uid,)).st_nlink == 1
+    )
 
 
 def test_accepts_0750_root_owned_binary(probe_bin: Path) -> None:
