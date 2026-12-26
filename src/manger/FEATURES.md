@@ -267,16 +267,24 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
   - `502 helper_error` 且 `error.detail.applied=true` 表示**配置已落盘、仅重启失败**，
     不要提示“未写入”；`501 helper_unsupported` 表示 helper 的 apply/restart 开关关闭。
 
-## 规则导入 / 导出口径（W28 QA）
+## 规则导入 / 导出口径（W28 QA + W31 QA S1）
 
 - `GET /rules` 与 `GET /rules/export` 都要求 probe 的 `rules` 是**数组**：不是数组
   （对象/字符串/null/缺字段）一律 `502 probe_invalid_response`，
   `error.detail={"upstream_field":"rules","expected":"list"}`。导出不再用 `count=0`
   兜底——那会让用户以为规则被清空了。
+- 导出文件里的每条规则带 `id/created_at/updated_at`。`POST /rules/import` 把这三个当
+  **只读字段**：接受但剥离，**不**发给 probe（probe 的 `parse_rule_input` 只认
+  `src_ip/dst_ip/dst_port/proto`，多一个键就 400 unknown field）。因此「导出 → 导入」
+  可以原样回灌（整个导出文件直接当导入体也行，顶层 `schema/exported_at/count` 被忽略）：
+  正式导入 `created` = 文件条数，probe 每个写请求只有四字段。
+- 只读字段是**唯一**的豁免；其它未知字段仍然 `400 invalid_import`，`detail.unknown`
+  只列真正的入侵字段（不含 `id/created_at/updated_at`）。
 - `POST /rules/import` 的 `dry_run=true` **只**跑 BFF 的形状校验（字段白名单/`dst_port`
   类型），不调 probe：响应带 `validation="shape_only"`，逐条 `{"index","ok","shape_ok"}`。
   `ok` 保持原义以兼容现有 UI，但它**不**代表 probe 的语义校验会放行（`proto` 白名单等
   只有真导入时由 probe 判定）。真导入响应不带 `validation`/`shape_ok`。
+- `id` 不回写：导入永远是**新建**规则（probe 分配新 id），不按导出文件里的旧 id 覆盖。
 
 ## 与 probe 主线的顺序关系
 
@@ -297,7 +305,7 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
 | `GET/PUT/DELETE /api/ui/v1/rules/{id}` | `/api/v1/filters/{id}` | 语义一致 |
 | `POST /api/ui/v1/rules/delete` | `POST /api/v1/filters/delete` | 本地先校验 ids |
 | `GET /api/ui/v1/rules/export` | `GET /api/v1/filters` | 全量包装 |
-| `POST /api/ui/v1/rules/import` | `POST /api/v1/filters` × N | 逐条，返回每条结果 |
+| `POST /api/ui/v1/rules/import` | `POST /api/v1/filters` × N | 逐条，返回每条结果；剥离只读字段 `id/created_at/updated_at`，下发只有四字段 |
 | `GET /api/ui/v1/overview` | health + engines + stats | 聚合 |
 | `GET /api/ui/v1/version` | `GET /api/v1/health` + helper `version` 动作 | 并行取，任一侧失败仍 200 |
 | `GET /api/ui/v1/config` | `GET /api/v1/config/effective` | 只读透传（脱敏） |
